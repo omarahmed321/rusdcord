@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: OmarAhmed.rusdcord
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Omar Ahmed Goda
+PublisherUrl: https://github.com/omarahmed321
+PackageName: rusdcord
+PackageUrl: https://github.com/omarahmed321/rusdcord
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/omarahmed321/rusdcord/blob/main/LICENSE
+ShortDescription: A tiny, fast native Discord client written in Rust
+Tags:
+  - discord
+  - chat
+  - rust
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

@@ -1,0 +1,45 @@
+# Maintainer: Omar Ahmed Goda <your AUR email>
+pkgname=rusdcord
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A tiny, fast native Discord client written in Rust"
+arch=('x86_64' 'aarch64')
+url="https://github.com/omarahmed321/rusdcord"
+license=('GPL-3.0-or-later')
+depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland')
+optdepends=('libx11: X11 session support'
+            'libxcursor: X11 session support'
+            'libxrandr: X11 session support'
+            'libxi: X11 session support'
+            'libxkbcommon-x11: X11 session support')
+makedepends=('cargo' 'git')
+options=('!lto')
+source=("$pkgname::git+$url.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 target/release/rusdcord "$pkgdir/usr/bin/rusdcord"
+  install -Dm644 assets/rusdcord.desktop "$pkgdir/usr/share/applications/rusdcord.desktop"
+  install -Dm644 assets/rusdcord.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/rusdcord.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

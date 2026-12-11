@@ -1,0 +1,26 @@
+# Maintainer: Omar Ahmed Goda <your AUR email>
+pkgname=rusdcord-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="A tiny, fast native Discord client written in Rust (prebuilt binary)"
+arch=('x86_64')
+url="https://github.com/omarahmed321/rusdcord"
+license=('GPL-3.0-or-later')
+depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland')
+optdepends=('libx11: X11 session support'
+            'libxcursor: X11 session support'
+            'libxrandr: X11 session support'
+            'libxi: X11 session support'
+            'libxkbcommon-x11: X11 session support')
+provides=('rusdcord')
+conflicts=('rusdcord')
+source=("rusdcord-$pkgver-linux-x86_64.tar.gz::$url/releases/download/v$pkgver/rusdcord-$pkgver-linux-x86_64.tar.gz")
+sha256sums=('2bea737e344b8698fbda5c218d8835408c7b638a6d690c2eaee0ab9e5f4cb992')
+
+package() {
+  cd "rusdcord-$pkgver-linux-x86_64"
+  install -Dm755 rusdcord "$pkgdir/usr/bin/rusdcord"
+  install -Dm644 rusdcord.desktop "$pkgdir/usr/share/applications/rusdcord.desktop"
+  install -Dm644 rusdcord.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/rusdcord.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,22 @@
+{
+    "version": "0.1.0",
+    "description": "A tiny, fast native Discord client written in Rust",
+    "homepage": "https://github.com/omarahmed321/rusdcord",
+    "license": "GPL-3.0-or-later",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/omarahmed321/rusdcord/releases/download/v0.1.0/rusdcord-0.1.0-windows-x86_64.zip",
+            "hash": "8ec6586020905e6bd66fe3c68e1534bc77bdd1dc19618e43a947b126afe18d02"
+        }
+    },
+    "bin": "rusdcord.exe",
+    "shortcuts": [["rusdcord.exe", "rusdcord"]],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/omarahmed321/rusdcord/releases/download/v$version/rusdcord-$version-windows-x86_64.zip"
+            }
+        }
+    }
+}

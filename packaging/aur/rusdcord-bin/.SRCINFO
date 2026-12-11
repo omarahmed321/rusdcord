@@ -1,0 +1,22 @@
+pkgbase = rusdcord-bin
+	pkgdesc = A tiny, fast native Discord client written in Rust (prebuilt binary)
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/omarahmed321/rusdcord
+	arch = x86_64
+	license = GPL-3.0-or-later
+	depends = gcc-libs
+	depends = glibc
+	depends = libxkbcommon
+	depends = wayland
+	optdepends = libx11: X11 session support
+	optdepends = libxcursor: X11 session support
+	optdepends = libxrandr: X11 session support
+	optdepends = libxi: X11 session support
+	optdepends = libxkbcommon-x11: X11 session support
+	provides = rusdcord
+	conflicts = rusdcord
+	source = rusdcord-0.1.0-linux-x86_64.tar.gz::https://github.com/omarahmed321/rusdcord/releases/download/v0.1.0/rusdcord-0.1.0-linux-x86_64.tar.gz
+	sha256sums = 2bea737e344b8698fbda5c218d8835408c7b638a6d690c2eaee0ab9e5f4cb992
+
+pkgname = rusdcord-bin
