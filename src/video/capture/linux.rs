@@ -171,7 +171,7 @@ fn pipewire_loop(slot: &Arc<Slot>, fd: std::os::fd::OwnedFd, node: u32, tx: &mps
             }
             let mut frame = Frame::from_rows(w, h, stride, bytes, true);
             if f.rgb {
-                for px in frame.bgra.chunks_exact_mut(4) {
+                for px in frame.bgra.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
             }

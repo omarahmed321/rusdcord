@@ -26,7 +26,7 @@ impl Frame {
             bgra.extend_from_slice(row);
         }
         if bgrx_to_bgra {
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }
@@ -170,7 +170,7 @@ pub fn shrink_to_rgba(y: &[u8], u: &[u8], v: &[u8], (w, h): (usize, usize), (ys,
         }
         let line = &mut out[oy * ow * 4..(oy + 1) * ow * 4];
         let (urow, vrow) = (&u[(cy / 2) * cs..], &v[(cy / 2) * cs..]);
-        for ((cx_taps, cx), px) in xs.iter().zip(line.chunks_exact_mut(4)) {
+        for ((cx_taps, cx), px) in xs.iter().zip(line.as_chunks_mut::<4>().0) {
             let sum: u32 = cx_taps[..tx].iter().map(|&sx| acc[sx] as u32).sum();
             let c = (sum / div) as i32 - 16;
             let (d, e) = (urow[cx / 2] as i32 - 128, vrow[cx / 2] as i32 - 128);

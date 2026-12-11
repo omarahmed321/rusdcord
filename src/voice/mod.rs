@@ -311,7 +311,7 @@ pub fn stream_test_cli(args: &[String]) -> bool {
             println!("watched {frames} frames, {:.1} fps", frames as f64 / span.max(0.001));
             if let (Some(path), Some(f)) = (save, last) {
                 let mut out = format!("P6\n{} {}\n255\n", f.w, f.h).into_bytes();
-                for px in f.rgba.chunks_exact(4) {
+                for px in f.rgba.as_chunks::<4>().0 {
                     out.extend_from_slice(&px[..3]);
                 }
                 let _ = std::fs::write(&path, out);
