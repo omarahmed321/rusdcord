@@ -143,6 +143,8 @@ struct Login {
     qr: Qr,
     /// Bumped to start a fresh QR session.
     qr_round: u32,
+    /// The painted background; dropped with the rest of this struct at login.
+    backdrop: Option<image::Handle>,
 }
 
 #[derive(Default)]
@@ -177,6 +179,9 @@ pub struct App {
     /// A copied picture waiting to go out with the next message.
     pasted: Option<crate::paste::Pasted>,
     paste_error: Option<String>,
+    settings_open: bool,
+    /// The see-through choice saved for the next start.
+    see_through_next: bool,
     nonce: u64,
     scroll: Id,
     input: Id,
@@ -209,6 +214,9 @@ pub enum Message {
     PasteKey,
     PasteRead(Result<Option<crate::paste::Pasted>, String>),
     PasteRemove,
+    Backdrop(image::Handle),
+    ToggleSettings,
+    SetSeeThrough(bool),
     Sent { channel: u64, nonce: String, result: Result<(), String> },
     ImageLoaded(String, Result<image::Handle, String>),
     FaceLoaded(String, Result<image::Handle, String>),
@@ -217,6 +225,48 @@ pub enum Message {
     Open(String),
     Logout,
     Done,
+}
+
+fn settings_path() -> Option<std::path::PathBuf> {
+    Some(dirs::config_dir()?.join("rusdcord").join("settings"))
+}
+
+/// See-through window, read once at start: the window can only be made
+/// transparent when it opens, so a change applies on the next start.
+pub fn see_through() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if let Some(v) = std::env::var_os("RUSDCORD_SEE_THROUGH") {
+            return v == "1";
+        }
+        settings_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|s| s.lines().any(|l| l.trim() == "see_through=1"))
+    })
+}
+
+fn save_see_through(on: bool) {
+    if let Some(p) = settings_path() {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, if on { "see_through=1\n" } else { "see_through=0\n" });
+    }
+}
+
+/// How opaque the big surfaces are: fully, or a little see-through so a
+/// compositor's blur (Hyprland, KDE) shows behind them.
+fn surface(c: Color) -> Color {
+    if see_through() { Color { a: 0.82, ..c } } else { c }
+}
+
+fn paint_backdrop() -> Task<Message> {
+    let alpha = if see_through() { 0.88 } else { 1.0 };
+    Task::perform(
+        async move { tokio::task::spawn_blocking(move || crate::backdrop::paint(alpha)).await.ok() },
+        |px| match px {
+            Some(px) => Message::Backdrop(image::Handle::from_rgba(crate::backdrop::WIDTH, crate::backdrop::HEIGHT, px)),
+            None => Message::Done,
+        },
+    )
 }
 
 fn token_path() -> Option<std::path::PathBuf> {
@@ -273,11 +323,14 @@ impl App {
             too_long: false,
             pasted: None,
             paste_error: None,
+            settings_open: false,
+            see_through_next: see_through(),
             nonce: 0,
             scroll: Id::unique(),
             input: Id::unique(),
         };
-        (app, Task::none())
+        let task = if app.token.is_none() { paint_backdrop() } else { Task::none() };
+        (app, task)
     }
 
     pub fn title(&self) -> String {
@@ -655,6 +708,20 @@ impl App {
                 self.channel = None;
                 self.guild = None;
                 self.images = Images::default();
+                self.faces = Images::default();
+                self.settings_open = false;
+                trim_heap();
+                return paint_backdrop();
+            }
+            Message::Backdrop(h) => {
+                if self.token.is_none() {
+                    self.login.backdrop = Some(h);
+                }
+            }
+            Message::ToggleSettings => self.settings_open = !self.settings_open,
+            Message::SetSeeThrough(on) => {
+                self.see_through_next = on;
+                save_see_through(on);
             }
             Message::Done => {}
         }
@@ -669,6 +736,8 @@ impl App {
                     self.token = None;
                     self.store = None;
                     self.login.error = Some("Discord rejected the token. Log in again.".into());
+                    self.status = s;
+                    return paint_backdrop();
                 }
                 self.status = s;
             }
@@ -952,7 +1021,7 @@ impl App {
             };
             return container(column![text(label).size(18).color(MUTED), button(text("Log out")).on_press(Message::Logout)].spacing(12).align_x(Alignment::Center))
                 .center(Length::Fill)
-                .style(|_| bg(BG))
+                .style(|_| bg(surface(BG)))
                 .into();
         };
         row![self.view_rail(store), self.view_channels(store), self.view_chat(store)].into()
@@ -1057,10 +1126,22 @@ impl App {
             .padding(32)
             .max_width(784)
             .style(|_| container::Style {
-                background: Some(Background::Color(BG)),
-                border: Border { radius: 8.0.into(), ..Border::default() },
+                background: Some(Background::Color(Color { a: 0.93, ..BG })),
+                border: Border { radius: 12.0.into(), width: 1.0, color: Color { a: 0.08, ..Color::WHITE } },
                 ..Default::default()
             });
+        let wordmark = container(
+            row![logo_mark(), text("rusdcord").size(18).font(BOLD).color(Color::WHITE)].spacing(10).align_y(Alignment::Center),
+        )
+        .padding([20, 28]);
+        if let Some(h) = &l.backdrop {
+            return iced::widget::stack![
+                iced::widget::image(h.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Cover),
+                container(card).center(Length::Fill).padding(24),
+                wordmark,
+            ]
+            .into();
+        }
         container(card).center(Length::Fill).padding(24).style(|_| container::Style {
             background: Some(Background::Gradient(iced::Gradient::Linear(
                 iced::gradient::Linear::new(iced::Radians(2.4))
@@ -1084,7 +1165,14 @@ impl App {
             let (unread, mentions) = store.guild_unread(g);
             col = col.push(rail_button(&initials(&g.name), self.guild == Some(g.id), unread, mentions, Message::SelectGuild(Some(g.id))));
         }
-        container(scrollable(col).width(72).height(Length::Fill).direction(thin_scroll())).style(|_| bg(BG_RAIL)).into()
+        container(scrollable(col).width(72).height(Length::Fill).direction(thin_scroll())).style(|_| container::Style {
+            background: Some(Background::Gradient(iced::Gradient::Linear(
+                iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
+                    .add_stop(0.0, surface(BG_RAIL))
+                    .add_stop(1.0, surface(Color::from_rgb8(0x1b, 0x1a, 0x2e))),
+            ))),
+            ..Default::default()
+        }).into()
     }
 
     fn view_channels<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
@@ -1163,25 +1251,71 @@ impl App {
             .spacing(6)
             .align_y(Alignment::Center);
         let footer = container(
-            row![status, Space::new().width(Length::Fill), button(text("Log out").size(12)).padding([4, 8]).style(|_, s| item_style(false, s)).on_press(Message::Logout)]
-                .align_y(Alignment::Center),
+            row![
+                status,
+                Space::new().width(Length::Fill),
+                button(text("Settings").size(12)).padding([4, 8]).style(move |_, s| item_style(self.settings_open, s)).on_press(Message::ToggleSettings),
+                button(text("Log out").size(12)).padding([4, 8]).style(|_, s| item_style(false, s)).on_press(Message::Logout)
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
         )
         .padding([8, 10])
-        .style(|_| bg(Color::from_rgb8(0x23, 0x24, 0x28)));
-        container(column![
-            container(text(title).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)).padding([14, 16]).width(Length::Fill),
+        .style(|_| bg(surface(Color::from_rgb8(0x23, 0x24, 0x28))));
+        let mut side = column![
+            container(text(title).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None))
+                .padding([14, 16])
+                .width(Length::Fill),
+            container(Space::new().height(1)).width(Length::Fill).style(|_| bg(Color::from_rgba8(0, 0, 0, 0.35))),
             scrollable(col).height(Length::Fill).direction(thin_scroll()),
-            footer,
-        ])
+        ];
+        if self.settings_open {
+            let note = if self.see_through_next == see_through() { "" } else { "Restart rusdcord to apply this." };
+            side = side.push(
+                container(
+                    column![
+                        text("Settings").size(13).font(BOLD),
+                        iced::widget::checkbox(self.see_through_next).label("See-through window").on_toggle(Message::SetSeeThrough).size(16).text_size(13),
+                        text("Lets your desktop's blur show behind the app. Works best on Hyprland or KDE with blur on.").size(11).color(FAINT),
+                        text(note).size(11).color(Color::from_rgb8(0xf0, 0xb2, 0x32)),
+                    ]
+                    .spacing(6),
+                )
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(|_| bg(surface(Color::from_rgb8(0x26, 0x27, 0x2c)))),
+            );
+        }
+        side = side.push(footer);
+        container(side)
         .width(240)
         .height(Length::Fill)
-        .style(|_| bg(BG_SIDE))
+        .style(|_| bg(surface(BG_SIDE)))
         .into()
     }
 
     fn view_chat<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
         let Some(cid) = self.channel else {
-            return container(text("Pick a channel").color(FAINT)).center(Length::Fill).style(|_| bg(BG)).into();
+            return container(
+                column![
+                    logo_placeholder(),
+                    Space::new().height(6),
+                    text("Pick a conversation").size(20).font(BOLD).color(Color::WHITE),
+                    text("Choose a direct message or a server on the left to start chatting.").size(14).color(MUTED),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .center(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Gradient(iced::Gradient::Linear(
+                    iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
+                        .add_stop(0.0, surface(BG))
+                        .add_stop(1.0, surface(Color::from_rgb8(0x2a, 0x2b, 0x3d))),
+                ))),
+                ..Default::default()
+            })
+            .into();
         };
         let ch = store.channels.get(&cid);
         let name = ch.map(|c| c.name.clone()).unwrap_or_default();
@@ -1275,7 +1409,7 @@ impl App {
             );
         }
         bottom = bottom.push(composer);
-        container(column![header, messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 16.0 })]).width(Length::Fill).height(Length::Fill).style(|_| bg(BG)).into()
+        container(column![header, messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 16.0 })]).width(Length::Fill).height(Length::Fill).style(|_| bg(surface(BG))).into()
     }
 
     fn view_message<'a>(&'a self, store: &'a Store, m: &'a Msg, guild: Option<u64>, grouped: bool) -> Element<'a, Message> {
@@ -1433,6 +1567,18 @@ fn logo_placeholder<'a>() -> Element<'a, Message> {
         .style(|_| container::Style {
             background: Some(Background::Color(ACCENT)),
             border: Border { radius: 16.0.into(), ..Border::default() },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// The small logo for the corner of the sign-in screen (a placeholder until the real logo).
+fn logo_mark<'a>() -> Element<'a, Message> {
+    container(text("rd").size(13).font(BOLD).color(Color::WHITE))
+        .center(30)
+        .style(|_| container::Style {
+            background: Some(Background::Color(ACCENT)),
+            border: Border { radius: 9.0.into(), ..Border::default() },
             ..Default::default()
         })
         .into()

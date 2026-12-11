@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod backdrop;
 mod gateway;
 mod model;
 mod net;
@@ -56,6 +57,7 @@ fn main() -> iced::Result {
 fn window_settings() -> iced::window::Settings {
     iced::window::Settings {
         size: iced::Size::new(1100.0, 720.0),
+        transparent: app::see_through(),
         min_size: Some(iced::Size::new(640.0, 420.0)),
         // Matches rusdcord.desktop, so Hyprland/GNOME/KDE group the window and window rules work.
         #[cfg(target_os = "linux")]
