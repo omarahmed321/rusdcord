@@ -54,18 +54,118 @@ pub struct UserRaw {
     pub global_name: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
+    #[serde(default)]
+    pub avatar_decoration_data: Option<DecorationRaw>,
+    #[serde(default)]
+    pub collectibles: Option<CollectiblesRaw>,
+    #[serde(default)]
+    pub primary_guild: Option<PrimaryGuildRaw>,
 }
 
-/// A 64-pixel WebP of someone's profile picture, or None when they use the default one.
+#[derive(Deserialize, Default, Clone)]
+pub struct DecorationRaw {
+    #[serde(default)]
+    pub asset: String,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct CollectiblesRaw {
+    #[serde(default)]
+    pub nameplate: Option<NameplateRaw>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct NameplateRaw {
+    #[serde(default)]
+    pub asset: String,
+    #[serde(default)]
+    pub palette: String,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct PrimaryGuildRaw {
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub identity_guild_id: Option<u64>,
+    #[serde(default)]
+    pub identity_enabled: Option<bool>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+}
+
+fn cdn() -> String {
+    std::env::var("RUSDCORD_CDN").unwrap_or_else(|_| "https://cdn.discordapp.com".into())
+}
+
+/// A 64-pixel WebP of someone's profile picture, or Discord's default picture
+/// for that account when they have none.
 pub fn avatar_url(id: u64, hash: Option<&str>) -> Option<Arc<str>> {
-    let hash = hash.filter(|h| !h.is_empty())?;
-    let cdn = std::env::var("RUSDCORD_CDN").unwrap_or_else(|_| "https://cdn.discordapp.com".into());
-    Some(format!("{cdn}/avatars/{id}/{hash}.webp?size=64").into())
+    let cdn = cdn();
+    Some(match hash.filter(|h| !h.is_empty()) {
+        Some(hash) => format!("{cdn}/avatars/{id}/{hash}.webp?size=64").into(),
+        None => format!("{cdn}/embed/avatars/{}.png", (id >> 22) % 6).into(),
+    })
+}
+
+/// What someone wears: an avatar decoration, a nameplate and a server tag.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Look {
+    pub decoration: Option<Arc<str>>,
+    pub nameplate: Option<Arc<str>>,
+    /// Nameplate background colour, from its palette name.
+    pub plate_color: Option<u32>,
+    pub tag: Option<Arc<str>>,
+    pub badge: Option<Arc<str>>,
+}
+
+impl Look {
+    pub fn is_empty(&self) -> bool {
+        self.decoration.is_none() && self.nameplate.is_none() && self.tag.is_none()
+    }
+}
+
+/// Dark shades of Discord's nameplate palettes, used behind the picture.
+fn palette_color(name: &str) -> Option<u32> {
+    Some(match name {
+        "crimson" => 0x5c1a24,
+        "berry" => 0x4f1d47,
+        "sky" => 0x1d3f5c,
+        "teal" => 0x16484a,
+        "forest" => 0x1f4226,
+        "bubble_gum" => 0x5a2a4c,
+        "violet" => 0x35245e,
+        "cobalt" => 0x1e2f66,
+        "clover" => 0x29502c,
+        "lemon" => 0x55501a,
+        "white" => 0x4a4d55,
+        _ => return None,
+    })
 }
 
 impl UserRaw {
     pub fn avatar_url(&self) -> Option<Arc<str>> {
         avatar_url(self.id, self.avatar.as_deref())
+    }
+
+    pub fn look(&self) -> Look {
+        let cdn = cdn();
+        let decoration = self
+            .avatar_decoration_data
+            .as_ref()
+            .filter(|d| !d.asset.is_empty())
+            .map(|d| format!("{cdn}/avatar-decoration-presets/{}.png?size=96&passthrough=false", d.asset).into());
+        let plate = self.collectibles.as_ref().and_then(|c| c.nameplate.as_ref()).filter(|n| !n.asset.is_empty());
+        let nameplate = plate.map(|n| format!("{cdn}/assets/collectibles/{}static.png", n.asset).into());
+        let plate_color = plate.and_then(|n| palette_color(&n.palette));
+        let pg = self.primary_guild.as_ref().filter(|g| g.identity_enabled != Some(false));
+        let tag = pg.and_then(|g| g.tag.clone()).filter(|t| !t.is_empty()).map(Arc::from);
+        let badge = pg.filter(|_| tag.is_some()).and_then(|g| {
+            let guild = g.identity_guild_id?;
+            let hash = g.badge.as_deref().filter(|b| !b.is_empty())?;
+            Some(format!("{cdn}/guild-tag-badges/{guild}/{hash}.png?size=32").into())
+        });
+        Look { decoration, nameplate, plate_color, tag, badge }
     }
 
     pub fn display(&self) -> &str {
@@ -134,6 +234,24 @@ pub struct RoleRaw {
     pub name: String,
     #[serde(default, deserialize_with = "perm")]
     pub permissions: u64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub color: u32,
+    #[serde(default)]
+    pub colors: Option<RoleColorsRaw>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub position: i32,
+}
+
+#[derive(Deserialize, Default)]
+pub struct RoleColorsRaw {
+    #[serde(default, deserialize_with = "null_default")]
+    pub primary_color: u32,
+}
+
+impl RoleRaw {
+    pub fn shown_color(&self) -> u32 {
+        self.colors.as_ref().map(|c| c.primary_color).filter(|c| *c != 0).unwrap_or(self.color)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -295,6 +413,8 @@ pub struct EmbedRaw {
 pub struct MemberNick {
     #[serde(default)]
     pub nick: Option<String>,
+    #[serde(default, deserialize_with = "snowflakes")]
+    pub roles: Vec<u64>,
 }
 
 fn nonce<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
@@ -411,6 +531,9 @@ pub struct Message {
     pub kind: u8,
     /// Local only: sending (Some(false)) or failed (Some(true)).
     pub pending: Option<bool>,
+    /// Handed to the store on arrival, then None.
+    pub look: Option<Look>,
+    pub member_roles: Option<Vec<u64>>,
 }
 
 pub fn local_time(ts: &str) -> String {
@@ -432,6 +555,7 @@ pub fn local_time(ts: &str) -> String {
 impl Message {
     pub fn from_raw(m: MessageRaw) -> Self {
         let author = m.author.unwrap_or_default();
+        let member_roles = m.member.as_ref().map(|mm| mm.roles.clone());
         let name: Arc<str> = m
             .member
             .and_then(|mm| mm.nick)
@@ -494,6 +618,8 @@ impl Message {
             nonce: m.nonce,
             kind: m.kind,
             pending: None,
+            look: Some(author.look()),
+            member_roles,
         }
     }
 }
@@ -529,6 +655,10 @@ pub struct Guild {
     pub owner_id: u64,
     pub roles: HashMap<u64, u64>,
     pub role_names: HashMap<u64, Arc<str>>,
+    /// Role id to (position, colour) for roles that have a colour.
+    pub role_colors: HashMap<u64, (i32, u32)>,
+    /// Name colour of each member we know; 0 means no coloured role.
+    pub member_colors: HashMap<u64, u32>,
     pub my_roles: Vec<u64>,
     /// Sorted for display: categories followed by their children.
     pub channels: Vec<u64>,
@@ -555,11 +685,18 @@ pub struct Store {
     pub dms: Vec<u64>,
     pub users: HashMap<u64, Arc<str>>,
     pub avatars: HashMap<u64, Arc<str>>,
+    /// Decorations, nameplates and server tags of people who wear any.
+    pub looks: HashMap<u64, Arc<Look>>,
     pub read: HashMap<u64, ReadState>,
     pub messages: HashMap<u64, VecDeque<Message>>,
     pub recent: VecDeque<u64>,
     pub muted_channels: std::collections::HashSet<u64>,
     pub muted_guilds: std::collections::HashSet<u64>,
+}
+
+/// The colour of a member's highest coloured role, or 0.
+pub fn name_color(role_colors: &HashMap<u64, (i32, u32)>, roles: &[u64]) -> u32 {
+    roles.iter().filter_map(|r| role_colors.get(r)).max_by_key(|(pos, _)| *pos).map(|(_, c)| *c).unwrap_or(0)
 }
 
 fn compute_view(owner: u64, me: u64, guild_id: u64, roles: &HashMap<u64, u64>, my_roles: &[u64], ow: &[OverwriteRaw]) -> bool {
@@ -591,15 +728,9 @@ fn compute_view(owner: u64, me: u64, guild_id: u64, roles: &HashMap<u64, u64>, m
 impl Store {
     pub fn from_ready(r: ReadyRaw) -> Self {
         let mut s = Store { me: r.user.id, my_name: r.user.display().to_owned(), ..Default::default() };
-        s.users.insert(r.user.id, r.user.display().into());
-        if let Some(a) = r.user.avatar_url() {
-            s.avatars.insert(r.user.id, a);
-        }
+        s.learn_user(&r.user);
         for u in &r.users {
-            s.users.insert(u.id, u.display().into());
-            if let Some(a) = u.avatar_url() {
-                s.avatars.insert(u.id, a);
-            }
+            s.learn_user(u);
         }
         for gs in r.user_guild_settings.into_vec() {
             match gs.guild_id {
@@ -651,6 +782,17 @@ impl Store {
             .unwrap_or_default();
         let roles: HashMap<u64, u64> = g.roles.iter().map(|r| (r.id, r.permissions)).collect();
         let role_names = g.roles.iter().map(|r| (r.id, Arc::from(r.name.as_str()))).collect();
+        let role_colors: HashMap<u64, (i32, u32)> =
+            g.roles.iter().filter(|r| r.shown_color() != 0).map(|r| (r.id, (r.position, r.shown_color()))).collect();
+        let mut member_colors = self.guilds.iter_mut().find(|x| x.id == g.id).map(|x| std::mem::take(&mut x.member_colors)).unwrap_or_default();
+        for m in &g.members {
+            if let Some(uid) = m.user_id.or(m.user.as_ref().map(|u| u.id)) {
+                member_colors.insert(uid, name_color(&role_colors, &m.roles));
+            }
+            if let Some(u) = &m.user {
+                self.learn_user(u);
+            }
+        }
         let muted = self.muted_guilds.contains(&g.id);
         let mut ids = Vec::new();
         for c in g.channels {
@@ -672,7 +814,7 @@ impl Store {
                 },
             );
         }
-        let guild = Guild { id: g.id, name, owner_id: owner, roles, role_names, my_roles, channels: ids, muted };
+        let guild = Guild { id: g.id, name, owner_id: owner, roles, role_names, role_colors, member_colors, my_roles, channels: ids, muted };
         match self.guilds.iter_mut().find(|x| x.id == g.id) {
             Some(x) => *x = guild,
             None => self.guilds.push(guild),
@@ -715,10 +857,7 @@ impl Store {
         } else {
             let mut names: Vec<String> = c.recipients.iter().map(|u| u.display().to_owned()).collect();
             for u in &c.recipients {
-                self.users.insert(u.id, u.display().into());
-                if let Some(a) = u.avatar_url() {
-                    self.avatars.insert(u.id, a);
-                }
+                self.learn_user(u);
             }
             for id in &c.recipient_ids {
                 if let Some(n) = self.users.get(id) {
@@ -866,7 +1005,65 @@ impl Store {
         }
     }
 
-    pub fn push_message(&mut self, m: Message) {
+    /// Remembers who someone is: name, picture and what they wear.
+    pub fn learn_user(&mut self, u: &UserRaw) {
+        if u.id == 0 {
+            return;
+        }
+        self.users.insert(u.id, u.display().into());
+        if let Some(a) = u.avatar_url() {
+            self.avatars.insert(u.id, a);
+        }
+        self.set_look(u.id, u.look());
+    }
+
+    fn set_look(&mut self, id: u64, look: Look) {
+        if look.is_empty() {
+            self.looks.remove(&id);
+        } else if self.looks.get(&id).is_none_or(|l| **l != look) {
+            self.looks.insert(id, Arc::new(look));
+        }
+    }
+
+    /// Takes what a message tells about its author: what they wear and, in a
+    /// server, their roles.
+    pub fn absorb(&mut self, m: &mut Message) {
+        if let Some(look) = m.look.take() {
+            self.set_look(m.author_id, look);
+        }
+        if let Some(roles) = m.member_roles.take()
+            && let Some(gid) = self.channels.get(&m.channel_id).and_then(|c| c.guild)
+            && let Some(g) = self.guilds.iter_mut().find(|g| g.id == gid)
+        {
+            let color = name_color(&g.role_colors, &roles);
+            g.member_colors.insert(m.author_id, color);
+        }
+    }
+
+    /// Name colour for someone in a server, if known and coloured.
+    pub fn name_color(&self, guild: Option<u64>, user: u64) -> Option<u32> {
+        let g = self.guilds.iter().find(|g| Some(g.id) == guild)?;
+        g.member_colors.get(&user).copied().filter(|c| *c != 0)
+    }
+
+    pub fn knows_member(&self, guild: u64, user: u64) -> bool {
+        self.guilds.iter().find(|g| g.id == guild).is_some_and(|g| g.member_colors.contains_key(&user))
+    }
+
+    /// A batch of members from the gateway.
+    pub fn add_members(&mut self, guild: u64, members: Vec<MemberRaw>) {
+        for m in members {
+            let Some(u) = m.user else { continue };
+            self.learn_user(&u);
+            if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild) {
+                let c = name_color(&g.role_colors, &m.roles);
+                g.member_colors.insert(u.id, c);
+            }
+        }
+    }
+
+    pub fn push_message(&mut self, mut m: Message) {
+        self.absorb(&mut m);
         let cid = m.channel_id;
         if let Some(c) = self.channels.get_mut(&cid) {
             c.last_message_id = c.last_message_id.max(m.id);

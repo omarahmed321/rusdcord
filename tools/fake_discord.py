@@ -9,7 +9,7 @@ Control endpoints (for tests):
   GET  /control/log            JSON list of everything received
   WS   /ra                      remote-auth (QR login) gateway; POST /control/ra_scan, /control/ra_approve, /control/ra_cancel drive it
 """
-import asyncio, json, sys, time, zlib, itertools
+import asyncio, json, sys, time, zlib, itertools, os
 from aiohttp import web, WSMsgType
 
 PORT = int(sys.argv[1])
@@ -31,13 +31,18 @@ def snow():
 
 ME = {"id": "2", "username": "omar", "global_name": "عمر", "avatar": "me456"}
 USERS = [
-    {"id": "3", "username": "ahmed", "global_name": "أحمد", "avatar": "abc123"},
+    {"id": "3", "username": "ahmed", "global_name": "أحمد", "avatar": "abc123",
+     "avatar_decoration_data": {"asset": "a_deco1", "sku_id": "1"},
+     "collectibles": {"nameplate": {"asset": "nameplates/nameplates/twilight/", "palette": "violet", "label": "", "sku_id": "2"}},
+     "primary_guild": {"identity_guild_id": "100", "identity_enabled": True, "tag": "RUST", "badge": "bdg1"}},
     {"id": "4", "username": "sara", "global_name": "Sara", "avatar": None},
 ]
 GUILD = {
     "id": "100",
     "properties": {"name": "سيرفر الأصحاب", "owner_id": "3", "icon": None},
-    "roles": [{"id": "100", "permissions": str(1024 | 2048 | 65536)}],
+    "roles": [{"id": "100", "permissions": str(1024 | 2048 | 65536), "color": 0, "position": 0},
+              {"id": "200", "name": "Mods", "permissions": "0", "color": 0xE91E63, "position": 2},
+              {"id": "201", "name": "Members", "permissions": "0", "color": 0, "position": 1, "colors": {"primary_color": 0x3BA55C, "secondary_color": 0x2B8A4A, "tertiary_color": None}}],
     "channels": [
         {"id": "110", "type": 4, "name": "عام", "position": 0},
         {"id": "111", "type": 0, "name": "الدردشة", "position": 0, "parent_id": "110", "last_message_id": "0"},
@@ -143,6 +148,14 @@ async def gateway(request):
                          "user_guild_settings": {"entries": [], "version": 0},
                          "merged_members": [[{"user_id": "2", "roles": []}]]}
                 await c.send({"op": 0, "t": "READY", "s": 1, "d": ready})
+            elif op == 8:
+                roles = {"3": ["200", "201"], "4": ["201"], "2": []}
+                users = {"2": ME, "3": A, "4": S}
+                ids = p["d"].get("user_ids", [])
+                members = [{"user": users[i], "roles": roles[i], "nick": None} for i in ids if i in users]
+                ss = sessions[c.session]
+                ss["seq"] += 1
+                await c.send({"op": 0, "t": "GUILD_MEMBERS_CHUNK", "s": ss["seq"], "d": {"guild_id": "100", "members": members, "chunk_index": 0, "chunk_count": 1}})
             elif op == 6:
                 sid = p["d"].get("session_id")
                 if p["d"].get("token") != TOKEN or sid not in sessions:
@@ -245,6 +258,16 @@ async def mfa(request):
 async def avatar(request):
     log("cdn_avatar", user=request.match_info["uid"], q=request.query_string)
     return web.Response(body=IMG, content_type="image/png")
+
+def png(name):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "rb") as f:
+        return f.read()
+
+async def cdn_file(request):
+    path = request.path
+    log("cdn", path=path, q=request.query_string)
+    name = "deco.png" if "decoration" in path else "plate.png" if "collectibles" in path else "badge.png" if "guild-tag" in path else "defav.png"
+    return web.Response(body=png(name), content_type="image/png")
 
 async def img(request):
     log("img", path=request.path, query=dict(request.query), bytes=len(IMG))
@@ -361,6 +384,10 @@ app.router.add_post("/api/v9/auth/login", login)
 app.router.add_post("/api/v9/auth/mfa/totp", mfa)
 app.router.add_get("/img/{name}", img)
 app.router.add_get("/avatars/{uid}/{file}", avatar)
+app.router.add_get("/avatar-decoration-presets/{file}", cdn_file)
+app.router.add_get("/assets/collectibles/{tail:.*}", cdn_file)
+app.router.add_get("/guild-tag-badges/{g}/{file}", cdn_file)
+app.router.add_get("/embed/avatars/{file}", cdn_file)
 app.router.add_post("/control/post", c_post)
 app.router.add_post("/control/close", c_close)
 app.router.add_post("/control/op7", c_op7)

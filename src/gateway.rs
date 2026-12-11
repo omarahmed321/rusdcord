@@ -21,6 +21,24 @@ use crate::net;
 /// settings, deduplicated user objects. Kept small so READY stays simple.
 const CAPABILITIES: u64 = 1 | 4 | 8 | 16;
 
+/// Outgoing requests from the UI to the live connection, if there is one.
+static COMMANDS: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> = std::sync::Mutex::new(None);
+
+fn command(v: Value) {
+    if let Some(tx) = COMMANDS.lock().ok().and_then(|c| c.clone()) {
+        let _ = tx.send(v.to_string());
+    }
+}
+
+/// Asks for these members' roles and profiles (answered with GUILD_MEMBERS_CHUNK),
+/// the same request Discord's client makes for message authors.
+pub fn request_members(guild: u64, users: &[u64]) {
+    for chunk in users.chunks(100) {
+        let ids: Vec<String> = chunk.iter().map(|u| u.to_string()).collect();
+        command(json!({"op": 8, "d": {"guild_id": [guild.to_string()], "user_ids": ids, "presences": false}}));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Status {
     Connecting,
@@ -28,6 +46,9 @@ pub enum Status {
     Reconnecting(u64),
     AuthFailed,
 }
+
+/// A value handed once from the gateway task to the UI.
+pub type Shared<T> = std::sync::Arc<std::sync::Mutex<Option<T>>>;
 
 #[derive(Clone)]
 pub enum Event {
@@ -42,6 +63,7 @@ pub enum Event {
     ChannelDelete(u64),
     GuildUpsert(std::sync::Arc<std::sync::Mutex<Option<GuildRaw>>>),
     GuildDelete(u64),
+    Members(Shared<(u64, Vec<crate::model::MemberRaw>)>),
 }
 
 impl std::fmt::Debug for Event {
@@ -58,6 +80,7 @@ impl std::fmt::Debug for Event {
             Event::ChannelDelete(id) => write!(f, "ChannelDelete({id})"),
             Event::GuildUpsert(_) => f.write_str("GuildUpsert"),
             Event::GuildDelete(id) => write!(f, "GuildDelete({id})"),
+            Event::Members(_) => f.write_str("Members"),
         }
     }
 }
@@ -243,10 +266,15 @@ async fn connect_once(
     let mut next_beat = Instant::now() + interval;
     let mut acked = true;
     let mut identified = false;
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
     loop {
         let frame = tokio::select! {
             f = ws.next() => f,
+            Some(c) = cmd_rx.recv() => {
+                let _ = ws.send(WsMsg::text(c)).await;
+                continue;
+            }
             _ = tokio::time::sleep_until(next_beat) => {
                 if !acked {
                     // Zombie connection: no ack since the last beat.
@@ -346,6 +374,10 @@ async fn connect_once(
             }
             0 => {
                 let (Some(t), Some(d)) = (p.t, p.d) else { continue };
+                if (t == "READY" || t == "RESUMED")
+                    && let Ok(mut c) = COMMANDS.lock() {
+                        *c = Some(cmd_tx.clone());
+                    }
                 if t == "READY" {
                     if let Ok(r) = serde_json::from_str::<ReadyRaw>(d.get()) {
                         *session = Some(Session {
@@ -413,6 +445,17 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
         "CHANNEL_CREATE" | "CHANNEL_UPDATE" => Event::ChannelUpsert(wrap(serde_json::from_str::<ChannelRaw>(d).ok()?)),
         "CHANNEL_DELETE" => Event::ChannelDelete(serde_json::from_str::<IdOnly>(d).ok()?.id),
         "GUILD_CREATE" => Event::GuildUpsert(wrap(serde_json::from_str::<GuildRaw>(d).ok()?)),
+        "GUILD_MEMBERS_CHUNK" => {
+            #[derive(Deserialize)]
+            struct Chunk {
+                #[serde(deserialize_with = "snowflake")]
+                guild_id: u64,
+                #[serde(default)]
+                members: Vec<crate::model::MemberRaw>,
+            }
+            let c: Chunk = serde_json::from_str(d).ok()?;
+            Event::Members(wrap((c.guild_id, c.members)))
+        }
         "GUILD_DELETE" => {
             let g: IdOnly = serde_json::from_str(d).ok()?;
             if g.unavailable {

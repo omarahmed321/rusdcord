@@ -166,8 +166,10 @@ pub struct App {
     no_more: HashSet<u64>,
     errors: HashMap<u64, String>,
     images: Images,
-    /// Profile pictures, 64 px each.
+    /// Profile pictures (64 px), avatar decorations, server tag badges and nameplates.
     faces: Images,
+    /// (guild, user) pairs whose roles we already asked the gateway for.
+    asked_members: HashSet<(u64, u64)>,
     /// How many of the newest messages in the open channel get their pictures loaded.
     img_window: usize,
     /// The typed message is over Discord's limit; offer to send it as a file.
@@ -203,6 +205,8 @@ pub enum Message {
     Sent { channel: u64, nonce: String, result: Result<(), String> },
     ImageLoaded(String, Result<image::Handle, String>),
     FaceLoaded(String, Result<image::Handle, String>),
+    /// A decoration, badge or nameplate picture.
+    ExtraLoaded(String, Result<image::Handle, String>),
     Open(String),
     Logout,
     Done,
@@ -257,6 +261,7 @@ impl App {
             errors: HashMap::new(),
             images: Images::default(),
             faces: Images::default(),
+            asked_members: HashSet::new(),
             img_window: IMAGE_WINDOW,
             too_long: false,
             nonce: 0,
@@ -406,9 +411,12 @@ impl App {
                 self.loading.remove(&channel);
                 let Some(store) = &mut self.store else { return Task::none() };
                 match result {
-                    Ok(list) => {
+                    Ok(mut list) => {
                         if list.len() < 50 {
                             self.no_more.insert(channel);
+                        }
+                        for m in &mut list {
+                            store.absorb(m);
                         }
                         let entry = store.messages.entry(channel).or_default();
                         if older {
@@ -434,6 +442,7 @@ impl App {
                         self.errors.insert(channel, e);
                     }
                 }
+                self.ask_members(channel);
                 let mut tasks = vec![self.ack_open(), self.load_images()];
                 if !older {
                     tasks.push(operation::snap_to_end(self.scroll.clone()));
@@ -543,9 +552,15 @@ impl App {
                 };
                 self.images.insert(url, img);
             }
-            Message::FaceLoaded(url, r) => {
+            Message::FaceLoaded(url, r) | Message::ExtraLoaded(url, r) => {
                 let img = match r {
-                    Ok(h) => Img::Ready(h, 64 * 64 * 4),
+                    Ok(h) => {
+                        let n = match &h {
+                            image::Handle::Rgba { width, height, .. } => (*width as usize) * (*height as usize) * 4,
+                            _ => 64 * 64 * 4,
+                        };
+                        Img::Ready(h, n)
+                    }
                     Err(_) => Img::Failed,
                 };
                 self.faces.insert(url, img);
@@ -602,6 +617,13 @@ impl App {
                 return self.load_faces();
             }
             Event::Resumed => {}
+            Event::Members(cell) => {
+                let Some((guild, members)) = cell.lock().ok().and_then(|mut c| c.take()) else { return Task::none() };
+                if let Some(store) = &mut self.store {
+                    store.add_members(guild, members);
+                }
+                return self.load_faces();
+            }
             Event::MessageCreate(m) => {
                 let Some(store) = &mut self.store else { return Task::none() };
                 let cid = m.channel_id;
@@ -733,6 +755,8 @@ impl App {
                 reply: None,
                 nonce: Some(nonce.to_owned()),
                 kind: 0,
+                look: None,
+                member_roles: None,
                 pending: Some(false),
             });
         }
@@ -742,11 +766,35 @@ impl App {
     fn load_faces(&mut self) -> Task<Message> {
         let Some(store) = &self.store else { return Task::none() };
         let mut want: Vec<std::sync::Arc<str>> = Vec::new();
+        // (url, max width, max height)
+        let mut extras: Vec<(std::sync::Arc<str>, u32, u32)> = Vec::new();
+        let wear = |id: u64, plate: bool, extras: &mut Vec<(std::sync::Arc<str>, u32, u32)>| {
+            if let Some(look) = store.looks.get(&id) {
+                if let Some(d) = &look.decoration {
+                    extras.push((d.clone(), 96, 96));
+                }
+                if let Some(b) = &look.badge {
+                    extras.push((b.clone(), 32, 32));
+                }
+                if plate && let Some(n) = &look.nameplate {
+                    extras.push((n.clone(), 480, 96));
+                }
+            }
+        };
         if let Some(list) = self.channel.and_then(|c| store.messages.get(&c)) {
-            want.extend(list.iter().filter_map(|m| m.avatar.clone()));
+            let mut seen = HashSet::new();
+            for m in list {
+                want.extend(m.avatar.clone());
+                if seen.insert(m.author_id) {
+                    wear(m.author_id, false, &mut extras);
+                }
+            }
         }
         if self.guild.is_none() {
-            want.extend(store.dms.iter().take(40).filter_map(|id| store.channels.get(id)?.dm_user).filter_map(|u| store.avatars.get(&u).cloned()));
+            for u in store.dms.iter().take(40).filter_map(|id| store.channels.get(id)?.dm_user) {
+                want.extend(store.avatars.get(&u).cloned());
+                wear(u, true, &mut extras);
+            }
         }
         let mut out = Vec::new();
         for url in want {
@@ -757,7 +805,30 @@ impl App {
             self.faces.map.insert(u.clone(), Img::Loading);
             out.push(Task::perform(net::fetch_face(u.clone(), 64), move |r| Message::FaceLoaded(u.clone(), r)));
         }
+        for (url, w, h) in extras {
+            if self.faces.get(&url).is_some() {
+                continue;
+            }
+            let u = url.to_string();
+            self.faces.map.insert(u.clone(), Img::Loading);
+            out.push(Task::perform(net::fetch_image(u.clone(), w, h), move |r| Message::ExtraLoaded(u.clone(), r)));
+        }
         Task::batch(out)
+    }
+
+    /// Asks for the roles of message authors we don't know yet, so their
+    /// names get their role colours.
+    fn ask_members(&mut self, channel: u64) {
+        let Some(store) = &self.store else { return };
+        let Some(gid) = store.channels.get(&channel).and_then(|c| c.guild) else { return };
+        let Some(list) = store.messages.get(&channel) else { return };
+        let mut ids: Vec<u64> = list.iter().map(|m| m.author_id).filter(|u| *u != 0 && !store.knows_member(gid, *u)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.retain(|u| self.asked_members.insert((gid, *u)));
+        if !ids.is_empty() {
+            crate::gateway::request_members(gid, &ids);
+        }
     }
 
     fn load_images(&mut self) -> Task<Message> {
@@ -968,7 +1039,7 @@ impl App {
             // The icon is its own widget: inside one string, an Arabic name would
             // flip the paragraph to right-to-left and push the "#" to the far side.
             let icon: Element<'_, Message> = match c.kind {
-                1 => self.face(c.dm_user.unwrap_or(c.id), c.dm_user.and_then(|u| store.avatars.get(&u)).map(|a| &**a), &c.name, 32.0),
+                1 => self.dressed_face(store, c.dm_user.unwrap_or(c.id), c.dm_user.and_then(|u| store.avatars.get(&u)).map(|a| &**a), &c.name, 32.0),
                 3 => face_placeholder(c.id, &c.name, 32.0),
                 _ => text(prefix.trim_end()).size(15).color(FAINT).wrapping(text::Wrapping::None).into(),
             };
@@ -978,7 +1049,30 @@ impl App {
             if mentions > 0 {
                 r = r.push(Space::new().width(Length::Fill)).push(badge(mentions));
             }
-            let b = button(r.width(Length::Fill)).width(Length::Fill).padding([6, 8]).style(move |_, s| item_style(selected, s));
+            let plate = c.dm_user.and_then(|u| store.looks.get(&u)).and_then(|l| Some((l.nameplate.as_deref()?, l.plate_color)));
+            let content: Element<'_, Message> = match plate {
+                Some((url, color)) => {
+                    let mut st = iced::widget::Stack::new().push(container(r.width(Length::Fill)).padding([6, 8]));
+                    if let Some(Img::Ready(h, _)) = self.faces.get(url) {
+                        st = st.push_under(image(h.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Cover).opacity(0.85_f32));
+                    }
+                    if let Some(c) = color {
+                        let c = rgb(c);
+                        st = st.push_under(container(Space::new()).width(Length::Fill).height(Length::Fill).style(move |_| container::Style {
+                            background: Some(Background::Gradient(iced::Gradient::Linear(
+                                iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                                    .add_stop(0.0, Color { a: 0.0, ..c })
+                                    .add_stop(1.0, Color { a: 0.9, ..c }),
+                            ))),
+                            border: Border { radius: 4.0.into(), ..Border::default() },
+                            ..Default::default()
+                        }));
+                    }
+                    st.width(Length::Fill).clip(true).into()
+                }
+                None => container(r.width(Length::Fill)).padding([6, 8]).into(),
+            };
+            let b = button(content).width(Length::Fill).padding(0).style(move |_, s| item_style(selected, s));
             col = col.push(if c.is_text() { b.on_press(Message::SelectChannel(c.id)) } else { b });
         }
         let status = match self.status {
@@ -1089,15 +1183,14 @@ impl App {
             if let Some(r) = &m.reply {
                 body = body.push(text(format!("↱ {}: {}", r.author, r.snippet)).size(12).color(FAINT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None));
             }
-            let name_color = if m.author_id == store.me { Color::from_rgb8(0xc9, 0xcd, 0xfb) } else { Color::WHITE };
-            body = body.push(
-                row![
-                    text(m.author.to_string()).font(BOLD).color(name_color).shaping(text::Shaping::Advanced),
-                    text(m.time.clone()).size(12).color(FAINT)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
+            let name_color = store.name_color(guild, m.author_id).map(rgb).unwrap_or(Color::WHITE);
+            let mut head = row![text(m.author.to_string()).font(BOLD).color(name_color).shaping(text::Shaping::Advanced)].spacing(8).align_y(Alignment::Center);
+            if let Some(look) = store.looks.get(&m.author_id)
+                && let Some(tag) = &look.tag {
+                    head = head.push(self.server_tag(tag, look.badge.as_deref()));
+                }
+            head = head.push(text(m.time.clone()).size(12).color(FAINT));
+            body = body.push(head);
         }
         let content = if m.kind != 0 && m.kind != 19 && m.content.is_empty() {
             system_text(m.kind)
@@ -1182,11 +1275,11 @@ impl App {
         }
         let pad_top = if grouped { 2 } else { 12 };
         let left: Element<'_, Message> = if grouped {
-            Space::new().width(40).into()
+            Space::new().width(48).into()
         } else {
-            self.face(m.author_id, m.avatar.as_deref(), &m.author, 40.0)
+            self.dressed_face(store, m.author_id, m.avatar.as_deref(), &m.author, 40.0)
         };
-        container(row![Space::new().width(16), left, Space::new().width(14), body.width(Length::Fill), Space::new().width(16)])
+        container(row![Space::new().width(12), left, Space::new().width(10), body.width(Length::Fill), Space::new().width(16)])
             .padding(Padding { top: pad_top as f32, right: 0.0, bottom: 2.0, left: 0.0 })
             .width(Length::Fill)
             .style(move |_| if mentions_me { bg(MENTION_ROW) } else { container::Style::default() })
@@ -1273,12 +1366,44 @@ fn badge<'a>(n: u32) -> Element<'a, Message> {
 /// A round profile picture, or a coloured circle with the first letter while
 /// it loads or when the person has none.
 impl App {
+    /// A profile picture with its avatar decoration around it, in a square
+    /// 1.2 times the picture's size, the way Discord draws it.
+    fn dressed_face<'a>(&self, store: &Store, id: u64, url: Option<&str>, name: &str, size: f32) -> Element<'a, Message> {
+        let slot = (size * 1.2).round();
+        let face = container(self.face(id, url, name, size)).center(slot);
+        let deco = store.looks.get(&id).and_then(|l| l.decoration.as_deref()).and_then(|d| match self.faces.get(d) {
+            Some(Img::Ready(h, _)) => Some(h.clone()),
+            _ => None,
+        });
+        match deco {
+            Some(h) => iced::widget::Stack::new().push(face).push(image(h).width(slot).height(slot)).into(),
+            None => face.into(),
+        }
+    }
+
+    /// The small server tag pill shown after a name.
+    fn server_tag<'a>(&self, tag: &str, badge: Option<&str>) -> Element<'a, Message> {
+        let mut r = row![].spacing(3).align_y(Alignment::Center);
+        if let Some(Img::Ready(h, _)) = badge.and_then(|b| self.faces.get(b)) {
+            r = r.push(image(h.clone()).width(14).height(14));
+        }
+        r = r.push(text(tag.to_owned()).size(12).font(BOLD).color(TEXT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None));
+        container(r)
+            .padding([1, 5])
+            .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() })
+            .into()
+    }
+
     fn face<'a>(&self, id: u64, url: Option<&str>, name: &str, size: f32) -> Element<'a, Message> {
         if let Some(Img::Ready(h, _)) = url.and_then(|u| self.faces.get(u)) {
             return image(h.clone()).width(size).height(size).into();
         }
         face_placeholder(id, name, size)
     }
+}
+
+fn rgb(c: u32) -> Color {
+    Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
 fn face_placeholder<'a>(id: u64, name: &str, size: f32) -> Element<'a, Message> {
