@@ -19,8 +19,9 @@ permissions:
 
 jobs:
   linux:
-    # Built on an older Ubuntu so the binary runs on older glibc too (Arch/CachyOS are always newer).
-    runs-on: ubuntu-22.04
+    # Ubuntu 24.04: the oldest runner with PipeWire 1.0 headers, which the screen-share
+    # bindings need. The binary runs on glibc 2.39 or newer (Arch/CachyOS are always newer).
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:

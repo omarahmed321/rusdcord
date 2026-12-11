@@ -103,7 +103,7 @@ Screen share uses the same `fake_voice` as a stream server: run a second one wit
 
 Push a tag such as `v0.1.0`. The **Release** workflow then:
 
-1. builds the Linux binary on Ubuntu 22.04 and the Windows `.exe` with MSVC (static C runtime),
+1. builds the Linux binary on Ubuntu 24.04 (it runs on glibc 2.39 or newer; PipeWire 1.0 headers are needed for screen share) and the Windows `.exe` with MSVC (static C runtime),
 2. uploads both, a `.zip` for Windows, `SHA256SUMS` and a bundle of package files to a GitHub release,
 3. fills in the version and checksums in the AUR `PKGBUILD`s, the Scoop manifest (`bucket/rusdcord.json`) and the winget manifests, and commits them to `main`.
 

@@ -24,6 +24,7 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = String;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        Ok(Self { slot: ctx.flags })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut WinFrame, control: InternalCaptureControl) -> Result<(), Self::Error> {
