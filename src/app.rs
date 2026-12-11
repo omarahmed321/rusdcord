@@ -1,0 +1,1258 @@
+//! The window: login screen, server rail, channel list, messages, composer.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use iced::widget::{
+    Space, button, column, container, image, mouse_area, rich_text, row, scrollable, span, text, text_input,
+};
+use iced::widget::{Id, operation};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Subscription, Task, Theme, font};
+
+use crate::gateway::{self, Event, Status};
+use crate::model::{self, Message as Msg, Seg, Store};
+use crate::net;
+
+// ---------- colours ----------
+
+const BG: Color = Color::from_rgb8(0x31, 0x33, 0x38);
+const BG_SIDE: Color = Color::from_rgb8(0x2b, 0x2d, 0x31);
+const BG_RAIL: Color = Color::from_rgb8(0x1e, 0x1f, 0x22);
+const BG_INPUT: Color = Color::from_rgb8(0x38, 0x3a, 0x40);
+const HOVER: Color = Color::from_rgb8(0x40, 0x42, 0x49);
+const SELECTED: Color = Color::from_rgb8(0x4a, 0x4d, 0x55);
+const TEXT: Color = Color::from_rgb8(0xdb, 0xde, 0xe1);
+const MUTED: Color = Color::from_rgb8(0x94, 0x9b, 0xa4);
+const FAINT: Color = Color::from_rgb8(0x6d, 0x6f, 0x78);
+const ACCENT: Color = Color::from_rgb8(0x58, 0x65, 0xf2);
+const MENTION_BG: Color = Color::from_rgba8(0x58, 0x65, 0xf2, 0.3);
+const MENTION_FG: Color = Color::from_rgb8(0xc9, 0xcd, 0xfb);
+const MENTION_ROW: Color = Color::from_rgba8(0xf0, 0xb2, 0x32, 0.08);
+const LINK: Color = Color::from_rgb8(0x00, 0xa8, 0xfc);
+const RED: Color = Color::from_rgb8(0xf2, 0x3f, 0x43);
+const GREEN: Color = Color::from_rgb8(0x23, 0xa5, 0x59);
+
+pub const BOLD: Font = Font { weight: font::Weight::Bold, ..Font::with_name("Noto Sans") };
+
+pub fn theme(_: &App) -> Theme {
+    Theme::custom(
+        "rusdcord".to_string(),
+        iced::theme::Palette { background: BG, text: TEXT, primary: ACCENT, success: GREEN, warning: Color::from_rgb8(0xf0, 0xb2, 0x32), danger: RED },
+    )
+}
+
+// ---------- image cache ----------
+
+/// Decoded pictures are kept under this many bytes of RGBA, oldest out first.
+/// Decoded pictures kept in memory. Past this the oldest are dropped (they come
+/// back from the media proxy, already shrunk, if you scroll to them again).
+const IMAGE_BUDGET: usize = 16 * 1024 * 1024;
+/// Pictures load for this many of the newest messages, plus what you scroll to.
+const IMAGE_WINDOW: usize = 20;
+/// Discord's message length limit without Nitro.
+const MAX_MESSAGE: usize = 2000;
+
+enum Img {
+    Loading,
+    Ready(image::Handle, usize),
+    Failed,
+}
+
+#[derive(Default)]
+struct Images {
+    map: HashMap<String, Img>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl Images {
+    fn get(&self, url: &str) -> Option<&Img> {
+        self.map.get(url)
+    }
+
+    fn insert(&mut self, url: String, img: Img) {
+        if let Img::Ready(_, n) = &img {
+            self.bytes += n;
+        }
+        if let Some(Img::Ready(_, n)) = self.map.insert(url.clone(), img) {
+            self.bytes -= n;
+        }
+        self.order.retain(|u| *u != url);
+        self.order.push_back(url);
+        let mut freed = false;
+        while self.bytes > IMAGE_BUDGET {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(Img::Ready(_, n)) = self.map.remove(&old) {
+                self.bytes -= n;
+                freed = true;
+            }
+        }
+        if freed {
+            trim_heap();
+        }
+    }
+
+    /// Forgets pictures not in `keep` once over half the budget.
+    fn prune(&mut self, keep: &HashSet<&str>) {
+        if self.bytes < IMAGE_BUDGET / 2 {
+            return;
+        }
+        let drop: Vec<String> = self.order.iter().filter(|u| !keep.contains(u.as_str())).cloned().collect();
+        let freed = !drop.is_empty();
+        for u in drop {
+            if let Some(Img::Ready(_, n)) = self.map.remove(&u) {
+                self.bytes -= n;
+            }
+            self.order.retain(|x| *x != u);
+        }
+        if freed {
+            trim_heap();
+        }
+    }
+}
+
+/// Hands freed memory back to the OS right away (glibc keeps it otherwise).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn trim_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    // SAFETY: plain glibc call; safe at any time.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub fn trim_heap() {}
+
+
+// ---------- state ----------
+
+#[derive(Default)]
+struct Login {
+    token: String,
+    email: String,
+    password: String,
+    code: String,
+    ticket: Option<String>,
+    busy: bool,
+    error: Option<String>,
+}
+
+pub struct App {
+    token: Option<String>,
+    login: Login,
+    store: Option<Store>,
+    status: Status,
+    guild: Option<u64>,
+    channel: Option<u64>,
+    composer: String,
+    loading: HashSet<u64>,
+    no_more: HashSet<u64>,
+    errors: HashMap<u64, String>,
+    images: Images,
+    /// How many of the newest messages in the open channel get their pictures loaded.
+    img_window: usize,
+    /// The typed message is over Discord's limit; offer to send it as a file.
+    too_long: bool,
+    nonce: u64,
+    scroll: Id,
+    input: Id,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    TokenChanged(String),
+    EmailChanged(String),
+    PasswordChanged(String),
+    CodeChanged(String),
+    LoginToken,
+    LoginBack,
+    LoginPassword,
+    LoginMfa,
+    LoginResult(Result<(Option<String>, Option<String>), String>),
+    Gateway(Event),
+    SelectGuild(Option<u64>),
+    SelectChannel(u64),
+    Loaded { channel: u64, older: bool, result: Result<Vec<Msg>, String> },
+    LoadOlder,
+    Scrolled(scrollable::Viewport),
+    Composer(String),
+    Send,
+    UploadLong,
+    CancelLong,
+    Sent { channel: u64, nonce: String, result: Result<(), String> },
+    ImageLoaded(String, Result<image::Handle, String>),
+    Open(String),
+    Logout,
+    Done,
+}
+
+fn token_path() -> Option<std::path::PathBuf> {
+    Some(dirs::config_dir()?.join("rusdcord").join("token"))
+}
+
+fn load_token() -> Option<String> {
+    if let Ok(t) = std::env::var("RUSDCORD_TOKEN")
+        && !t.trim().is_empty()
+    {
+        return Some(t);
+    }
+    let t = std::fs::read_to_string(token_path()?).ok()?;
+    let t = t.trim().to_owned();
+    (!t.is_empty()).then_some(t)
+}
+
+fn save_token(t: &str) {
+    let Some(p) = token_path() else { return };
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(&p, t);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn delete_token() {
+    if let Some(p) = token_path() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+impl App {
+    pub fn new() -> (Self, Task<Message>) {
+        let app = App {
+            token: load_token(),
+            login: Login::default(),
+            store: None,
+            status: Status::Connecting,
+            guild: None,
+            channel: None,
+            composer: String::new(),
+            loading: HashSet::new(),
+            no_more: HashSet::new(),
+            errors: HashMap::new(),
+            images: Images::default(),
+            img_window: IMAGE_WINDOW,
+            too_long: false,
+            nonce: 0,
+            scroll: Id::unique(),
+            input: Id::unique(),
+        };
+        (app, Task::none())
+    }
+
+    pub fn title(&self) -> String {
+        let unread = self.store.as_ref().map(|s| s.dm_unread() + s.guilds.iter().map(|g| s.guild_unread(g).1).sum::<u32>()).unwrap_or(0);
+        if unread > 0 { format!("({unread}) rusdcord") } else { "rusdcord".into() }
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        match &self.token {
+            Some(t) => Subscription::run_with(t.clone(), |t| {
+                let t = t.clone();
+                iced::stream::channel(64, async move |out| gateway::run(t, out).await)
+            })
+            .map(Message::Gateway),
+            None => Subscription::none(),
+        }
+    }
+
+    fn tok(&self) -> String {
+        self.token.clone().unwrap_or_default()
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::TokenChanged(s) => self.login.token = s,
+            Message::EmailChanged(s) => self.login.email = s,
+            Message::PasswordChanged(s) => self.login.password = s,
+            Message::CodeChanged(s) => self.login.code = s,
+            Message::LoginBack => {
+                self.login.ticket = None;
+                self.login.code.clear();
+                self.login.error = None;
+            }
+            Message::LoginToken => {
+                let t = self.login.token.trim().trim_matches('"').to_owned();
+                if !t.is_empty() {
+                    save_token(&t);
+                    self.token = Some(t);
+                    self.login = Login::default();
+                    self.status = Status::Connecting;
+                }
+            }
+            Message::LoginPassword => {
+                if self.login.email.is_empty() || self.login.password.is_empty() {
+                    return Task::none();
+                }
+                self.login.busy = true;
+                self.login.error = None;
+                let (e, p) = (self.login.email.clone(), self.login.password.clone());
+                return Task::perform(net::login(e, p), |r| {
+                    Message::LoginResult(r.map(|x| match x {
+                        net::LoginResult::Token(t) => (Some(t), None),
+                        net::LoginResult::Mfa(ticket) => (None, Some(ticket)),
+                    }))
+                });
+            }
+            Message::LoginMfa => {
+                let Some(ticket) = self.login.ticket.clone() else { return Task::none() };
+                self.login.busy = true;
+                let code = self.login.code.trim().replace(' ', "");
+                return Task::perform(net::login_mfa(ticket, code), |r| Message::LoginResult(r.map(|t| (Some(t), None))));
+            }
+            Message::LoginResult(r) => {
+                self.login.busy = false;
+                match r {
+                    Ok((Some(t), _)) => {
+                        save_token(&t);
+                        self.token = Some(t);
+                        self.login = Login::default();
+                    }
+                    Ok((None, Some(ticket))) => self.login.ticket = Some(ticket),
+                    Ok(_) => {}
+                    Err(e) => self.login.error = Some(e),
+                }
+            }
+            Message::Gateway(ev) => return self.on_event(ev),
+            Message::SelectGuild(g) => {
+                self.guild = g;
+                // Open the first unread or first text channel.
+                if let Some(store) = &self.store {
+                    let list: Vec<u64> = match g {
+                        Some(gid) => store.guilds.iter().find(|x| x.id == gid).map(|x| x.channels.clone()).unwrap_or_default(),
+                        None => store.dms.clone(),
+                    };
+                    let pick = list
+                        .iter()
+                        .filter_map(|id| store.channels.get(id))
+                        .find(|c| c.is_text() && c.visible)
+                        .map(|c| c.id);
+                    if let Some(c) = pick
+                        && g.is_some() {
+                            return self.update(Message::SelectChannel(c));
+                        }
+                }
+                if g.is_none() {
+                    self.channel = None;
+                }
+            }
+            Message::SelectChannel(id) => {
+                self.channel = Some(id);
+                self.img_window = IMAGE_WINDOW;
+                self.composer.clear();
+                let mut tasks = vec![operation::focus(self.input.clone())];
+                if let Some(store) = &mut self.store {
+                    store.touch(id);
+                    if !store.messages.contains_key(&id) && !self.loading.contains(&id) {
+                        self.loading.insert(id);
+                        self.errors.remove(&id);
+                        tasks.push(Task::perform(net::fetch_messages(self.token.clone().unwrap_or_default(), id, None), move |r| {
+                            Message::Loaded { channel: id, older: false, result: r }
+                        }));
+                    } else {
+                        tasks.push(self.ack_open());
+                        tasks.push(self.load_images());
+                    }
+                }
+                tasks.push(operation::snap_to_end(self.scroll.clone()));
+                return Task::batch(tasks);
+            }
+            Message::Loaded { channel, older, result } => {
+                self.loading.remove(&channel);
+                let Some(store) = &mut self.store else { return Task::none() };
+                match result {
+                    Ok(list) => {
+                        if list.len() < 50 {
+                            self.no_more.insert(channel);
+                        }
+                        let entry = store.messages.entry(channel).or_default();
+                        if older {
+                            for m in list.into_iter().rev() {
+                                if !entry.iter().any(|x| x.id == m.id) {
+                                    entry.push_front(m);
+                                }
+                            }
+                            while entry.len() > model::MAX_MESSAGES {
+                                entry.pop_back();
+                            }
+                        } else {
+                            let pending: Vec<Msg> = entry.drain(..).filter(|m| m.pending.is_some()).collect();
+                            entry.extend(list);
+                            entry.extend(pending);
+                        }
+                        if let Some(last) = entry.back().map(|m| m.id)
+                            && let Some(c) = store.channels.get_mut(&channel) {
+                                c.last_message_id = c.last_message_id.max(last);
+                            }
+                    }
+                    Err(e) => {
+                        self.errors.insert(channel, e);
+                    }
+                }
+                let mut tasks = vec![self.ack_open(), self.load_images()];
+                if !older {
+                    tasks.push(operation::snap_to_end(self.scroll.clone()));
+                }
+                return Task::batch(tasks);
+            }
+            Message::Scrolled(v) => {
+                // Load pictures for messages as they scroll into view.
+                let Some(len) = self.channel.and_then(|c| self.store.as_ref()?.messages.get(&c)).map(|l| l.len()) else {
+                    return Task::none();
+                };
+                let content = v.content_bounds().height.max(1.0);
+                let view = v.bounds().height;
+                let from_bottom = (content - view - v.absolute_offset().y).max(0.0) + view;
+                let want = ((from_bottom / content) * len as f32).ceil() as usize + 10;
+                if want > self.img_window + 5 {
+                    self.img_window = want.min(len);
+                    return self.load_images();
+                }
+                return Task::none();
+            }
+            Message::LoadOlder => {
+                let Some(id) = self.channel else { return Task::none() };
+                let Some(store) = &self.store else { return Task::none() };
+                if self.loading.contains(&id) || self.no_more.contains(&id) {
+                    return Task::none();
+                }
+                let before = store.messages.get(&id).and_then(|l| l.iter().find(|m| m.id != 0)).map(|m| m.id);
+                if let Some(b) = before {
+                    self.loading.insert(id);
+                    return Task::perform(net::fetch_messages(self.tok(), id, Some(b)), move |r| Message::Loaded {
+                        channel: id,
+                        older: true,
+                        result: r,
+                    });
+                }
+            }
+            Message::Composer(s) => {
+                self.composer = s;
+                if self.too_long && self.composer.chars().count() <= MAX_MESSAGE {
+                    self.too_long = false;
+                }
+            }
+            Message::CancelLong => self.too_long = false,
+            Message::UploadLong => {
+                // Like Discord: a message over the limit goes up as message.txt.
+                let content = self.composer.trim().to_owned();
+                let Some(id) = self.channel else { return Task::none() };
+                if content.is_empty() {
+                    return Task::none();
+                }
+                self.too_long = false;
+                self.composer.clear();
+                let nonce = self.next_nonce();
+                let attachment = model::Attachment {
+                    filename: "message.txt".into(),
+                    url: String::new(),
+                    preview: None,
+                    width: 0,
+                    height: 0,
+                    size: content.len() as u64,
+                };
+                self.push_pending(id, String::new(), vec![attachment], &nonce);
+                let n2 = nonce.clone();
+                return Task::batch([
+                    Task::perform(net::send_text_file(self.tok(), id, content, nonce), move |r| Message::Sent { channel: id, nonce: n2.clone(), result: r }),
+                    operation::snap_to_end(self.scroll.clone()),
+                ]);
+            }
+            Message::Send => {
+                let content = self.composer.trim().to_owned();
+                let Some(id) = self.channel else { return Task::none() };
+                if content.is_empty() {
+                    return Task::none();
+                }
+                if content.chars().count() > MAX_MESSAGE {
+                    self.too_long = true;
+                    return Task::none();
+                }
+                self.composer.clear();
+                let nonce = self.next_nonce();
+                self.push_pending(id, content.clone(), Vec::new(), &nonce);
+                let n2 = nonce.clone();
+                return Task::batch([
+                    Task::perform(net::send_message(self.tok(), id, content, nonce), move |r| Message::Sent { channel: id, nonce: n2.clone(), result: r }),
+                    operation::snap_to_end(self.scroll.clone()),
+                ]);
+            }
+            Message::Sent { channel, nonce, result } => {
+                if let Err(e) = result
+                    && let Some(list) = self.store.as_mut().and_then(|s| s.messages.get_mut(&channel))
+                        && let Some(m) = list.iter_mut().find(|m| m.pending.is_some() && m.nonce.as_deref() == Some(&nonce)) {
+                            m.pending = Some(true);
+                            m.embeds.push((Some("Not sent".into()), Some(e), None));
+                        }
+            }
+            Message::ImageLoaded(url, r) => {
+                let img = match r {
+                    Ok(h) => {
+                        let n = match &h {
+                            image::Handle::Rgba { width, height, .. } => (*width as usize) * (*height as usize) * 4,
+                            _ => 0,
+                        };
+                        Img::Ready(h, n)
+                    }
+                    Err(_) => Img::Failed,
+                };
+                self.images.insert(url, img);
+            }
+            Message::Open(url) => {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    let _ = open::that_detached(url);
+                }
+            }
+            Message::Logout => {
+                delete_token();
+                self.token = None;
+                self.store = None;
+                self.channel = None;
+                self.guild = None;
+                self.images = Images::default();
+            }
+            Message::Done => {}
+        }
+        Task::none()
+    }
+
+    fn on_event(&mut self, ev: Event) -> Task<Message> {
+        match ev {
+            Event::Status(s) => {
+                if matches!(s, Status::AuthFailed) {
+                    delete_token();
+                    self.token = None;
+                    self.store = None;
+                    self.login.error = Some("Discord rejected the token. Log in again.".into());
+                }
+                self.status = s;
+            }
+            Event::Ready(cell) => {
+                let Some(mut store) = cell.lock().ok().and_then(|mut c| c.take()) else { return Task::none() };
+                // Keep nothing stale: refetch the open channel.
+                self.loading.clear();
+                self.no_more.clear();
+                if let Some(g) = self.guild
+                    && !store.guilds.iter().any(|x| x.id == g) {
+                        self.guild = None;
+                        self.channel = None;
+                    }
+                if let Some(c) = self.channel {
+                    if store.channels.contains_key(&c) {
+                        store.touch(c);
+                        self.store = Some(store);
+                        self.loading.insert(c);
+                        return Task::perform(net::fetch_messages(self.tok(), c, None), move |r| Message::Loaded { channel: c, older: false, result: r });
+                    }
+                    self.channel = None;
+                }
+                self.store = Some(store);
+            }
+            Event::Resumed => {}
+            Event::MessageCreate(m) => {
+                let Some(store) = &mut self.store else { return Task::none() };
+                let cid = m.channel_id;
+                let mine = m.author_id == store.me;
+                let mentions_me = store.mentions_me(&m);
+                let is_dm = store.channels.get(&cid).is_some_and(|c| c.guild.is_none());
+                let id = m.id;
+                if is_dm {
+                    store.sort_dms_bump(cid);
+                }
+                store.push_message(*m);
+                if self.channel == Some(cid) {
+                    let r = store.read.entry(cid).or_default();
+                    r.last_read = id;
+                    r.mentions = 0;
+                    let tok = self.tok();
+                    return Task::batch([
+                        if mine { Task::none() } else { Task::perform(net::ack(tok, cid, id), |_| Message::Done) },
+                        self.load_images(),
+                    ]);
+                }
+                let r = store.read.entry(cid).or_default();
+                if mine {
+                    r.last_read = id;
+                    r.mentions = 0;
+                } else if mentions_me || (is_dm && !store.channels.get(&cid).is_some_and(|c| c.muted)) {
+                    r.mentions += 1;
+                }
+            }
+            Event::MessageUpdate { id, channel, content, msg } => {
+                if let Some(list) = self.store.as_mut().and_then(|s| s.messages.get_mut(&channel))
+                    && let Some(m) = list.iter_mut().find(|m| m.id == id) {
+                        match msg {
+                            Some(full) => *m = *full,
+                            None => {
+                                if let Some(c) = content {
+                                    m.content = c;
+                                    m.edited = true;
+                                }
+                            }
+                        }
+                    }
+            }
+            Event::MessageDelete { id, channel } => {
+                if let Some(list) = self.store.as_mut().and_then(|s| s.messages.get_mut(&channel)) {
+                    list.retain(|m| m.id != id);
+                }
+            }
+            Event::MessageAck { channel, message, mentions } => {
+                if let Some(store) = &mut self.store {
+                    let r = store.read.entry(channel).or_default();
+                    r.last_read = r.last_read.max(message);
+                    r.mentions = mentions;
+                }
+            }
+            Event::ChannelUpsert(cell) => {
+                if let (Some(store), Some(c)) = (&mut self.store, cell.lock().ok().and_then(|mut c| c.take())) {
+                    store.channel_event(c);
+                }
+            }
+            Event::ChannelDelete(id) => {
+                if let Some(store) = &mut self.store {
+                    store.remove_channel(id);
+                }
+                if self.channel == Some(id) {
+                    self.channel = None;
+                }
+            }
+            Event::GuildUpsert(cell) => {
+                if let (Some(store), Some(g)) = (&mut self.store, cell.lock().ok().and_then(|mut c| c.take())) {
+                    store.add_guild(g, None);
+                }
+            }
+            Event::GuildDelete(id) => {
+                if let Some(store) = &mut self.store {
+                    store.remove_guild(id);
+                }
+                if self.guild == Some(id) {
+                    self.guild = None;
+                    self.channel = None;
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// Marks the open channel read, locally and on Discord.
+    fn ack_open(&mut self) -> Task<Message> {
+        let Some(id) = self.channel else { return Task::none() };
+        let Some(store) = &mut self.store else { return Task::none() };
+        let Some(last) = store.messages.get(&id).and_then(|l| l.iter().rev().find(|m| m.id != 0)).map(|m| m.id) else {
+            return Task::none();
+        };
+        let r = store.read.entry(id).or_default();
+        let needs = last > r.last_read || r.mentions > 0;
+        r.last_read = r.last_read.max(last);
+        r.mentions = 0;
+        if needs { Task::perform(net::ack(self.tok(), id, last), |_| Message::Done) } else { Task::none() }
+    }
+
+    /// Starts downloads for pictures in the open channel; forgets others when over budget.
+    /// A nonce in Discord's own shape: a snowflake for "now".
+    fn next_nonce(&mut self) -> String {
+        self.nonce += 1;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        (((now.saturating_sub(1_420_070_400_000)) << 22) + self.nonce).to_string()
+    }
+
+    /// Shows our message at once (dimmed) until the gateway echoes it back with the same nonce.
+    fn push_pending(&mut self, channel: u64, content: String, attachments: Vec<model::Attachment>, nonce: &str) {
+        let Some(store) = &mut self.store else { return };
+        let me = store.me;
+        let name: std::sync::Arc<str> = store.my_name.clone().into();
+        if let Some(list) = store.messages.get_mut(&channel) {
+            list.push_back(Msg {
+                id: 0,
+                channel_id: channel,
+                author_id: me,
+                author: name,
+                content,
+                time: chrono::Local::now().format("%H:%M").to_string(),
+                edited: false,
+                attachments,
+                embeds: Vec::new(),
+                mention_ids: Vec::new(),
+                mention_roles: Vec::new(),
+                mention_everyone: false,
+                reply: None,
+                nonce: Some(nonce.to_owned()),
+                kind: 0,
+                pending: Some(false),
+            });
+        }
+    }
+
+    fn load_images(&mut self) -> Task<Message> {
+        let Some(id) = self.channel else { return Task::none() };
+        let Some(list) = self.store.as_ref().and_then(|s| s.messages.get(&id)) else { return Task::none() };
+        let mut tasks = Vec::new();
+        let mut keep = HashSet::new();
+        // Only the newest messages and the ones scrolled to.
+        for m in list.iter().rev().take(self.img_window) {
+            for a in &m.attachments {
+                if let Some(url) = &a.preview {
+                    keep.insert(url.as_str());
+                    if self.images.get(url).is_none() {
+                        let (w, h) = model::fit(a.width, a.height);
+                        let u = url.clone();
+                        tasks.push((u.clone(), Task::perform(net::fetch_image(u.clone(), w, h), move |r| Message::ImageLoaded(u.clone(), r))));
+                    }
+                }
+            }
+        }
+        let keep_owned: HashSet<String> = keep.iter().map(|s| s.to_string()).collect();
+        let keep_ref: HashSet<&str> = keep_owned.iter().map(String::as_str).collect();
+        self.images.prune(&keep_ref);
+        let mut out = Vec::new();
+        for (u, t) in tasks {
+            self.images.map.insert(u, Img::Loading);
+            out.push(t);
+        }
+        Task::batch(out)
+    }
+
+    // ---------- views ----------
+
+    pub fn view(&self) -> Element<'_, Message> {
+        if self.token.is_none() {
+            return self.view_login();
+        }
+        let Some(store) = &self.store else {
+            let label = match self.status {
+                Status::Reconnecting(s) => format!("Can't reach Discord. Retrying in {s}s…"),
+                _ => "Connecting…".into(),
+            };
+            return container(column![text(label).size(18).color(MUTED), button(text("Log out")).on_press(Message::Logout)].spacing(12).align_x(Alignment::Center))
+                .center(Length::Fill)
+                .style(|_| bg(BG))
+                .into();
+        };
+        row![self.view_rail(store), self.view_channels(store), self.view_chat(store)].into()
+    }
+
+    fn view_login(&self) -> Element<'_, Message> {
+        let l = &self.login;
+        // Discord-like layout and colours, with rusdcord's own name and a spot for its logo.
+        let label = |t: &'static str| text(t).size(12).font(BOLD).color(Color::from_rgb8(0xb5, 0xba, 0xc1));
+        let field = |p: &str, v: &str| text_input(p, v).padding(10).size(15).style(login_input_style);
+        let wide_button = |t: &'static str, msg: Option<Message>| {
+            button(container(text(t).size(15).font(BOLD).color(Color::WHITE)).center_x(Length::Fill))
+                .width(Length::Fill)
+                .padding([11, 16])
+                .style(|_, s| primary_style(s))
+                .on_press_maybe(msg)
+        };
+
+        // Left: email + password (or the 2-step code), like Discord's main form.
+        let mut left = column![
+            container(logo_placeholder()).center_x(Length::Fill),
+            Space::new().height(4),
+            container(text("Welcome back!").size(24).font(BOLD).color(Color::WHITE)).center_x(Length::Fill),
+            container(text("Log in to rusdcord").size(15).color(Color::from_rgb8(0xb5, 0xba, 0xc1))).center_x(Length::Fill),
+            Space::new().height(12),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+        if l.ticket.is_some() {
+            left = left
+                .push(label("2-STEP CODE"))
+                .push(field("6-digit code from your authenticator app", &l.code).on_input(Message::CodeChanged).on_submit(Message::LoginMfa))
+                .push(Space::new().height(10))
+                .push(wide_button(if l.busy { "Checking…" } else { "Verify" }, (!l.busy).then_some(Message::LoginMfa)))
+                .push(button(text("Back").size(13).color(LINK)).padding(0).style(|_, _| button::Style::default()).on_press(Message::LoginBack));
+        } else {
+            left = left
+                .push(label("EMAIL OR PHONE NUMBER"))
+                .push(field("", &l.email).on_input(Message::EmailChanged).on_submit(Message::LoginPassword))
+                .push(Space::new().height(8))
+                .push(label("PASSWORD"))
+                .push(field("", &l.password).secure(true).on_input(Message::PasswordChanged).on_submit(Message::LoginPassword))
+                .push(Space::new().height(14))
+                .push(wide_button(if l.busy { "Logging in…" } else { "Log In" }, (!l.busy).then_some(Message::LoginPassword)));
+        }
+        if let Some(e) = &l.error {
+            left = left.push(Space::new().height(4)).push(text(e.clone()).size(14).color(Color::from_rgb8(0xfa, 0x77, 0x7c)).shaping(text::Shaping::Advanced));
+        }
+
+        // Right: token login, where Discord shows its QR code.
+        let right = column![
+            Space::new().height(28),
+            container(text("Log in with a token").size(20).font(BOLD).color(Color::WHITE)).center_x(Length::Fill),
+            container(text("Paste your account token to sign in without a password.").size(14).color(Color::from_rgb8(0xb5, 0xba, 0xc1)).center()).center_x(Length::Fill),
+            Space::new().height(12),
+            label("TOKEN"),
+            field("", &l.token).secure(true).on_input(Message::TokenChanged).on_submit(Message::LoginToken),
+            Space::new().height(10),
+            wide_button("Log In with Token", Some(Message::LoginToken)),
+            Space::new().height(Length::Fill),
+            text("Discord's terms don't allow third-party clients. Using one can get an account banned.").size(12).color(FAINT),
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
+        let card = container(row![left, right].spacing(48).height(Length::Shrink))
+            .padding(32)
+            .max_width(784)
+            .style(|_| container::Style {
+                background: Some(Background::Color(BG)),
+                border: Border { radius: 8.0.into(), ..Border::default() },
+                shadow: iced::Shadow { color: Color::from_rgba8(0, 0, 0, 0.35), offset: iced::Vector::new(0.0, 4.0), blur_radius: 24.0 },
+                ..Default::default()
+            });
+        container(card).center(Length::Fill).padding(24).style(|_| container::Style {
+            background: Some(Background::Gradient(iced::Gradient::Linear(
+                iced::gradient::Linear::new(iced::Radians(2.4))
+                    .add_stop(0.0, Color::from_rgb8(0x40, 0x4e, 0xed))
+                    .add_stop(0.55, Color::from_rgb8(0x2a, 0x2f, 0x8a))
+                    .add_stop(1.0, Color::from_rgb8(0x1e, 0x1f, 0x22)),
+            ))),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn view_rail<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
+        let dm_mentions = store.dm_unread();
+        let mut col = column![rail_button("DM", self.guild.is_none(), false, dm_mentions, Message::SelectGuild(None))]
+            .spacing(8)
+            .padding([12, 0])
+            .align_x(Alignment::Center);
+        col = col.push(container(Space::new().width(32).height(2)).style(|_| bg(HOVER)));
+        for g in &store.guilds {
+            let (unread, mentions) = store.guild_unread(g);
+            col = col.push(rail_button(&initials(&g.name), self.guild == Some(g.id), unread, mentions, Message::SelectGuild(Some(g.id))));
+        }
+        container(scrollable(col).width(72).height(Length::Fill).direction(thin_scroll())).style(|_| bg(BG_RAIL)).into()
+    }
+
+    fn view_channels<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
+        let (title, ids): (String, &[u64]) = match self.guild.and_then(|g| store.guilds.iter().find(|x| x.id == g)) {
+            Some(g) => (g.name.clone(), &g.channels),
+            None => ("Direct Messages".into(), &store.dms),
+        };
+        let mut col = column![].spacing(1).padding([8, 8]);
+        for id in ids {
+            let Some(c) = store.channels.get(id) else { continue };
+            if !c.visible {
+                continue;
+            }
+            if c.kind == 4 {
+                col = col.push(container(text(c.name.to_uppercase()).size(11).font(BOLD).color(FAINT).shaping(text::Shaping::Advanced)).padding(Padding { top: 12.0, right: 4.0, bottom: 4.0, left: 4.0 }));
+                continue;
+            }
+            let unread = store.is_unread(c) && !c.muted;
+            let mentions = store.mentions(c.id);
+            let selected = self.channel == Some(c.id);
+            let prefix = match c.kind {
+                0 => "# ",
+                5 => "📢 ",
+                2 | 13 => "🔊 ",
+                15 | 16 => "💬 ",
+                1 | 3 => "@ ",
+                _ => "# ",
+            };
+            let color = if selected || unread { Color::WHITE } else if c.muted || !c.is_text() { FAINT } else { MUTED };
+            // The icon is its own widget: inside one string, an Arabic name would
+            // flip the paragraph to right-to-left and push the "#" to the far side.
+            let icon = text(prefix.trim_end()).size(15).color(FAINT).wrapping(text::Wrapping::None);
+            let label = text(c.name.clone()).size(15).color(color).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None);
+            let label = if unread { label.font(BOLD) } else { label };
+            let mut r = row![icon, label].align_y(Alignment::Center).spacing(6);
+            if mentions > 0 {
+                r = r.push(Space::new().width(Length::Fill)).push(badge(mentions));
+            }
+            let b = button(r.width(Length::Fill)).width(Length::Fill).padding([6, 8]).style(move |_, s| item_style(selected, s));
+            col = col.push(if c.is_text() { b.on_press(Message::SelectChannel(c.id)) } else { b });
+        }
+        let status = match self.status {
+            Status::Connected => (GREEN, store.my_name.clone()),
+            Status::Reconnecting(s) => (RED, format!("reconnecting in {s}s")),
+            Status::Connecting => (Color::from_rgb8(0xf0, 0xb2, 0x32), "connecting…".to_owned()),
+            Status::AuthFailed => (RED, "logged out".to_owned()),
+        };
+        let status = row![text("●").size(13).color(status.0), text(status.1).size(13).color(status.0).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        let footer = container(
+            row![status, Space::new().width(Length::Fill), button(text("Log out").size(12)).padding([4, 8]).style(|_, s| item_style(false, s)).on_press(Message::Logout)]
+                .align_y(Alignment::Center),
+        )
+        .padding([8, 10])
+        .style(|_| bg(Color::from_rgb8(0x23, 0x24, 0x28)));
+        container(column![
+            container(text(title).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)).padding([14, 16]).width(Length::Fill),
+            scrollable(col).height(Length::Fill).direction(thin_scroll()),
+            footer,
+        ])
+        .width(240)
+        .height(Length::Fill)
+        .style(|_| bg(BG_SIDE))
+        .into()
+    }
+
+    fn view_chat<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
+        let Some(cid) = self.channel else {
+            return container(text("Pick a channel").color(FAINT)).center(Length::Fill).style(|_| bg(BG)).into();
+        };
+        let ch = store.channels.get(&cid);
+        let name = ch.map(|c| c.name.clone()).unwrap_or_default();
+        let guild = ch.and_then(|c| c.guild);
+        let header = container(
+            row![
+                text(if guild.is_some() { "#" } else { "@" }).size(18).color(FAINT),
+                text(name.clone()).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+            .padding([14, 16])
+            .width(Length::Fill)
+            .style(|_| container::Style { border: Border { color: BG_RAIL, width: 0.0, radius: 0.0.into() }, ..bg(BG) });
+
+        let mut col = column![].spacing(0).padding([8, 0]);
+        if self.loading.contains(&cid) {
+            col = col.push(container(text("Loading…").color(FAINT)).padding(16));
+        } else if !self.no_more.contains(&cid) && store.messages.get(&cid).is_some_and(|l| !l.is_empty()) {
+            col = col.push(container(button(text("Load older messages").size(13)).style(|_, s| item_style(false, s)).on_press(Message::LoadOlder)).center_x(Length::Fill).padding(8));
+        }
+        if let Some(e) = self.errors.get(&cid) {
+            col = col.push(container(text(format!("Couldn't load messages: {e}")).color(RED)).padding(16));
+        }
+        if let Some(list) = store.messages.get(&cid) {
+            let mut prev: Option<&Msg> = None;
+            for m in list {
+                let grouped = prev.is_some_and(|p| p.author_id == m.author_id && m.reply.is_none() && p.time.get(..13) == m.time.get(..13) && p.kind == 0);
+                col = col.push(self.view_message(store, m, guild, grouped));
+                prev = Some(m);
+            }
+        }
+        let messages = scrollable(col).id(self.scroll.clone()).anchor_bottom().on_scroll(Message::Scrolled).height(Length::Fill).width(Length::Fill).direction(thin_scroll());
+        let len = self.composer.chars().count();
+        let mut composer = row![
+            text_input(&format!("Message {}{name}", if guild.is_some() { "#" } else { "@" }), &self.composer)
+                .id(self.input.clone())
+                .on_input(Message::Composer)
+                .on_submit(Message::Send)
+                .padding(12)
+                .size(15)
+                .style(input_style)
+        ]
+        .align_y(Alignment::Center)
+        .spacing(8);
+        if len > MAX_MESSAGE - 200 {
+            composer = composer.push(text(format!("{}", MAX_MESSAGE as i64 - len as i64)).color(if len > MAX_MESSAGE { RED } else { MUTED }));
+        }
+        let mut bottom = column![].spacing(8);
+        if self.too_long {
+            bottom = bottom.push(
+                container(
+                    row![
+                        text(format!("This message is too long ({len}/{MAX_MESSAGE}). Send it as a text file instead?")).size(14).color(TEXT).width(Length::Fill),
+                        button(text("Upload as message.txt").size(13)).padding([6, 12]).style(|_, s| primary_style(s)).on_press(Message::UploadLong),
+                        button(text("Cancel").size(13)).padding([6, 12]).style(|_, s| item_style(false, s)).on_press(Message::CancelLong),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 12])
+                .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() }),
+            );
+        }
+        bottom = bottom.push(composer);
+        container(column![header, messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 16.0 })]).width(Length::Fill).height(Length::Fill).style(|_| bg(BG)).into()
+    }
+
+    fn view_message<'a>(&'a self, store: &'a Store, m: &'a Msg, guild: Option<u64>, grouped: bool) -> Element<'a, Message> {
+        let mentions_me = store.mentions_me(m);
+        let mut body = column![].spacing(4);
+        if !grouped {
+            if let Some(r) = &m.reply {
+                body = body.push(text(format!("↱ {}: {}", r.author, r.snippet)).size(12).color(FAINT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None));
+            }
+            let name_color = if m.author_id == store.me { Color::from_rgb8(0xc9, 0xcd, 0xfb) } else { Color::WHITE };
+            body = body.push(
+                row![
+                    text(m.author.to_string()).font(BOLD).color(name_color).shaping(text::Shaping::Advanced),
+                    text(m.time.clone()).size(12).color(FAINT)
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        let content = if m.kind != 0 && m.kind != 19 && m.content.is_empty() {
+            system_text(m.kind)
+        } else {
+            m.content.clone()
+        };
+        if !content.is_empty() {
+            let segs = store.resolve_mentions(&content, guild);
+            let color = match m.pending {
+                Some(false) => MUTED,
+                Some(true) => RED,
+                None => TEXT,
+            };
+            // iced 0.14 draws span backgrounds and underlines in the wrong place on
+            // right-to-left lines, so messages with Arabic/Hebrew text get colour only.
+            let rtl = has_rtl(&content);
+            let starts_rtl = starts_rtl(segs.iter().filter_map(|s| match s {
+                Seg::Text(t) | Seg::Mention(t) => Some(t.as_str()),
+                Seg::Link(_) => None,
+            }));
+            let mut spans = Vec::with_capacity(segs.len() + 1);
+            for s in segs {
+                spans.push(match s {
+                    Seg::Text(t) => span(t).color(color),
+                    Seg::Mention(t) if rtl => span(t).color(MENTION_FG).font(BOLD),
+                    Seg::Mention(t) => span(t).color(MENTION_FG).background(MENTION_BG),
+                    Seg::Link(u) => span(u.clone()).color(LINK).underline(!rtl).link(u),
+                });
+            }
+            if m.edited {
+                spans.push(span(" (edited)").color(FAINT).size(11));
+            }
+            // Fill the width so a right-to-left paragraph lines up on the right.
+            // A message that starts in Arabic reads right to left, so line it up on the right.
+            // (Done with a container: rich_text's own right alignment draws past the edge in iced 0.14.)
+            let rich = rich_text(spans).size(15).on_link_click(Message::Open);
+            body = body.push(if starts_rtl { Element::from(container(rich).align_right(Length::Fill)) } else { rich.into() });
+        }
+        for a in &m.attachments {
+            match &a.preview {
+                Some(url) => {
+                    let (w, h) = model::fit(a.width, a.height);
+                    let inner: Element<'_, Message> = match self.images.get(url) {
+                        Some(Img::Ready(handle, _)) => image(handle.clone()).width(w).height(h).into(),
+                        Some(Img::Failed) => container(text(format!("🖼 {}", a.filename)).color(LINK).shaping(text::Shaping::Advanced)).padding(8).into(),
+                        _ => container(Space::new()).width(w).height(h).style(|_| bg(BG_INPUT)).into(),
+                    };
+                    body = body.push(mouse_area(inner).on_press(Message::Open(a.url.clone())).interaction(iced::mouse::Interaction::Pointer));
+                }
+                None => {
+                    body = body.push(
+                        button(text(format!("📎 {}  ({})", a.filename, human_size(a.size))).color(LINK).shaping(text::Shaping::Advanced))
+                            .padding([8, 12])
+                            .style(|_, s| match s {
+                                button::Status::Hovered => button::Style { background: Some(Background::Color(HOVER)), text_color: TEXT, border: Border { radius: 6.0.into(), ..Border::default() }, ..Default::default() },
+                                _ => button::Style { background: Some(Background::Color(BG_SIDE)), text_color: TEXT, border: Border { radius: 6.0.into(), ..Border::default() }, ..Default::default() },
+                            })
+                            .on_press(Message::Open(a.url.clone())),
+                    );
+                }
+            }
+        }
+        for (title, desc, url) in &m.embeds {
+            let mut e = column![].spacing(2);
+            if let Some(t) = title {
+                let t = text(t.clone()).font(BOLD).shaping(text::Shaping::Advanced);
+                e = e.push(match url {
+                    Some(u) => Element::from(mouse_area(t.color(LINK)).on_press(Message::Open(u.clone())).interaction(iced::mouse::Interaction::Pointer)),
+                    None => t.into(),
+                });
+            }
+            if let Some(d) = desc {
+                e = e.push(text(d.clone()).size(13).color(MUTED).shaping(text::Shaping::Advanced));
+            }
+            body = body.push(
+                container(e).padding([8, 12]).max_width(520).style(|_| container::Style {
+                    background: Some(Background::Color(BG_SIDE)),
+                    border: Border { color: ACCENT, width: 0.0, radius: 4.0.into() },
+                    ..Default::default()
+                }),
+            );
+        }
+        let pad_top = if grouped { 2 } else { 12 };
+        container(row![Space::new().width(16), body.width(Length::Fill), Space::new().width(16)])
+            .padding(Padding { top: pad_top as f32, right: 0.0, bottom: 2.0, left: 0.0 })
+            .width(Length::Fill)
+            .style(move |_| if mentions_me { bg(MENTION_ROW) } else { container::Style::default() })
+            .into()
+    }
+}
+
+impl Store {
+    pub fn sort_dms_bump(&mut self, id: u64) {
+        if let Some(pos) = self.dms.iter().position(|x| *x == id) {
+            let x = self.dms.remove(pos);
+            self.dms.insert(0, x);
+        }
+    }
+}
+
+// ---------- small widgets & styles ----------
+
+fn bg(c: Color) -> container::Style {
+    container::Style { background: Some(Background::Color(c)), ..Default::default() }
+}
+
+fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Background::Color(BG_INPUT),
+        border: Border { color: if matches!(status, text_input::Status::Focused { .. }) { ACCENT } else { BG_INPUT }, width: 1.0, radius: 8.0.into() },
+        icon: MUTED,
+        placeholder: FAINT,
+        value: TEXT,
+        selection: Color::from_rgba8(0x58, 0x65, 0xf2, 0.5),
+    }
+}
+
+fn item_style(selected: bool, s: button::Status) -> button::Style {
+    let background = if selected {
+        Some(Background::Color(SELECTED))
+    } else if matches!(s, button::Status::Hovered | button::Status::Pressed) {
+        Some(Background::Color(HOVER))
+    } else {
+        None
+    };
+    button::Style { background, text_color: TEXT, border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() }
+}
+
+/// Placeholder for the rusdcord logo (to be designed). Swap this for an image later.
+fn logo_placeholder<'a>() -> Element<'a, Message> {
+    container(text("rd").size(22).font(BOLD).color(Color::WHITE))
+        .center(56)
+        .style(|_| container::Style {
+            background: Some(Background::Color(ACCENT)),
+            border: Border { radius: 16.0.into(), ..Border::default() },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn login_input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Background::Color(BG_RAIL),
+        border: Border { color: if matches!(status, text_input::Status::Focused { .. }) { LINK } else { BG_RAIL }, width: 1.0, radius: 3.0.into() },
+        icon: MUTED,
+        placeholder: FAINT,
+        value: TEXT,
+        selection: Color::from_rgba8(0x58, 0x65, 0xf2, 0.5),
+    }
+}
+
+fn primary_style(s: button::Status) -> button::Style {
+    let c = if matches!(s, button::Status::Hovered | button::Status::Pressed) { Color::from_rgb8(0x47, 0x52, 0xc4) } else { ACCENT };
+    button::Style { background: Some(Background::Color(c)), text_color: Color::WHITE, border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() }
+}
+
+fn thin_scroll() -> scrollable::Direction {
+    scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(6).scroller_width(6).margin(1))
+}
+
+fn badge<'a>(n: u32) -> Element<'a, Message> {
+    container(text(if n > 99 { "99+".into() } else { n.to_string() }).size(11).font(BOLD).color(Color::WHITE))
+        .padding([1, 6])
+        .style(|_| container::Style { background: Some(Background::Color(RED)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() })
+        .into()
+}
+
+fn rail_button<'a>(label: &str, selected: bool, unread: bool, mentions: u32, msg: Message) -> Element<'a, Message> {
+    let b = button(container(text(label.to_owned()).size(15).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)).center(48))
+        .width(48)
+        .height(48)
+        .padding(0)
+        .style(move |_, s| button::Style {
+            background: Some(Background::Color(if selected { ACCENT } else if matches!(s, button::Status::Hovered) { Color::from_rgb8(0x45, 0x4a, 0x9e) } else { BG })),
+            text_color: Color::WHITE,
+            border: Border { radius: (if selected { 16.0 } else { 24.0 }).into(), ..Border::default() },
+            ..Default::default()
+        })
+        .on_press(msg);
+    let pill = container(Space::new().width(4).height(if selected { 36 } else if unread { 8 } else { 0 }))
+        .style(|_| container::Style { background: Some(Background::Color(Color::WHITE)), border: Border { radius: 2.0.into(), ..Border::default() }, ..Default::default() });
+    let mut stack = iced::widget::Stack::new().push(b);
+    if mentions > 0 {
+        stack = stack.push(container(badge(mentions)).align_right(48).align_bottom(48));
+    }
+    row![pill, Space::new().width(8), stack, Space::new().width(12)].align_y(Alignment::Center).into()
+}
+
+/// True if the text has any right-to-left letters (Arabic, Hebrew, Syriac, Thaana…).
+fn has_rtl(s: &str) -> bool {
+    s.chars().any(is_rtl_char)
+}
+
+/// Paragraph direction by the first strong letter (Unicode bidi rules P2/P3):
+/// true when the first letter in the text is right-to-left.
+fn starts_rtl<'a>(parts: impl IntoIterator<Item = &'a str>) -> bool {
+    for part in parts {
+        for c in part.chars() {
+            if is_rtl_char(c) {
+                return true;
+            }
+            if c.is_alphabetic() {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn is_rtl_char(c: char) -> bool {
+    matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+}
+
+fn initials(name: &str) -> String {
+    let s: String = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric())).take(3).collect();
+    if s.is_empty() { name.chars().take(2).collect() } else { s }
+}
+
+fn human_size(n: u64) -> String {
+    match n {
+        0 => "file".into(),
+        n if n < 1024 => format!("{n} B"),
+        n if n < 1024 * 1024 => format!("{:.1} KB", n as f64 / 1024.0),
+        n => format!("{:.1} MB", n as f64 / 1024.0 / 1024.0),
+    }
+}
+
+fn system_text(kind: u8) -> String {
+    match kind {
+        1 => "added someone to the group",
+        2 => "removed someone from the group",
+        3 => "started a call",
+        4 => "changed the channel name",
+        6 => "pinned a message",
+        7 => "joined the server",
+        8 => "boosted the server",
+        _ => "",
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn initials_work_with_arabic() {
+        assert_eq!(initials("Rust Egypt"), "RE");
+        assert_eq!(initials("مجتمع الرست"), "ما");
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn paragraph_direction() {
+        assert!(starts_rtl(["مرحبا world"]));
+        assert!(!starts_rtl(["hello عالم"]));
+        assert!(starts_rtl(["123 ، 😀 ", "مرحبا"]));
+        assert!(!starts_rtl(["2026"]));
+        assert!(has_rtl("Rust هو"));
+        assert!(!has_rtl("plain"));
+    }
+
+    #[test]
+    fn arabic_initials() {
+        assert_eq!(initials("سيرفر الأصحاب"), "سا");
+        assert_eq!(initials("Rust Egypt"), "RE");
+    }
+}

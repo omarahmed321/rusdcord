@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: OmarAhmed.rusdcord
+PackageVersion: @VERSION@
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: rusdcord.exe
+    PortableCommandAlias: rusdcord
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/omarahmed321/rusdcord/releases/download/v@VERSION@/rusdcord-@VERSION@-windows-x86_64.zip
+    InstallerSha256: @SHA_WIN_ZIP@
+ManifestType: installer
+ManifestVersion: 1.6.0

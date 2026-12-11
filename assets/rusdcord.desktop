@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=rusdcord
+GenericName=Discord client
+Comment=A tiny, fast native Discord client
+Exec=rusdcord
+Icon=rusdcord
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=discord;chat;
+StartupWMClass=rusdcord

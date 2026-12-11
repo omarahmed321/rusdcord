@@ -1,0 +1,122 @@
+name: Release
+
+# Push a tag like v0.1.0 to build the Windows .exe and the Linux binary,
+# publish them on the GitHub Releases page, and refresh the package files.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.1.0"
+        required: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # Built on an older Ubuntu so the binary runs on older glibc too (Arch/CachyOS are always newer).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"; VER="${TAG#v}"
+          DIR="rusdcord-$VER-linux-x86_64"
+          mkdir "$DIR"
+          cp target/release/rusdcord assets/rusdcord.desktop assets/rusdcord.svg LICENSE README.md "$DIR/"
+          tar -czf "$DIR.tar.gz" "$DIR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: rusdcord-*-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # Static C runtime: the .exe runs without installing the VC++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Package
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"; VER="${TAG#v}"
+          cp target/release/rusdcord.exe "rusdcord-$VER-windows-x86_64.exe"
+          mkdir zip && cp target/release/rusdcord.exe LICENSE README.md zip/
+          cd zip && 7z a "../rusdcord-$VER-windows-x86_64.zip" . > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            rusdcord-*-windows-x86_64.exe
+            rusdcord-*-windows-x86_64.zip
+
+  release:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Fill in package files
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"; VER="${TAG#v}"
+          echo "VER=$VER" >> "$GITHUB_ENV"; echo "TAG=$TAG" >> "$GITHUB_ENV"
+          cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS && cd ..
+          SHA_LINUX=$(sha256sum dist/rusdcord-$VER-linux-x86_64.tar.gz | cut -d' ' -f1)
+          SHA_ZIP=$(sha256sum dist/rusdcord-$VER-windows-x86_64.zip | cut -d' ' -f1)
+          fill() { sed -e "s/@VERSION@/$VER/g" -e "s/@SHA_LINUX@/$SHA_LINUX/g" -e "s/@SHA_WIN_ZIP@/$SHA_ZIP/g" "$1" > "$2"; }
+          mkdir -p out/aur/rusdcord-bin out/aur/rusdcord out/winget
+          fill packaging/aur/rusdcord-bin/PKGBUILD.in out/aur/rusdcord-bin/PKGBUILD
+          fill packaging/aur/rusdcord/PKGBUILD.in out/aur/rusdcord/PKGBUILD
+          fill packaging/scoop/rusdcord.json.in bucket/rusdcord.json
+          for f in packaging/winget/*.yaml.in; do fill "$f" "out/winget/$(basename "${f%.in}")"; done
+      - name: Make .SRCINFO (needs makepkg, so run it in Arch Linux)
+        run: |
+          docker run --rm -v "$PWD/out/aur:/aur" archlinux:base bash -c '
+            useradd -m b && chown -R b /aur &&
+            for p in rusdcord-bin rusdcord; do su b -c "cd /aur/$p && makepkg --printsrcinfo > .SRCINFO"; done'
+          sudo chown -R "$(id -u)" out
+          cat out/aur/rusdcord-bin/.SRCINFO
+      - name: Bundle package files
+        run: |
+          cp bucket/rusdcord.json out/
+          tar -czf dist/packaging-$VER.tar.gz -C out .
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: rusdcord ${{ env.VER }}
+          generate_release_notes: true
+          files: dist/*
+      - name: Update the Scoop bucket and package files on main
+        run: |
+          cp -r out/aur/rusdcord-bin/PKGBUILD out/aur/rusdcord-bin/.SRCINFO packaging/aur/rusdcord-bin/
+          cp -r out/aur/rusdcord/PKGBUILD out/aur/rusdcord/.SRCINFO packaging/aur/rusdcord/
+          cp out/winget/*.yaml packaging/winget/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket packaging
+          git diff --cached --quiet || git commit -m "Package files for $TAG"
+          git push origin HEAD:main

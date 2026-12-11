@@ -1,0 +1,294 @@
+"""A small fake Discord (gateway v9 with zlib-stream + the REST calls rusdcord uses).
+
+Run: python3 -I fake_discord.py PORT LOGFILE
+Control endpoints (for tests):
+  POST /control/post        {"channel_id": "...", "content": "...", "author": "3"}  -> MESSAGE_CREATE from someone else
+  POST /control/close?code=N   close every gateway socket with code N
+  POST /control/op7            send op 7 RECONNECT
+  POST /control/op9?resumable=false
+  GET  /control/log            JSON list of everything received
+"""
+import asyncio, json, sys, time, zlib, itertools
+from aiohttp import web, WSMsgType
+
+PORT = int(sys.argv[1])
+LOG = sys.argv[2]
+IMG = open(sys.argv[3], "rb").read() if len(sys.argv) > 3 else b""
+TOKEN = "fake-token-123"
+BASE = f"http://127.0.0.1:{PORT}"
+
+events = []  # received ops / REST calls, for assertions
+def log(kind, **kw):
+    e = {"t": time.time(), "kind": kind, **kw}
+    events.append(e)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(e, ensure_ascii=False) + "\n")
+
+ids = itertools.count(1000)
+def snow():
+    return str(int(time.time() * 1000 - 1420070400000) << 22 | next(ids))
+
+ME = {"id": "2", "username": "omar", "global_name": "عمر", "avatar": None}
+USERS = [
+    {"id": "3", "username": "ahmed", "global_name": "أحمد", "avatar": None},
+    {"id": "4", "username": "sara", "global_name": "Sara", "avatar": None},
+]
+GUILD = {
+    "id": "100",
+    "properties": {"name": "سيرفر الأصحاب", "owner_id": "3", "icon": None},
+    "roles": [{"id": "100", "permissions": str(1024 | 2048 | 65536)}],
+    "channels": [
+        {"id": "110", "type": 4, "name": "عام", "position": 0},
+        {"id": "111", "type": 0, "name": "الدردشة", "position": 0, "parent_id": "110", "last_message_id": "0"},
+        {"id": "112", "type": 0, "name": "general-english", "position": 1, "parent_id": "110", "last_message_id": "0"},
+        {"id": "113", "type": 2, "name": "Voice", "position": 2, "parent_id": "110"},
+    ],
+}
+DM = {"id": "200", "type": 1, "recipient_ids": ["3"], "last_message_id": "0"}
+
+def msg(channel, author, content, **extra):
+    m = {"id": snow(), "channel_id": channel, "author": author, "content": content,
+         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()), "edited_timestamp": None,
+         "attachments": [], "embeds": [], "mentions": [], "mention_roles": [], "mention_everyone": False, "type": 0}
+    m.update(extra)
+    return m
+
+A, S = USERS
+history = {"111": [], "112": [], "200": []}
+history["111"] += [
+    msg("111", A, "السلام عليكم يا جماعة 👋"),
+    msg("111", S, "Hi all, this is plain English."),
+    msg("111", A, "النهارده هنجرب rusdcord على Linux و Windows، الإصدار 0.1.0"),
+    msg("111", A, f"<@2> شوف اللينك ده https://example.com/صفحة وقولي رأيك", mentions=[ME]),
+    msg("111", S, "Picture test", attachments=[{"id": "9", "filename": "cat.png", "url": f"{BASE}/img/cat.png",
+        "proxy_url": f"{BASE}/img/cat.png", "width": 800, "height": 600, "size": len(IMG), "content_type": "image/png"}]),
+    msg("111", A, "مختلط: Rust هو أسرع language جربتها 100%", embeds=[{"title": "عنوان الـ embed", "description": "وصف بالعربي and English", "url": "https://example.com"}]),
+]
+for i in range(60):
+    history["112"].append(msg("112", S, f"older english message number {i}"))
+history["200"] += [msg("200", A, "إزيك يا عمر؟")]
+for ch, lst in history.items():
+    for c in GUILD["channels"]:
+        if c["id"] == ch:
+            c["last_message_id"] = lst[-1]["id"]
+    if ch == "200":
+        DM["last_message_id"] = lst[-1]["id"]
+
+class Conn:
+    def __init__(self, ws):
+        self.ws = ws
+        self.z = zlib.compressobj()
+        self.seq = 0
+        self.session = None
+        self.split = True
+
+    async def send(self, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        out = self.z.compress(data) + self.z.flush(zlib.Z_SYNC_FLUSH)
+        if self.split and len(out) > 64:
+            # First big payload goes in two frames to exercise reassembly.
+            self.split = False
+            h = len(out) // 2
+            await self.ws.send_bytes(out[:h])
+            await self.ws.send_bytes(out[h:])
+        else:
+            await self.ws.send_bytes(out)
+
+sessions = {}  # session_id -> {"seq": n, "buffer": [payloads]}
+conns = set()
+
+async def dispatch_all(t, d):
+    for sid, s in sessions.items():
+        s["seq"] += 1
+        p = {"op": 0, "t": t, "s": s["seq"], "d": d}
+        s["buffer"].append(p)
+        s["buffer"] = s["buffer"][-500:]
+    for c in list(conns):
+        if c.session:
+            for p in sessions[c.session]["buffer"][::-1]:
+                if p["t"] == t and p["d"] is d:
+                    try:
+                        await c.send(p)
+                    except Exception:
+                        pass
+                    break
+
+async def gateway(request):
+    ws = web.WebSocketResponse(heartbeat=None)
+    await ws.prepare(request)
+    log("ws_open", query=dict(request.query))
+    c = Conn(ws)
+    conns.add(c)
+    await c.send({"op": 10, "d": {"heartbeat_interval": 3000}})
+    try:
+        async for m in ws:
+            if m.type != WSMsgType.TEXT:
+                continue
+            p = json.loads(m.data)
+            op = p.get("op")
+            log("op", op=op, d=(p.get("d") if op != 2 else {"token": p["d"].get("token"), "capabilities": p["d"].get("capabilities")}))
+            if op == 1:
+                await c.ws.send_bytes(c.z.compress(b'{"op":11}') + c.z.flush(zlib.Z_SYNC_FLUSH))
+            elif op == 2:
+                if p["d"].get("token") != TOKEN:
+                    await ws.close(code=4004, message=b"Authentication failed")
+                    break
+                sid = "sess-" + snow()
+                sessions[sid] = {"seq": 1, "buffer": []}
+                c.session = sid
+                ready = {"session_id": sid, "resume_gateway_url": f"ws://127.0.0.1:{PORT}/resume",
+                         "user": ME, "users": USERS, "guilds": [GUILD], "private_channels": [DM],
+                         "read_state": {"entries": [{"id": "111", "last_message_id": history["111"][1]["id"], "mention_count": 1}], "version": 1},
+                         "user_guild_settings": {"entries": [], "version": 0},
+                         "merged_members": [[{"user_id": "2", "roles": []}]]}
+                await c.send({"op": 0, "t": "READY", "s": 1, "d": ready})
+            elif op == 6:
+                sid = p["d"].get("session_id")
+                if p["d"].get("token") != TOKEN or sid not in sessions:
+                    await c.send({"op": 9, "d": False})
+                    continue
+                c.session = sid
+                last = p["d"].get("seq") or 0
+                missed = [x for x in sessions[sid]["buffer"] if x["s"] > last]
+                log("resume", session=sid, seq=last, replay=len(missed))
+                for x in missed:
+                    await c.send(x)
+                sessions[sid]["seq"] += 1
+                await c.send({"op": 0, "t": "RESUMED", "s": sessions[sid]["seq"], "d": {}})
+    finally:
+        conns.discard(c)
+        log("ws_close", code=ws.close_code)
+    return ws
+
+def auth(request):
+    if request.headers.get("Authorization") != TOKEN:
+        raise web.HTTPUnauthorized(text='{"message": "401: Unauthorized", "code": 0}', content_type="application/json")
+    if not request.headers.get("X-Super-Properties"):
+        raise web.HTTPBadRequest(text='{"message":"no super props"}')
+
+async def get_messages(request):
+    auth(request)
+    ch = request.match_info["ch"]
+    lst = history.get(ch, [])
+    before = request.query.get("before")
+    limit = int(request.query.get("limit", 50))
+    if before:
+        lst = [m for m in lst if int(m["id"]) < int(before)]
+    out = lst[-limit:][::-1]
+    log("rest", path=request.path, query=dict(request.query), n=len(out))
+    return web.json_response(out)
+
+async def post_message(request):
+    auth(request)
+    ch = request.match_info["ch"]
+    body = await request.json()
+    log("rest", path=request.path, body=body)
+    content = body.get("content", "")
+    if len(content) > 2000:
+        return web.json_response({"message": "Invalid Form Body", "code": 50035}, status=400)
+    m = msg(ch, ME, content, nonce=body.get("nonce"))
+    history.setdefault(ch, []).append(m)
+    await asyncio.sleep(0.3)
+    await dispatch_all("MESSAGE_CREATE", m)
+    return web.json_response(m)
+
+async def post_message_multipart(request):
+    """Messages with a file (multipart/form-data with payload_json + files[0])."""
+    auth(request)
+    ch = request.match_info["ch"]
+    reader = await request.multipart()
+    payload, files = {}, []
+    async for part in reader:
+        if part.name == "payload_json":
+            payload = json.loads(await part.text())
+        else:
+            data = await part.read()
+            files.append({"field": part.name, "filename": part.filename, "size": len(data),
+                          "content_type": part.headers.get("Content-Type"), "text": data.decode("utf-8", "replace")})
+    log("rest_upload", path=request.path, payload=payload, files=[{k: v for k, v in f.items() if k != "text"} for f in files],
+        text_head=files[0]["text"][:80] if files else None, text_len=len(files[0]["text"]) if files else 0)
+    atts = [{"id": snow(), "filename": f["filename"], "url": f"{BASE}/file/{f['filename']}", "proxy_url": f"{BASE}/file/{f['filename']}",
+             "size": f["size"], "content_type": f["content_type"]} for f in files]
+    m = msg(ch, ME, payload.get("content", ""), nonce=payload.get("nonce"), attachments=atts)
+    history.setdefault(ch, []).append(m)
+    await dispatch_all("MESSAGE_CREATE", m)
+    return web.json_response(m)
+
+async def post_any_message(request):
+    if request.content_type.startswith("multipart/"):
+        return await post_message_multipart(request)
+    return await post_message(request)
+
+async def ack(request):
+    auth(request)
+    log("rest", path=request.path)
+    await dispatch_all("MESSAGE_ACK", {"channel_id": request.match_info["ch"], "message_id": request.match_info["mid"], "mention_count": 0, "version": 1})
+    return web.json_response({"token": None})
+
+async def login(request):
+    body = await request.json()
+    log("rest", path=request.path, login=body.get("login"))
+    if body.get("login") == "mfa@example.com":
+        return web.json_response({"mfa": True, "ticket": "tick-1", "totp": True})
+    if body.get("login") == "ok@example.com" and body.get("password") == "pw":
+        return web.json_response({"token": TOKEN, "user_id": "2"})
+    return web.json_response({"message": "Invalid Form Body", "code": 50035}, status=400)
+
+async def mfa(request):
+    body = await request.json()
+    log("rest", path=request.path)
+    if body.get("ticket") == "tick-1" and body.get("code") == "123456":
+        return web.json_response({"token": TOKEN})
+    return web.json_response({"message": "Invalid two-factor code", "code": 60008}, status=400)
+
+async def img(request):
+    log("img", path=request.path, query=dict(request.query), bytes=len(IMG))
+    return web.Response(body=IMG, content_type="image/png")
+
+async def c_post(request):
+    b = await request.json()
+    author = {"3": A, "4": S}.get(str(b.get("author", "3")), A)
+    m = msg(b["channel_id"], author, b["content"], mentions=[ME] if "<@2>" in b["content"] else [])
+    if b.get("image"):
+        m["attachments"] = [{"id": snow(), "filename": "pic.png", "url": f"{BASE}/img/{b['image']}.png",
+            "proxy_url": f"{BASE}/img/{b['image']}.png", "width": 1920, "height": 1080, "size": len(IMG), "content_type": "image/png"}]
+    history.setdefault(b["channel_id"], []).append(m)
+    await dispatch_all("MESSAGE_CREATE", m)
+    return web.json_response(m)
+
+async def c_close(request):
+    code = int(request.query.get("code", 4000))
+    for c in list(conns):
+        await c.ws.close(code=code)
+    return web.json_response({"closed": True})
+
+async def c_op7(request):
+    for c in list(conns):
+        await c.send({"op": 7, "d": None})
+    return web.json_response({"ok": True})
+
+async def c_op9(request):
+    r = request.query.get("resumable", "false") == "true"
+    for c in list(conns):
+        await c.send({"op": 9, "d": r})
+    return web.json_response({"ok": True})
+
+async def c_log(request):
+    return web.json_response(events)
+
+app = web.Application(client_max_size=50 * 1024 * 1024)
+app.router.add_get("/", gateway)
+app.router.add_get("/resume", gateway)
+app.router.add_get("/resume/", gateway)
+app.router.add_get("/api/v9/channels/{ch}/messages", get_messages)
+app.router.add_post("/api/v9/channels/{ch}/messages", post_any_message)
+app.router.add_post("/api/v9/channels/{ch}/messages/{mid}/ack", ack)
+app.router.add_post("/api/v9/auth/login", login)
+app.router.add_post("/api/v9/auth/mfa/totp", mfa)
+app.router.add_get("/img/{name}", img)
+app.router.add_post("/control/post", c_post)
+app.router.add_post("/control/close", c_close)
+app.router.add_post("/control/op7", c_op7)
+app.router.add_post("/control/op9", c_op9)
+app.router.add_get("/control/log", c_log)
+web.run_app(app, host="127.0.0.1", port=PORT, print=None)

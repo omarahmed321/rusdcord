@@ -1,0 +1,116 @@
+# rusdcord
+
+A small, fast, native Discord client written in Rust. No browser engine and no Electron: the window is drawn by [iced](https://iced.rs) on the CPU with tiny-skia, so it starts at once and stays light on memory.
+
+> **Warning:** Discord does not allow third-party clients that log in with a user account. Using rusdcord can get your account banned. Use it at your own risk.
+
+## What works
+
+- Log in with email and password (including 2-step codes) or with a token. The token is saved in your config folder with owner-only permissions.
+- Servers, channels, categories, DMs and group DMs, with unread and mention markers.
+- Reading and sending messages, mentions, links, embeds and image attachments. Sent messages appear at once and are matched with the server's copy.
+- Messages longer than 2000 characters can be sent as a `message.txt` file, like the official client.
+- Arabic and mixed Arabic/English text: correct shaping, right-to-left lines aligned to the right, Arabic channel and server names. Noto Sans and Noto Sans Arabic are built in, so it looks the same on every machine.
+- Automatic reconnect: resumes the session after a dropped connection and replays missed events.
+- Linux (Wayland and X11) and Windows.
+
+Not yet: voice calls, video and screen share, reactions, threads, editing messages.
+
+## Measured numbers
+
+Measured on Linux x86_64 against a local test server, release build.
+
+| | |
+|---|---|
+| Memory when idle (RSS) | about 23 MB (about 6–7 MB of it private heap) |
+| Memory after scrolling a channel of 40 full-HD pictures | about 72 MB at the peak, back to about 36 MB after leaving it |
+| CPU when idle | under 1% |
+| Time from launch to window on screen | about 20 ms |
+| Linux binary | about 12 MB, no extra files needed |
+| Windows .exe | about 9–10 MB |
+| Network when idle | one heartbeat about every 41 seconds on a compressed connection |
+
+Pictures are asked from Discord's media proxy already shrunk to the size they are drawn at (WebP, at most 400×300), and only the visible ones are loaded. Avatars are not downloaded.
+
+## Install
+
+### Arch Linux and CachyOS
+
+From the AUR (once published):
+
+```sh
+paru -S rusdcord-bin   # prebuilt binary
+paru -S rusdcord       # build from source
+```
+
+Or by hand from a release: download `rusdcord-<version>-linux-x86_64.tar.gz`, unpack it and run `./rusdcord`.
+
+### Windows
+
+Download `rusdcord-<version>-windows-x86_64.exe` from the [Releases](https://github.com/omarahmed321/rusdcord/releases) page and run it. It needs no installer and no runtime.
+
+With Scoop (once the repository is public):
+
+```powershell
+scoop bucket add rusdcord https://github.com/omarahmed321/rusdcord
+scoop install rusdcord/rusdcord
+```
+
+With winget (once accepted into winget-pkgs):
+
+```powershell
+winget install OmarAhmed.rusdcord
+```
+
+## Build from source
+
+You need Rust 1.88 or newer.
+
+```sh
+cargo build --release
+./target/release/rusdcord
+```
+
+On Linux the build needs the usual window-system libraries. On Arch: `libxkbcommon wayland` (and `libx11 libxcursor libxrandr libxi` for X11). On Debian/Ubuntu: `libxkbcommon-dev libwayland-dev`.
+
+## Testing without a real account
+
+`tools/fake_discord.py` is a small fake Discord server (gateway v9 with zlib-stream compression plus the REST calls rusdcord makes). It needs Python 3 and `aiohttp`.
+
+```sh
+python3 tools/fake_discord.py 8765 fake.log
+RUSDCORD_API=http://127.0.0.1:8765/api/v9 \
+RUSDCORD_GATEWAY=ws://127.0.0.1:8765 \
+RUSDCORD_TOKEN=fake-token-123 \
+cargo run --release
+```
+
+The server also has control endpoints (`/control/post`, `/control/close`, `/control/op7`, `/control/op9`, `/control/log`) to push messages and test reconnects. See the top of the file.
+
+`cargo test` runs the unit tests (zlib stream, message parsing, text direction).
+
+## Releasing
+
+Push a tag such as `v0.1.0`. The **Release** workflow then:
+
+1. builds the Linux binary on Ubuntu 22.04 and the Windows `.exe` with MSVC (static C runtime),
+2. uploads both, a `.zip` for Windows, `SHA256SUMS` and a bundle of package files to a GitHub release,
+3. fills in the version and checksums in the AUR `PKGBUILD`s, the Scoop manifest (`bucket/rusdcord.json`) and the winget manifests, and commits them to `main`.
+
+Package templates live in `packaging/`. The filled-in files are what you upload to the AUR or submit to winget-pkgs.
+
+## License
+
+GPL-3.0-or-later. The bundled Noto fonts are under the SIL Open Font License (`assets/fonts/OFL.txt`).
+
+---
+
+## ملخص بالعربي
+
+rusdcord برنامج ديسكورد خفيف وسريع مكتوب بلغة Rust، من غير متصفح ولا Electron. بيشتغل على لينكس (Wayland و X11) وويندوز، وبياخد حوالي 23 ميجا رام وهو فاضي، والملف نفسه حوالي 12 ميجا.
+
+بيدعم العربي كويس: الحروف متوصلة صح، والسطور العربي بتتظبط على اليمين، والرسايل اللي فيها عربي وإنجليزي مع بعض بتظهر مظبوط. الخطوط مدمجة جوه البرنامج.
+
+تقدر تسجل دخول بالإيميل والباسورد (ومعاه كود الحماية) أو بالتوكن. الرسايل الطويلة أكتر من 2000 حرف تقدر تبعتها كملف `message.txt`.
+
+تنبيه: ديسكورد مش بيسمح بالبرامج الخارجية اللي بتدخل بحساب عادي، فاستخدامه ممكن يعرض الحساب للحظر.

@@ -1,0 +1,992 @@
+//! Discord data: the wire shapes (deserialized straight from bytes, skipping
+//! every field we don't use) and the compact in-memory store the UI reads.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use serde::{Deserialize, Deserializer};
+
+// ---------- wire helpers ----------
+
+/// Snowflakes arrive as strings (sometimes numbers); keep them as u64.
+pub fn snowflake<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum S<'a> {
+        Str(&'a str),
+        String(String),
+        Num(u64),
+    }
+    Ok(match S::deserialize(d)? {
+        S::Str(s) => s.parse().unwrap_or(0),
+        S::String(s) => s.parse().unwrap_or(0),
+        S::Num(n) => n,
+    })
+}
+
+pub fn opt_snowflake<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    struct W(#[serde(deserialize_with = "snowflake")] u64);
+    Ok(Option::<W>::deserialize(d)?.map(|w| w.0).filter(|&v| v != 0))
+}
+
+fn snowflakes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+    #[derive(Deserialize)]
+    struct W(#[serde(deserialize_with = "snowflake")] u64);
+    Ok(Option::<Vec<W>>::deserialize(d)?.unwrap_or_default().into_iter().map(|w| w.0).collect())
+}
+
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct UserRaw {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub global_name: Option<String>,
+}
+
+impl UserRaw {
+    pub fn display(&self) -> &str {
+        self.global_name.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.username)
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct OverwriteRaw {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+    #[serde(rename = "type", default, deserialize_with = "overwrite_kind")]
+    pub kind: u8,
+    #[serde(default, deserialize_with = "perm")]
+    pub allow: u64,
+    #[serde(default, deserialize_with = "perm")]
+    pub deny: u64,
+}
+
+fn overwrite_kind<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum K {
+        N(u8),
+        S(String),
+    }
+    Ok(match K::deserialize(d)? {
+        K::N(n) => n,
+        K::S(s) => u8::from(s == "member" || s == "1"),
+    })
+}
+
+fn perm<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    snowflake(d)
+}
+
+#[derive(Deserialize, Default)]
+pub struct ChannelRaw {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+    #[serde(default, deserialize_with = "null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub position: i32,
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub parent_id: Option<u64>,
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub guild_id: Option<u64>,
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub last_message_id: Option<u64>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub permission_overwrites: Vec<OverwriteRaw>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub recipients: Vec<UserRaw>,
+    #[serde(default, deserialize_with = "snowflakes")]
+    pub recipient_ids: Vec<u64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct RoleRaw {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, deserialize_with = "perm")]
+    pub permissions: u64,
+}
+
+#[derive(Deserialize, Default)]
+pub struct GuildProps {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub owner_id: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct GuildRaw {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub owner_id: Option<u64>,
+    #[serde(default)]
+    pub properties: Option<GuildProps>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub channels: Vec<ChannelRaw>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub roles: Vec<RoleRaw>,
+    #[serde(default)]
+    pub unavailable: bool,
+    /// Present in GUILD_CREATE: our own member entry among others.
+    #[serde(default, deserialize_with = "null_default")]
+    pub members: Vec<MemberRaw>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct MemberRaw {
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub user_id: Option<u64>,
+    #[serde(default)]
+    pub user: Option<UserRaw>,
+    #[serde(default, deserialize_with = "snowflakes")]
+    pub roles: Vec<u64>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ReadStateEntry {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub last_message_id: Option<u64>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub mention_count: u32,
+    #[serde(default, deserialize_with = "null_default")]
+    pub read_state_type: u8,
+}
+
+/// Read states come as a bare list or as `{entries: [...]}` (versioned).
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Entries<T> {
+    List(Vec<T>),
+    Versioned { entries: Vec<T> },
+}
+
+impl<T> Default for Entries<T> {
+    fn default() -> Self {
+        Entries::List(Vec::new())
+    }
+}
+
+impl<T> Entries<T> {
+    pub fn into_vec(self) -> Vec<T> {
+        match self {
+            Entries::List(v) | Entries::Versioned { entries: v } => v,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ChannelOverride {
+    #[serde(deserialize_with = "snowflake")]
+    pub channel_id: u64,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+#[derive(Deserialize, Default)]
+pub struct GuildSettingsRaw {
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub guild_id: Option<u64>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default, deserialize_with = "null_default")]
+    pub channel_overrides: Vec<ChannelOverride>,
+}
+
+#[derive(Deserialize)]
+pub struct ReadyRaw {
+    pub session_id: String,
+    #[serde(default)]
+    pub resume_gateway_url: Option<String>,
+    pub user: UserRaw,
+    #[serde(default, deserialize_with = "null_default")]
+    pub users: Vec<UserRaw>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub guilds: Vec<GuildRaw>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub private_channels: Vec<ChannelRaw>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub read_state: Entries<ReadStateEntry>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub user_guild_settings: Entries<GuildSettingsRaw>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub merged_members: Vec<Vec<MemberRaw>>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct AttachmentRaw {
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub proxy_url: String,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct EmbedMedia {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct EmbedRaw {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub image: Option<EmbedMedia>,
+    #[serde(default)]
+    pub thumbnail: Option<EmbedMedia>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct MemberNick {
+    #[serde(default)]
+    pub nick: Option<String>,
+}
+
+fn nonce<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum N {
+        S(String),
+        I(u64),
+    }
+    Ok(Option::<N>::deserialize(d)?.map(|n| match n {
+        N::S(s) => s,
+        N::I(i) => i.to_string(),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct MessageRaw {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+    #[serde(deserialize_with = "snowflake")]
+    pub channel_id: u64,
+    #[serde(default)]
+    pub author: Option<UserRaw>,
+    #[serde(default)]
+    pub member: Option<MemberNick>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub attachments: Option<Vec<AttachmentRaw>>,
+    #[serde(default)]
+    pub embeds: Option<Vec<EmbedRaw>>,
+    #[serde(default)]
+    pub mentions: Option<Vec<UserRaw>>,
+    #[serde(default, deserialize_with = "snowflakes")]
+    pub mention_roles: Vec<u64>,
+    #[serde(default)]
+    pub mention_everyone: bool,
+    #[serde(default)]
+    pub referenced_message: Option<Box<MessageRaw>>,
+    #[serde(default, deserialize_with = "nonce")]
+    pub nonce: Option<String>,
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+}
+
+// ---------- in-memory model ----------
+
+#[derive(Debug, Clone)]
+pub struct Attachment {
+    pub filename: String,
+    pub url: String,
+    /// Shrunk preview URL (media proxy) for pictures, if this is one.
+    pub preview: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub size: u64,
+}
+
+/// Biggest a picture shows in the chat.
+pub const MAX_IMG_W: u32 = 400;
+pub const MAX_IMG_H: u32 = 300;
+
+pub fn fit(w: u32, h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 {
+        return (MAX_IMG_W, MAX_IMG_H);
+    }
+    let s = (MAX_IMG_W as f32 / w as f32).min(MAX_IMG_H as f32 / h as f32).min(1.0);
+    (((w as f32 * s) as u32).max(1), ((h as f32 * s) as u32).max(1))
+}
+
+/// Ask Discord's media proxy for the picture at the size we draw it.
+fn preview_url(proxy: &str, w: u32, h: u32) -> String {
+    let (fw, fh) = fit(w, h);
+    let sep = if proxy.contains('?') { '&' } else { '?' };
+    // WebP at the drawn size: a 4 MB photo comes down as a few tens of KB.
+    format!("{proxy}{sep}format=webp&width={fw}&height={fh}")
+}
+
+fn is_image(name: &str, ct: Option<&str>) -> bool {
+    if let Some(ct) = ct {
+        return ct.starts_with("image/");
+    }
+    let n = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| n.ends_with(e))
+}
+
+#[derive(Debug, Clone)]
+pub struct Reply {
+    pub author: Arc<str>,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Message {
+    pub id: u64,
+    pub channel_id: u64,
+    pub author_id: u64,
+    pub author: Arc<str>,
+    pub content: String,
+    pub time: String,
+    pub edited: bool,
+    pub attachments: Vec<Attachment>,
+    pub embeds: Vec<(Option<String>, Option<String>, Option<String>)>,
+    pub mention_ids: Vec<u64>,
+    pub mention_roles: Vec<u64>,
+    pub mention_everyone: bool,
+    pub reply: Option<Reply>,
+    pub nonce: Option<String>,
+    pub kind: u8,
+    /// Local only: sending (Some(false)) or failed (Some(true)).
+    pub pending: Option<bool>,
+}
+
+pub fn local_time(ts: &str) -> String {
+    use chrono::{DateTime, Local};
+    match DateTime::parse_from_rfc3339(ts) {
+        Ok(t) => {
+            let t = t.with_timezone(&Local);
+            let today = Local::now().date_naive();
+            if t.date_naive() == today {
+                t.format("%H:%M").to_string()
+            } else {
+                t.format("%Y-%m-%d %H:%M").to_string()
+            }
+        }
+        Err(_) => String::new(),
+    }
+}
+
+impl Message {
+    pub fn from_raw(m: MessageRaw) -> Self {
+        let author = m.author.unwrap_or_default();
+        let name: Arc<str> = m
+            .member
+            .and_then(|mm| mm.nick)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| author.display().to_owned())
+            .into();
+        let mut attachments = Vec::new();
+        for a in m.attachments.unwrap_or_default() {
+            let w = a.width.unwrap_or(0);
+            let h = a.height.unwrap_or(0);
+            let preview = (is_image(&a.filename, a.content_type.as_deref()) && !a.proxy_url.is_empty())
+                .then(|| preview_url(&a.proxy_url, w, h));
+            attachments.push(Attachment { filename: a.filename, url: a.url, preview, width: w, height: h, size: a.size });
+        }
+        let mut embeds = Vec::new();
+        for e in m.embeds.unwrap_or_default() {
+            let media = e.image.or(e.thumbnail);
+            if let Some(media) = media {
+                let proxy = media.proxy_url.clone().unwrap_or_else(|| media.url.clone());
+                if !proxy.is_empty() {
+                    let w = media.width.unwrap_or(0);
+                    let h = media.height.unwrap_or(0);
+                    attachments.push(Attachment {
+                        filename: e.title.clone().unwrap_or_else(|| "image".into()),
+                        url: e.url.clone().unwrap_or(media.url),
+                        preview: Some(preview_url(&proxy, w, h)),
+                        width: w,
+                        height: h,
+                        size: 0,
+                    });
+                }
+            }
+            if e.title.is_some() || e.description.is_some() {
+                let desc = e.description.map(|d| d.chars().take(300).collect());
+                embeds.push((e.title, desc, e.url));
+            }
+        }
+        let reply = m.referenced_message.map(|r| {
+            let a = r.author.unwrap_or_default();
+            Reply {
+                author: a.display().to_owned().into(),
+                snippet: r.content.unwrap_or_default().chars().take(80).collect(),
+            }
+        });
+        Message {
+            id: m.id,
+            channel_id: m.channel_id,
+            author_id: author.id,
+            author: name,
+            content: m.content.unwrap_or_default(),
+            time: m.timestamp.as_deref().map(local_time).unwrap_or_default(),
+            edited: m.edited_timestamp.is_some(),
+            attachments,
+            embeds,
+            mention_ids: m.mentions.unwrap_or_default().into_iter().map(|u| u.id).collect(),
+            mention_roles: m.mention_roles,
+            mention_everyone: m.mention_everyone,
+            reply,
+            nonce: m.nonce,
+            kind: m.kind,
+            pending: None,
+        }
+    }
+}
+
+pub const VIEW_CHANNEL: u64 = 1 << 10;
+pub const ADMINISTRATOR: u64 = 1 << 3;
+
+#[derive(Debug, Clone)]
+pub struct Channel {
+    pub id: u64,
+    pub kind: u8,
+    pub name: String,
+    pub position: i32,
+    pub parent: Option<u64>,
+    pub guild: Option<u64>,
+    pub last_message_id: u64,
+    pub visible: bool,
+    pub muted: bool,
+}
+
+impl Channel {
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, 0 | 5 | 1 | 3)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Guild {
+    pub id: u64,
+    pub name: String,
+    pub owner_id: u64,
+    pub roles: HashMap<u64, u64>,
+    pub role_names: HashMap<u64, Arc<str>>,
+    pub my_roles: Vec<u64>,
+    /// Sorted for display: categories followed by their children.
+    pub channels: Vec<u64>,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadState {
+    pub last_read: u64,
+    pub mentions: u32,
+}
+
+/// Messages kept per channel; older ones are dropped.
+pub const MAX_MESSAGES: usize = 200;
+/// Channels whose messages stay in memory after you leave them.
+pub const CACHED_CHANNELS: usize = 6;
+
+#[derive(Default)]
+pub struct Store {
+    pub me: u64,
+    pub my_name: String,
+    pub guilds: Vec<Guild>,
+    pub channels: HashMap<u64, Channel>,
+    pub dms: Vec<u64>,
+    pub users: HashMap<u64, Arc<str>>,
+    pub read: HashMap<u64, ReadState>,
+    pub messages: HashMap<u64, VecDeque<Message>>,
+    pub recent: VecDeque<u64>,
+    pub muted_channels: std::collections::HashSet<u64>,
+    pub muted_guilds: std::collections::HashSet<u64>,
+}
+
+fn compute_view(owner: u64, me: u64, guild_id: u64, roles: &HashMap<u64, u64>, my_roles: &[u64], ow: &[OverwriteRaw]) -> bool {
+    if owner == me {
+        return true;
+    }
+    let mut perms = roles.get(&guild_id).copied().unwrap_or(0);
+    for r in my_roles {
+        perms |= roles.get(r).copied().unwrap_or(0);
+    }
+    if perms & ADMINISTRATOR != 0 {
+        return true;
+    }
+    if let Some(o) = ow.iter().find(|o| o.id == guild_id) {
+        perms = (perms & !o.deny) | o.allow;
+    }
+    let (mut allow, mut deny) = (0, 0);
+    for o in ow.iter().filter(|o| o.kind == 0 && my_roles.contains(&o.id)) {
+        allow |= o.allow;
+        deny |= o.deny;
+    }
+    perms = (perms & !deny) | allow;
+    if let Some(o) = ow.iter().find(|o| o.kind == 1 && o.id == me) {
+        perms = (perms & !o.deny) | o.allow;
+    }
+    perms & VIEW_CHANNEL != 0
+}
+
+impl Store {
+    pub fn from_ready(r: ReadyRaw) -> Self {
+        let mut s = Store { me: r.user.id, my_name: r.user.display().to_owned(), ..Default::default() };
+        s.users.insert(r.user.id, r.user.display().into());
+        for u in &r.users {
+            s.users.insert(u.id, u.display().into());
+        }
+        for gs in r.user_guild_settings.into_vec() {
+            match gs.guild_id {
+                Some(g) if gs.muted => {
+                    s.muted_guilds.insert(g);
+                }
+                _ => {}
+            }
+            for o in gs.channel_overrides {
+                if o.muted {
+                    s.muted_channels.insert(o.channel_id);
+                }
+            }
+        }
+        for rs in r.read_state.into_vec() {
+            if rs.read_state_type == 0 {
+                s.read.insert(rs.id, ReadState { last_read: rs.last_message_id.unwrap_or(0), mentions: rs.mention_count });
+            }
+        }
+        let mut merged = r.merged_members.into_iter();
+        for g in r.guilds {
+            let mine = merged.next().unwrap_or_default();
+            let my_roles = mine.into_iter().find(|m| m.user_id.unwrap_or(0) == s.me).map(|m| m.roles).unwrap_or_default();
+            s.add_guild(g, Some(my_roles));
+        }
+        for c in r.private_channels {
+            s.add_dm(c);
+        }
+        s.sort_dms();
+        s
+    }
+
+    pub fn add_guild(&mut self, g: GuildRaw, my_roles: Option<Vec<u64>>) {
+        if g.unavailable && g.channels.is_empty() {
+            return;
+        }
+        let props = g.properties.unwrap_or_default();
+        let name = g.name.or(props.name).unwrap_or_else(|| "?".into());
+        let owner = g.owner_id.or(props.owner_id).unwrap_or(0);
+        let my_roles = my_roles
+            .filter(|r| !r.is_empty())
+            .or_else(|| {
+                g.members
+                    .iter()
+                    .find(|m| m.user_id.or(m.user.as_ref().map(|u| u.id)) == Some(self.me))
+                    .map(|m| m.roles.clone())
+            })
+            .or_else(|| self.guilds.iter().find(|x| x.id == g.id).map(|x| x.my_roles.clone()))
+            .unwrap_or_default();
+        let roles: HashMap<u64, u64> = g.roles.iter().map(|r| (r.id, r.permissions)).collect();
+        let role_names = g.roles.iter().map(|r| (r.id, Arc::from(r.name.as_str()))).collect();
+        let muted = self.muted_guilds.contains(&g.id);
+        let mut ids = Vec::new();
+        for c in g.channels {
+            let visible = c.kind == 4 || compute_view(owner, self.me, g.id, &roles, &my_roles, &c.permission_overwrites);
+            ids.push(c.id);
+            self.channels.insert(
+                c.id,
+                Channel {
+                    id: c.id,
+                    kind: c.kind,
+                    name: c.name,
+                    position: c.position,
+                    parent: c.parent_id,
+                    guild: Some(g.id),
+                    last_message_id: c.last_message_id.unwrap_or(0),
+                    visible,
+                    muted: self.muted_channels.contains(&c.id),
+                },
+            );
+        }
+        let guild = Guild { id: g.id, name, owner_id: owner, roles, role_names, my_roles, channels: ids, muted };
+        match self.guilds.iter_mut().find(|x| x.id == g.id) {
+            Some(x) => *x = guild,
+            None => self.guilds.push(guild),
+        }
+        self.sort_guild(g.id);
+    }
+
+    pub fn sort_guild(&mut self, gid: u64) {
+        let Some(g) = self.guilds.iter_mut().find(|x| x.id == gid) else { return };
+        let chans = &self.channels;
+        let key = |c: &Channel| (u8::from(matches!(c.kind, 2 | 13)), c.position, c.id);
+        let mut top: Vec<&Channel> = g
+            .channels
+            .iter()
+            .filter_map(|id| chans.get(id))
+            .filter(|c| c.parent.is_none() && c.kind != 4)
+            .collect();
+        top.sort_by_key(|c| key(c));
+        let mut cats: Vec<&Channel> = g.channels.iter().filter_map(|id| chans.get(id)).filter(|c| c.kind == 4).collect();
+        cats.sort_by_key(|c| (c.position, c.id));
+        let mut out: Vec<u64> = top.iter().map(|c| c.id).collect();
+        for cat in cats {
+            let mut kids: Vec<&Channel> = g
+                .channels
+                .iter()
+                .filter_map(|id| chans.get(id))
+                .filter(|c| c.parent == Some(cat.id) && c.kind != 4)
+                .collect();
+            kids.sort_by_key(|c| key(c));
+            out.push(cat.id);
+            out.extend(kids.iter().map(|c| c.id));
+        }
+        g.channels = out;
+    }
+
+    pub fn add_dm(&mut self, c: ChannelRaw) {
+        let name = if !c.name.is_empty() {
+            c.name.clone()
+        } else {
+            let mut names: Vec<String> = c.recipients.iter().map(|u| u.display().to_owned()).collect();
+            for u in &c.recipients {
+                self.users.insert(u.id, u.display().into());
+            }
+            for id in &c.recipient_ids {
+                if let Some(n) = self.users.get(id) {
+                    names.push(n.to_string());
+                }
+            }
+            if names.is_empty() { "Unknown".into() } else { names.join(", ") }
+        };
+        if !self.dms.contains(&c.id) {
+            self.dms.push(c.id);
+        }
+        self.channels.insert(
+            c.id,
+            Channel {
+                id: c.id,
+                kind: c.kind,
+                name,
+                position: 0,
+                parent: None,
+                guild: None,
+                last_message_id: c.last_message_id.unwrap_or(0),
+                visible: true,
+                muted: self.muted_channels.contains(&c.id),
+            },
+        );
+    }
+
+    pub fn sort_dms(&mut self) {
+        let chans = &self.channels;
+        self.dms.sort_by_key(|id| std::cmp::Reverse(chans.get(id).map(|c| c.last_message_id.max(c.id)).unwrap_or(0)));
+    }
+
+    pub fn channel_event(&mut self, c: ChannelRaw) {
+        match c.guild_id {
+            None if matches!(c.kind, 1 | 3) => {
+                self.add_dm(c);
+                self.sort_dms();
+            }
+            Some(gid) => {
+                let Some(g) = self.guilds.iter_mut().find(|g| g.id == gid) else { return };
+                let visible = c.kind == 4 || compute_view(g.owner_id, self.me, gid, &g.roles, &g.my_roles, &c.permission_overwrites);
+                if !g.channels.contains(&c.id) {
+                    g.channels.push(c.id);
+                }
+                let last = self.channels.get(&c.id).map(|x| x.last_message_id).unwrap_or(0);
+                self.channels.insert(
+                    c.id,
+                    Channel {
+                        id: c.id,
+                        kind: c.kind,
+                        name: c.name,
+                        position: c.position,
+                        parent: c.parent_id,
+                        guild: Some(gid),
+                        last_message_id: c.last_message_id.unwrap_or(last),
+                        visible,
+                        muted: self.muted_channels.contains(&c.id),
+                    },
+                );
+                self.sort_guild(gid);
+            }
+            None => {}
+        }
+    }
+
+    pub fn remove_channel(&mut self, id: u64) {
+        if let Some(c) = self.channels.remove(&id) {
+            match c.guild.and_then(|gid| self.guilds.iter_mut().find(|g| g.id == gid)) {
+                Some(g) => g.channels.retain(|x| *x != id),
+                None => self.dms.retain(|x| *x != id),
+            }
+        }
+        self.messages.remove(&id);
+    }
+
+    pub fn remove_guild(&mut self, id: u64) {
+        if let Some(pos) = self.guilds.iter().position(|g| g.id == id) {
+            let g = self.guilds.remove(pos);
+            for c in g.channels {
+                self.channels.remove(&c);
+                self.messages.remove(&c);
+            }
+        }
+    }
+
+    pub fn mentions_me(&self, m: &Message) -> bool {
+        if m.author_id == self.me {
+            return false;
+        }
+        if m.mention_everyone || m.mention_ids.contains(&self.me) {
+            return true;
+        }
+        let Some(gid) = self.channels.get(&m.channel_id).and_then(|c| c.guild) else { return false };
+        self.guilds
+            .iter()
+            .find(|g| g.id == gid)
+            .is_some_and(|g| m.mention_roles.iter().any(|r| g.my_roles.contains(r)))
+    }
+
+    pub fn is_unread(&self, c: &Channel) -> bool {
+        if !c.is_text() || !c.visible || c.last_message_id == 0 {
+            return false;
+        }
+        match self.read.get(&c.id) {
+            Some(r) => c.last_message_id > r.last_read,
+            None => c.guild.is_none(),
+        }
+    }
+
+    pub fn mentions(&self, id: u64) -> u32 {
+        self.read.get(&id).map(|r| r.mentions).unwrap_or(0)
+    }
+
+    pub fn guild_unread(&self, g: &Guild) -> (bool, u32) {
+        let mut unread = false;
+        let mut mentions = 0;
+        for id in &g.channels {
+            if let Some(c) = self.channels.get(id) {
+                if !c.muted && !g.muted && self.is_unread(c) {
+                    unread = true;
+                }
+                if c.visible {
+                    mentions += self.mentions(*id);
+                }
+            }
+        }
+        (unread, mentions)
+    }
+
+    pub fn dm_unread(&self) -> u32 {
+        self.dms.iter().map(|id| self.mentions(*id)).sum()
+    }
+
+    /// Marks a channel as being looked at, dropping messages of channels
+    /// you left long ago.
+    pub fn touch(&mut self, id: u64) {
+        self.recent.retain(|x| *x != id);
+        self.recent.push_front(id);
+        while self.recent.len() > CACHED_CHANNELS {
+            if let Some(old) = self.recent.pop_back() {
+                self.messages.remove(&old);
+            }
+        }
+    }
+
+    pub fn push_message(&mut self, m: Message) {
+        let cid = m.channel_id;
+        if let Some(c) = self.channels.get_mut(&cid) {
+            c.last_message_id = c.last_message_id.max(m.id);
+        }
+        if let Some(list) = self.messages.get_mut(&cid) {
+            if let Some(n) = &m.nonce
+                && let Some(p) = list.iter_mut().find(|x| x.pending.is_some() && x.nonce.as_deref() == Some(n)) {
+                    *p = m;
+                    return;
+                }
+            if list.iter().any(|x| x.id == m.id) {
+                return;
+            }
+            list.push_back(m);
+            while list.len() > MAX_MESSAGES {
+                list.pop_front();
+            }
+        }
+    }
+
+    pub fn resolve_mentions(&self, text: &str, guild: Option<u64>) -> Vec<Seg> {
+        segment(text, |kind, id| match kind {
+            '@' => self.users.get(&id).map(|n| format!("@{n}")).unwrap_or_else(|| "@user".into()),
+            '&' => guild
+                .and_then(|g| self.guilds.iter().find(|x| x.id == g))
+                .and_then(|g| g.role_names.get(&id))
+                .map(|n| format!("@{n}"))
+                .unwrap_or_else(|| "@role".into()),
+            _ => self.channels.get(&id).map(|c| format!("#{}", c.name)).unwrap_or_else(|| "#channel".into()),
+        })
+    }
+}
+
+/// A piece of message text, for drawing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Seg {
+    Text(String),
+    Mention(String),
+    Link(String),
+}
+
+/// Splits message text into plain text, mentions (`<@id>`, `<@!id>`, `<@&id>`,
+/// `<#id>`, custom emoji `<:name:id>`) and links.
+pub fn segment(text: &str, name: impl Fn(char, u64) -> String) -> Vec<Seg> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.starts_with('<')
+            && let Some(end) = rest.find('>') {
+                let inner = &rest[1..end];
+                let seg = if let Some(id) = inner.strip_prefix("@&") {
+                    id.parse().ok().map(|id| Seg::Mention(name('&', id)))
+                } else if let Some(id) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
+                    id.parse().ok().map(|id| Seg::Mention(name('@', id)))
+                } else if let Some(id) = inner.strip_prefix('#') {
+                    id.parse().ok().map(|id| Seg::Mention(name('#', id)))
+                } else if let Some(e) = inner.strip_prefix(':').or_else(|| inner.strip_prefix("a:")) {
+                    e.split(':').next().map(|n| Seg::Text(format!(":{n}:")))
+                } else if inner.starts_with("http://") || inner.starts_with("https://") {
+                    Some(Seg::Link(inner.to_owned()))
+                } else {
+                    None
+                };
+                if let Some(seg) = seg {
+                    match seg {
+                        // Emoji stay part of the surrounding text run.
+                        Seg::Text(t) => buf.push_str(&t),
+                        s => {
+                            if !buf.is_empty() {
+                                out.push(Seg::Text(std::mem::take(&mut buf)));
+                            }
+                            out.push(s);
+                        }
+                    }
+                    rest = &rest[end + 1..];
+                    continue;
+                }
+            }
+        if rest.starts_with("https://") || rest.starts_with("http://") {
+            let end = rest.find(|c: char| c.is_whitespace() || c == '<' || c == '>').unwrap_or(rest.len());
+            if !buf.is_empty() {
+                out.push(Seg::Text(std::mem::take(&mut buf)));
+            }
+            out.push(Seg::Link(rest[..end].to_owned()));
+            rest = &rest[end..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        buf.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    if !buf.is_empty() {
+        out.push(Seg::Text(buf));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_mentions_and_links() {
+        let s = segment("hi <@12> see https://x.y/z and <#5> <:wave:99>!", |k, id| format!("{k}{id}"));
+        assert_eq!(
+            s,
+            vec![
+                Seg::Text("hi ".into()),
+                Seg::Mention("@12".into()),
+                Seg::Text(" see ".into()),
+                Seg::Link("https://x.y/z".into()),
+                Seg::Text(" and ".into()),
+                Seg::Mention("#5".into()),
+                Seg::Text(" :wave:!".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn view_permission() {
+        let mut roles = HashMap::new();
+        roles.insert(1, VIEW_CHANNEL); // @everyone, guild id 1
+        roles.insert(7, 0);
+        let deny_everyone = vec![OverwriteRaw { id: 1, kind: 0, allow: 0, deny: VIEW_CHANNEL }];
+        assert!(!compute_view(9, 2, 1, &roles, &[], &deny_everyone));
+        let allow_role = vec![
+            OverwriteRaw { id: 1, kind: 0, allow: 0, deny: VIEW_CHANNEL },
+            OverwriteRaw { id: 7, kind: 0, allow: VIEW_CHANNEL, deny: 0 },
+        ];
+        assert!(compute_view(9, 2, 1, &roles, &[7], &allow_role));
+        assert!(compute_view(2, 2, 1, &roles, &[], &deny_everyone));
+    }
+
+    #[test]
+    fn parses_ready_both_shapes() {
+        let j = r#"{"session_id":"s","user":{"id":"2","username":"me"},
+          "users":[{"id":"3","username":"bob","global_name":"Bob"}],
+          "guilds":[{"id":"1","properties":{"name":"G","owner_id":"9"},
+             "roles":[{"id":"1","permissions":"1024"}],
+             "channels":[{"id":"10","type":0,"name":"general","position":0,"last_message_id":"50"},
+                         {"id":"11","type":4,"name":"Cat","position":1}]}],
+          "private_channels":[{"id":"20","type":1,"recipient_ids":["3"],"last_message_id":"60"}],
+          "read_state":{"entries":[{"id":"10","last_message_id":"40","mention_count":2}],"version":1},
+          "merged_members":[[{"user_id":"2","roles":[]}]]}"#;
+        let r: ReadyRaw = serde_json::from_str(j).unwrap();
+        let s = Store::from_ready(r);
+        assert_eq!(s.guilds[0].name, "G");
+        let c = &s.channels[&10];
+        assert!(c.visible && s.is_unread(c));
+        assert_eq!(s.mentions(10), 2);
+        assert_eq!(s.channels[&20].name, "Bob");
+    }
+}
