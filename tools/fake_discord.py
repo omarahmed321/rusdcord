@@ -29,9 +29,9 @@ ids = itertools.count(1000)
 def snow():
     return str(int(time.time() * 1000 - 1420070400000) << 22 | next(ids))
 
-ME = {"id": "2", "username": "omar", "global_name": "عمر", "avatar": None}
+ME = {"id": "2", "username": "omar", "global_name": "عمر", "avatar": "me456"}
 USERS = [
-    {"id": "3", "username": "ahmed", "global_name": "أحمد", "avatar": None},
+    {"id": "3", "username": "ahmed", "global_name": "أحمد", "avatar": "abc123"},
     {"id": "4", "username": "sara", "global_name": "Sara", "avatar": None},
 ]
 GUILD = {
@@ -242,6 +242,10 @@ async def mfa(request):
         return web.json_response({"token": TOKEN})
     return web.json_response({"message": "Invalid two-factor code", "code": 60008}, status=400)
 
+async def avatar(request):
+    log("cdn_avatar", user=request.match_info["uid"], q=request.query_string)
+    return web.Response(body=IMG, content_type="image/png")
+
 async def img(request):
     log("img", path=request.path, query=dict(request.query), bytes=len(IMG))
     return web.Response(body=IMG, content_type="image/png")
@@ -356,6 +360,7 @@ app.router.add_post("/api/v9/channels/{ch}/messages/{mid}/ack", ack)
 app.router.add_post("/api/v9/auth/login", login)
 app.router.add_post("/api/v9/auth/mfa/totp", mfa)
 app.router.add_get("/img/{name}", img)
+app.router.add_get("/avatars/{uid}/{file}", avatar)
 app.router.add_post("/control/post", c_post)
 app.router.add_post("/control/close", c_close)
 app.router.add_post("/control/op7", c_op7)

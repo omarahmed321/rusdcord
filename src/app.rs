@@ -166,6 +166,8 @@ pub struct App {
     no_more: HashSet<u64>,
     errors: HashMap<u64, String>,
     images: Images,
+    /// Profile pictures, 64 px each.
+    faces: Images,
     /// How many of the newest messages in the open channel get their pictures loaded.
     img_window: usize,
     /// The typed message is over Discord's limit; offer to send it as a file.
@@ -200,6 +202,7 @@ pub enum Message {
     CancelLong,
     Sent { channel: u64, nonce: String, result: Result<(), String> },
     ImageLoaded(String, Result<image::Handle, String>),
+    FaceLoaded(String, Result<image::Handle, String>),
     Open(String),
     Logout,
     Done,
@@ -253,6 +256,7 @@ impl App {
             no_more: HashSet::new(),
             errors: HashMap::new(),
             images: Images::default(),
+            faces: Images::default(),
             img_window: IMAGE_WINDOW,
             too_long: false,
             nonce: 0,
@@ -374,6 +378,7 @@ impl App {
                 }
                 if g.is_none() {
                     self.channel = None;
+                    return self.load_faces();
                 }
             }
             Message::SelectChannel(id) => {
@@ -538,6 +543,13 @@ impl App {
                 };
                 self.images.insert(url, img);
             }
+            Message::FaceLoaded(url, r) => {
+                let img = match r {
+                    Ok(h) => Img::Ready(h, 64 * 64 * 4),
+                    Err(_) => Img::Failed,
+                };
+                self.faces.insert(url, img);
+            }
             Message::Open(url) => {
                 if url.starts_with("https://") || url.starts_with("http://") {
                     let _ = open::that_detached(url);
@@ -587,6 +599,7 @@ impl App {
                     self.channel = None;
                 }
                 self.store = Some(store);
+                return self.load_faces();
             }
             Event::Resumed => {}
             Event::MessageCreate(m) => {
@@ -707,6 +720,7 @@ impl App {
                 id: 0,
                 channel_id: channel,
                 author_id: me,
+                avatar: store.avatars.get(&me).cloned(),
                 author: name,
                 content,
                 time: chrono::Local::now().format("%H:%M").to_string(),
@@ -724,9 +738,32 @@ impl App {
         }
     }
 
+    /// Profile pictures for the people in the open channel and the top of the DM list.
+    fn load_faces(&mut self) -> Task<Message> {
+        let Some(store) = &self.store else { return Task::none() };
+        let mut want: Vec<std::sync::Arc<str>> = Vec::new();
+        if let Some(list) = self.channel.and_then(|c| store.messages.get(&c)) {
+            want.extend(list.iter().filter_map(|m| m.avatar.clone()));
+        }
+        if self.guild.is_none() {
+            want.extend(store.dms.iter().take(40).filter_map(|id| store.channels.get(id)?.dm_user).filter_map(|u| store.avatars.get(&u).cloned()));
+        }
+        let mut out = Vec::new();
+        for url in want {
+            if self.faces.get(&url).is_some() {
+                continue;
+            }
+            let u = url.to_string();
+            self.faces.map.insert(u.clone(), Img::Loading);
+            out.push(Task::perform(net::fetch_face(u.clone(), 64), move |r| Message::FaceLoaded(u.clone(), r)));
+        }
+        Task::batch(out)
+    }
+
     fn load_images(&mut self) -> Task<Message> {
-        let Some(id) = self.channel else { return Task::none() };
-        let Some(list) = self.store.as_ref().and_then(|s| s.messages.get(&id)) else { return Task::none() };
+        let faces = self.load_faces();
+        let Some(id) = self.channel else { return faces };
+        let Some(list) = self.store.as_ref().and_then(|s| s.messages.get(&id)) else { return faces };
         let mut tasks = Vec::new();
         let mut keep = HashSet::new();
         // Only the newest messages and the ones scrolled to.
@@ -745,7 +782,7 @@ impl App {
         let keep_owned: HashSet<String> = keep.iter().map(|s| s.to_string()).collect();
         let keep_ref: HashSet<&str> = keep_owned.iter().map(String::as_str).collect();
         self.images.prune(&keep_ref);
-        let mut out = Vec::new();
+        let mut out = vec![faces];
         for (u, t) in tasks {
             self.images.map.insert(u, Img::Loading);
             out.push(t);
@@ -930,7 +967,11 @@ impl App {
             let color = if selected || unread { Color::WHITE } else if c.muted || !c.is_text() { FAINT } else { MUTED };
             // The icon is its own widget: inside one string, an Arabic name would
             // flip the paragraph to right-to-left and push the "#" to the far side.
-            let icon = text(prefix.trim_end()).size(15).color(FAINT).wrapping(text::Wrapping::None);
+            let icon: Element<'_, Message> = match c.kind {
+                1 => self.face(c.dm_user.unwrap_or(c.id), c.dm_user.and_then(|u| store.avatars.get(&u)).map(|a| &**a), &c.name, 32.0),
+                3 => face_placeholder(c.id, &c.name, 32.0),
+                _ => text(prefix.trim_end()).size(15).color(FAINT).wrapping(text::Wrapping::None).into(),
+            };
             let label = text(c.name.clone()).size(15).color(color).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None);
             let label = if unread { label.font(BOLD) } else { label };
             let mut r = row![icon, label].align_y(Alignment::Center).spacing(6);
@@ -1004,15 +1045,18 @@ impl App {
         }
         let messages = scrollable(col).id(self.scroll.clone()).anchor_bottom().on_scroll(Message::Scrolled).height(Length::Fill).width(Length::Fill).direction(thin_scroll());
         let len = self.composer.chars().count();
-        let mut composer = row![
+        let rtl = starts_rtl([self.composer.as_str()]);
+        let mut composer = row![crate::rtl_input::rtl_keys(
             text_input(&format!("Message {}{name}", if guild.is_some() { "#" } else { "@" }), &self.composer)
                 .id(self.input.clone())
                 .on_input(Message::Composer)
                 .on_submit(Message::Send)
                 .padding(12)
                 .size(15)
-                .style(input_style)
-        ]
+                .align_x(if rtl { iced::alignment::Horizontal::Right } else { iced::alignment::Horizontal::Left })
+                .style(input_style),
+            rtl,
+        )]
         .align_y(Alignment::Center)
         .spacing(8);
         if len > MAX_MESSAGE - 200 {
@@ -1137,7 +1181,12 @@ impl App {
             );
         }
         let pad_top = if grouped { 2 } else { 12 };
-        container(row![Space::new().width(16), body.width(Length::Fill), Space::new().width(16)])
+        let left: Element<'_, Message> = if grouped {
+            Space::new().width(40).into()
+        } else {
+            self.face(m.author_id, m.avatar.as_deref(), &m.author, 40.0)
+        };
+        container(row![Space::new().width(16), left, Space::new().width(14), body.width(Length::Fill), Space::new().width(16)])
             .padding(Padding { top: pad_top as f32, right: 0.0, bottom: 2.0, left: 0.0 })
             .width(Length::Fill)
             .style(move |_| if mentions_me { bg(MENTION_ROW) } else { container::Style::default() })
@@ -1218,6 +1267,34 @@ fn badge<'a>(n: u32) -> Element<'a, Message> {
     container(text(if n > 99 { "99+".into() } else { n.to_string() }).size(11).font(BOLD).color(Color::WHITE))
         .padding([1, 6])
         .style(|_| container::Style { background: Some(Background::Color(RED)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() })
+        .into()
+}
+
+/// A round profile picture, or a coloured circle with the first letter while
+/// it loads or when the person has none.
+impl App {
+    fn face<'a>(&self, id: u64, url: Option<&str>, name: &str, size: f32) -> Element<'a, Message> {
+        if let Some(Img::Ready(h, _)) = url.and_then(|u| self.faces.get(u)) {
+            return image(h.clone()).width(size).height(size).into();
+        }
+        face_placeholder(id, name, size)
+    }
+}
+
+fn face_placeholder<'a>(id: u64, name: &str, size: f32) -> Element<'a, Message> {
+    const COLORS: [Color; 6] = [
+        Color::from_rgb8(0x58, 0x65, 0xf2),
+        Color::from_rgb8(0x75, 0x7e, 0x8a),
+        Color::from_rgb8(0x3b, 0xa5, 0x5c),
+        Color::from_rgb8(0xfa, 0xa6, 0x1a),
+        Color::from_rgb8(0xed, 0x42, 0x45),
+        Color::from_rgb8(0xeb, 0x45, 0x9f),
+    ];
+    let c = COLORS[((id >> 22) % 6) as usize];
+    let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    container(text(letter).size(size * 0.42).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced))
+        .center(size)
+        .style(move |_| container::Style { background: Some(Background::Color(c)), border: Border { radius: (size / 2.0).into(), ..Border::default() }, ..Default::default() })
         .into()
 }
 

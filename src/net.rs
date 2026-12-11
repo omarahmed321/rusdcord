@@ -259,6 +259,41 @@ pub async fn fetch_image(url: String, max_w: u32, max_h: u32) -> Result<iced::wi
     .map_err(|e| e.to_string())?
 }
 
+/// A profile picture: cropped to a centered square, scaled to `side`, and cut
+/// to a circle in the pixels themselves so no renderer clipping is needed.
+pub async fn fetch_face(url: String, side: u32) -> Result<iced::widget::image::Handle, String> {
+    let _slot = image_slots().acquire().await.map_err(|e| e.to_string())?;
+    let resp = client().get(&url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(resp.status().to_string());
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+        drop(bytes);
+        let (w, h) = (img.width(), img.height());
+        let s = w.min(h);
+        let img = img.crop_imm((w - s) / 2, (h - s) / 2, s, s).resize_exact(side, side, image::imageops::FilterType::Triangle);
+        let mut rgba = img.into_rgba8();
+        round_mask(&mut rgba);
+        Ok(iced::widget::image::Handle::from_rgba(side, side, rgba.into_raw()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Multiplies alpha by an anti-aliased circle that fills the image.
+pub fn round_mask(img: &mut image::RgbaImage) {
+    let side = img.width() as f32;
+    let r = side / 2.0;
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let dx = x as f32 + 0.5 - r;
+        let dy = y as f32 + 0.5 - r;
+        let cover = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+        p.0[3] = (p.0[3] as f32 * cover) as u8;
+    }
+}
+
 /// Trades the ticket from a scanned QR code for the token, still encrypted to our key.
 pub async fn remote_auth_login(ticket: String) -> Result<String, String> {
     let url = format!("{}/users/@me/remote-auth/login", api_base());

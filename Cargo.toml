@@ -10,7 +10,7 @@ rust-version = "1.88"
 [dependencies]
 # GUI: iced drawing on the CPU with tiny-skia only. No wgpu means no GPU driver
 # memory, no shader compile at start, and a much smaller binary.
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "x11", "wayland", "tokio", "image-without-codecs", "crisp"] }
+iced = { version = "0.14", default-features = false, features = ["advanced", "tiny-skia", "x11", "wayland", "tokio", "image-without-codecs", "crisp"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "__rustls-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -44,3 +44,8 @@ strip = true
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# A copy of iced_graphics 0.14.0 with one fix: the text caret is placed
+# correctly in right-to-left text (see vendor/iced_graphics/src/text/paragraph.rs).
+[patch.crates-io]
+iced_graphics = { path = "vendor/iced_graphics" }

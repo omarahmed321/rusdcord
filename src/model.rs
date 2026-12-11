@@ -52,9 +52,22 @@ pub struct UserRaw {
     pub username: String,
     #[serde(default)]
     pub global_name: Option<String>,
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+/// A 64-pixel WebP of someone's profile picture, or None when they use the default one.
+pub fn avatar_url(id: u64, hash: Option<&str>) -> Option<Arc<str>> {
+    let hash = hash.filter(|h| !h.is_empty())?;
+    let cdn = std::env::var("RUSDCORD_CDN").unwrap_or_else(|_| "https://cdn.discordapp.com".into());
+    Some(format!("{cdn}/avatars/{id}/{hash}.webp?size=64").into())
 }
 
 impl UserRaw {
+    pub fn avatar_url(&self) -> Option<Arc<str>> {
+        avatar_url(self.id, self.avatar.as_deref())
+    }
+
     pub fn display(&self) -> &str {
         self.global_name.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.username)
     }
@@ -384,6 +397,7 @@ pub struct Message {
     pub channel_id: u64,
     pub author_id: u64,
     pub author: Arc<str>,
+    pub avatar: Option<Arc<str>>,
     pub content: String,
     pub time: String,
     pub edited: bool,
@@ -466,6 +480,7 @@ impl Message {
             id: m.id,
             channel_id: m.channel_id,
             author_id: author.id,
+            avatar: author.avatar_url(),
             author: name,
             content: m.content.unwrap_or_default(),
             time: m.timestamp.as_deref().map(local_time).unwrap_or_default(),
@@ -497,6 +512,8 @@ pub struct Channel {
     pub last_message_id: u64,
     pub visible: bool,
     pub muted: bool,
+    /// The other person in a one-to-one DM, for their picture.
+    pub dm_user: Option<u64>,
 }
 
 impl Channel {
@@ -537,6 +554,7 @@ pub struct Store {
     pub channels: HashMap<u64, Channel>,
     pub dms: Vec<u64>,
     pub users: HashMap<u64, Arc<str>>,
+    pub avatars: HashMap<u64, Arc<str>>,
     pub read: HashMap<u64, ReadState>,
     pub messages: HashMap<u64, VecDeque<Message>>,
     pub recent: VecDeque<u64>,
@@ -574,8 +592,14 @@ impl Store {
     pub fn from_ready(r: ReadyRaw) -> Self {
         let mut s = Store { me: r.user.id, my_name: r.user.display().to_owned(), ..Default::default() };
         s.users.insert(r.user.id, r.user.display().into());
+        if let Some(a) = r.user.avatar_url() {
+            s.avatars.insert(r.user.id, a);
+        }
         for u in &r.users {
             s.users.insert(u.id, u.display().into());
+            if let Some(a) = u.avatar_url() {
+                s.avatars.insert(u.id, a);
+            }
         }
         for gs in r.user_guild_settings.into_vec() {
             match gs.guild_id {
@@ -644,6 +668,7 @@ impl Store {
                     last_message_id: c.last_message_id.unwrap_or(0),
                     visible,
                     muted: self.muted_channels.contains(&c.id),
+                    dm_user: None,
                 },
             );
         }
@@ -684,12 +709,16 @@ impl Store {
     }
 
     pub fn add_dm(&mut self, c: ChannelRaw) {
+        let dm_user = (c.kind == 1).then(|| c.recipients.first().map(|u| u.id).or(c.recipient_ids.first().copied())).flatten();
         let name = if !c.name.is_empty() {
             c.name.clone()
         } else {
             let mut names: Vec<String> = c.recipients.iter().map(|u| u.display().to_owned()).collect();
             for u in &c.recipients {
                 self.users.insert(u.id, u.display().into());
+                if let Some(a) = u.avatar_url() {
+                    self.avatars.insert(u.id, a);
+                }
             }
             for id in &c.recipient_ids {
                 if let Some(n) = self.users.get(id) {
@@ -713,6 +742,7 @@ impl Store {
                 last_message_id: c.last_message_id.unwrap_or(0),
                 visible: true,
                 muted: self.muted_channels.contains(&c.id),
+                dm_user,
             },
         );
     }
@@ -747,6 +777,7 @@ impl Store {
                         last_message_id: c.last_message_id.unwrap_or(last),
                         visible,
                         muted: self.muted_channels.contains(&c.id),
+                        dm_user: None,
                     },
                 );
                 self.sort_guild(gid);
