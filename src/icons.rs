@@ -19,6 +19,7 @@ pub enum Icon {
     /// A phone handset: start a call, or (on red) hang up.
     Phone,
     Speaker,
+    Screen,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -99,6 +100,12 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
                 .max(line(p, (9.0, 21.5), (9.5, 27.5), 3.6))
                 .max(line(p, (31.0, 21.5), (30.5, 27.5), 3.6))
         }
+        Icon::Screen => {
+            // A monitor outline on a small stand.
+            let (x, y) = p;
+            let edge = ((x - 20.0).abs() - 13.0).max((y - 18.0).abs() - 9.0);
+            cover(edge.abs() - 1.3).max(line(p, (20.0, 27.5), (20.0, 31.0), 1.3)).max(line(p, (14.0, 32.0), (26.0, 32.0), 1.4))
+        }
         Icon::Speaker => {
             let body = line(p, (10.0, 17.0), (10.0, 23.0), 3.0);
             // The cone: a triangle from the body out to the right.
@@ -134,7 +141,7 @@ mod tests {
 
     #[test]
     fn icons_have_ink() {
-        for icon in [Icon::Mic, Icon::MicOff, Icon::Headphones, Icon::HeadphonesOff, Icon::Phone, Icon::Speaker] {
+        for icon in [Icon::Mic, Icon::MicOff, Icon::Headphones, Icon::HeadphonesOff, Icon::Phone, Icon::Speaker, Icon::Screen] {
             let px = paint(icon, Tint::Light);
             let ink = px.chunks(4).filter(|p| p[3] > 128).count();
             assert!(ink > 60 && ink < (SIZE * SIZE / 2) as usize, "{icon:?}: {ink}");

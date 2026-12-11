@@ -43,6 +43,8 @@ opus = "0.4"
 davey = "0.2"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+openh264 = "0.9"
+socket2 = "0.6"
 
 [profile.release]
 opt-level = 3
@@ -58,3 +60,11 @@ opt-level = 2
 # correctly in right-to-left text (see vendor/iced_graphics/src/text/paragraph.rs).
 [patch.crates-io]
 iced_graphics = { path = "vendor/iced_graphics" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+pipewire = "0.10"
+x11rb = { version = "0.13", features = ["randr"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-capture = "2"

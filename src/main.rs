@@ -9,6 +9,7 @@ mod net;
 mod paste;
 mod qr_login;
 mod rtl_input;
+mod video;
 mod voice;
 
 // The system allocator measured lighter than mimalloc here (mimalloc's eager
@@ -36,7 +37,8 @@ static NOTO_ARABIC_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansArabic-
 
 fn main() -> iced::Result {
     tune_malloc();
-    if voice::test_cli(&std::env::args().collect::<Vec<_>>()) {
+    let args: Vec<String> = std::env::args().collect();
+    if voice::test_cli(&args) || voice::stream_test_cli(&args) {
         return Ok(());
     }
     // Two async workers are plenty for one socket and a few downloads.

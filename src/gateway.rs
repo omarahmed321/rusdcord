@@ -50,6 +50,39 @@ pub fn voice_state(guild: Option<u64>, channel: Option<u64>, mute: bool, deaf: b
     }}));
 }
 
+/// Go Live (op 18): start sharing our screen into the voice channel we're in.
+pub fn stream_create(guild: Option<u64>, channel: u64) {
+    command(json!({"op": 18, "d": {
+        "type": if guild.is_some() { "guild" } else { "call" },
+        "guild_id": guild.map(|g| g.to_string()),
+        "channel_id": channel.to_string(),
+        "preferred_region": null,
+    }}));
+}
+
+/// Stop a screen share (op 19): ours, or one we watch.
+pub fn stream_delete(key: &str) {
+    command(json!({"op": 19, "d": {"stream_key": key}}));
+}
+
+/// Start watching someone's screen share (op 20).
+pub fn stream_watch(key: &str) {
+    command(json!({"op": 20, "d": {"stream_key": key}}));
+}
+
+/// Unpause our screen share (op 22) once it's set up.
+pub fn stream_set_paused(key: &str, paused: bool) {
+    command(json!({"op": 22, "d": {"stream_key": key, "paused": paused}}));
+}
+
+/// The key Discord uses for a screen share.
+pub fn stream_key(guild: Option<u64>, channel: u64, user: u64) -> String {
+    match guild {
+        Some(g) => format!("guild:{g}:{channel}:{user}"),
+        None => format!("call:{channel}:{user}"),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Status {
     Connecting,
@@ -78,6 +111,10 @@ pub enum Event {
     VoiceState(Box<VoiceStateRaw>),
     /// Where to connect for voice: the guild (or DM channel), token and endpoint.
     VoiceServer { server: u64, token: String, endpoint: Option<String> },
+    /// A screen share's voice server id (STREAM_CREATE).
+    StreamCreate { key: String, rtc_server: u64 },
+    StreamServer { key: String, token: String, endpoint: Option<String> },
+    StreamDelete { key: String, reason: Option<String> },
     /// A DM call started or changed: who is being rung, and who's in it.
     Call { channel: u64, ringing: Vec<u64>, states: Vec<VoiceStateRaw> },
     CallDelete(u64),
@@ -100,6 +137,9 @@ impl std::fmt::Debug for Event {
             Event::Members(_) => f.write_str("Members"),
             Event::VoiceState(v) => write!(f, "VoiceState({}: {:?})", v.user_id, v.channel_id),
             Event::VoiceServer { server, .. } => write!(f, "VoiceServer({server})"),
+            Event::StreamCreate { key, .. } => write!(f, "StreamCreate({key})"),
+            Event::StreamServer { key, .. } => write!(f, "StreamServer({key})"),
+            Event::StreamDelete { key, .. } => write!(f, "StreamDelete({key})"),
             Event::Call { channel, .. } => write!(f, "Call({channel})"),
             Event::CallDelete(c) => write!(f, "CallDelete({c})"),
         }
@@ -504,6 +544,37 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
             }
             let c: CallRaw = serde_json::from_str(d).ok()?;
             Event::Call { channel: c.channel_id, ringing: c.ringing, states: c.voice_states }
+        }
+        "STREAM_CREATE" => {
+            #[derive(Deserialize)]
+            struct Created {
+                stream_key: String,
+                #[serde(deserialize_with = "snowflake")]
+                rtc_server_id: u64,
+            }
+            let v: Created = serde_json::from_str(d).ok()?;
+            Event::StreamCreate { key: v.stream_key, rtc_server: v.rtc_server_id }
+        }
+        "STREAM_SERVER_UPDATE" => {
+            #[derive(Deserialize)]
+            struct Server {
+                stream_key: String,
+                token: String,
+                #[serde(default)]
+                endpoint: Option<String>,
+            }
+            let v: Server = serde_json::from_str(d).ok()?;
+            Event::StreamServer { key: v.stream_key, token: v.token, endpoint: v.endpoint }
+        }
+        "STREAM_DELETE" => {
+            #[derive(Deserialize)]
+            struct Deleted {
+                stream_key: String,
+                #[serde(default)]
+                reason: Option<String>,
+            }
+            let v: Deleted = serde_json::from_str(d).ok()?;
+            Event::StreamDelete { key: v.stream_key, reason: v.reason }
         }
         "CALL_DELETE" => {
             #[derive(Deserialize)]

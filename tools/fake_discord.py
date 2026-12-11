@@ -10,6 +10,8 @@ Control endpoints (for tests):
   POST /control/dispatch       {"t": "CALL_CREATE", "d": {...}}  -> any dispatch to every client
   op 4 (voice state) answers with VOICE_STATE_UPDATE + VOICE_SERVER_UPDATE pointing at $FAKE_VOICE
     (default ws://127.0.0.1:8766, run tools/fake_voice there)
+  op 18/20 (Go Live start / watch) answer with STREAM_CREATE + STREAM_SERVER_UPDATE pointing at $FAKE_STREAM
+    (default ws://127.0.0.1:8768, run a second tools/fake_voice there); op 19 answers with STREAM_DELETE
   WS   /ra                      remote-auth (QR login) gateway; POST /control/ra_scan, /control/ra_approve, /control/ra_cancel drive it
 """
 import asyncio, json, sys, time, zlib, itertools, os
@@ -55,6 +57,7 @@ GUILD = {
     "voice_states": [{"user_id": "3", "channel_id": "113", "session_id": "other", "self_mute": False, "self_deaf": False, "mute": False, "deaf": False}],
 }
 VOICE_ENDPOINT = os.environ.get("FAKE_VOICE", "ws://127.0.0.1:8766")
+STREAM_ENDPOINT = os.environ.get("FAKE_STREAM", "ws://127.0.0.1:8768")
 DM = {"id": "200", "type": 1, "recipient_ids": ["3"], "last_message_id": "0"}
 
 def msg(channel, author, content, **extra):
@@ -177,6 +180,31 @@ async def gateway(request):
                                   **({} if d.get("guild_id") else {"channel_id": d.get("channel_id")}), "endpoint": VOICE_ENDPOINT}})
                 elif not d.get("channel_id"):
                     voice_joined.pop(c.session, None)
+            elif op in (18, 19, 20, 22):
+                d = p["d"]
+                ss = sessions[c.session]
+                async def out(t, data):
+                    ss["seq"] += 1
+                    await c.send({"op": 0, "t": t, "s": ss["seq"], "d": data})
+                if op == 18:
+                    key = (f"guild:{d['guild_id']}:" if d.get("guild_id") else "call:") + f"{d['channel_id']}:2"
+                elif op == 22:
+                    continue
+                else:
+                    key = d["stream_key"]
+                def me_streaming(on):
+                    parts = key.split(":")
+                    return {"guild_id": parts[1] if parts[0] == "guild" else None, "channel_id": parts[-2], "user_id": "2",
+                            "session_id": c.session, "self_mute": False, "self_deaf": False, "mute": False, "deaf": False, "self_stream": on}
+                if op == 19:
+                    await out("STREAM_DELETE", {"stream_key": key, "reason": "user_requested", "unavailable": False})
+                    if key.endswith(":2"):
+                        await out("VOICE_STATE_UPDATE", me_streaming(False))
+                    continue
+                if op == 18:
+                    await out("VOICE_STATE_UPDATE", me_streaming(True))
+                await out("STREAM_CREATE", {"stream_key": key, "rtc_server_id": "999", "region": "fake", "viewer_ids": [], "paused": op == 18})
+                await out("STREAM_SERVER_UPDATE", {"stream_key": key, "token": "voice-token", "endpoint": STREAM_ENDPOINT, "guild_id": None})
             elif op == 6:
                 sid = p["d"].get("session_id")
                 if p["d"].get("token") != TOKEN or sid not in sessions:

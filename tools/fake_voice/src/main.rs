@@ -28,6 +28,8 @@ enum Out {
 struct Client {
     user: u64,
     ssrc: u32,
+    /// The last video announcement (op 12) this client sent, for late joiners.
+    video: Option<Value>,
     key: Option<Aes256Gcm>,
     addr: Option<SocketAddr>,
     tx: UnboundedSender<Out>,
@@ -116,18 +118,22 @@ async fn udp_loop(udp: Arc<UdpSocket>, state: S) {
             r[8..8 + ip.len()].copy_from_slice(ip.as_bytes());
             r[72..74].copy_from_slice(&from.port().to_be_bytes());
             let _ = udp.send_to(&r, from).await;
-            if let Some(c) = state.lock().unwrap().clients.values_mut().find(|c| c.ssrc == ssrc) {
+            if let Some(c) = state.lock().unwrap().clients.values_mut().find(|c| owns(c, ssrc)) {
                 c.addr = Some(from);
             }
             continue;
         }
-        if n < 12 + 20 {
+        // RTCP (e.g. a viewer asking for a key frame) keeps 8 bytes in the clear, RTP 12.
+        let rtcp = (200..=206).contains(&buf[1]);
+        let clear = if rtcp { 8 } else { 12 };
+        if n < clear + 20 {
             continue;
         }
-        let ssrc = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let at = if rtcp { 4 } else { 8 };
+        let ssrc = u32::from_be_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
         let sends: Vec<(Vec<u8>, SocketAddr)> = {
             let st = state.lock().unwrap();
-            let Some(src) = st.clients.values().find(|c| c.ssrc == ssrc) else { continue };
+            let Some(src) = st.clients.values().find(|c| owns(c, ssrc)) else { continue };
             let Some(key) = &src.key else { continue };
             // Decrypt: header(12) | ct | tag(16) | nonce(4)
             let mut pkt = buf[..n].to_vec();
@@ -135,17 +141,20 @@ async fn udp_loop(udp: Arc<UdpSocket>, state: S) {
             let tag: [u8; 16] = pkt[n - 20..n - 4].try_into().unwrap();
             let mut iv = aes_gcm::Nonce::default();
             iv[..4].copy_from_slice(&nonce4);
-            let (aad, rest) = pkt.split_at_mut(12);
-            let body = &mut rest[..n - 12 - 20];
+            let (aad, rest) = pkt.split_at_mut(clear);
+            let body = &mut rest[..n - clear - 20];
             if key.decrypt_in_place_detached(&iv, aad, body, aes_gcm::Tag::from_slice(&tag)).is_err() {
                 log("bad packet from client");
                 continue;
             }
-            let header = pkt[..12].to_vec();
-            let plain = pkt[12..n - 20].to_vec();
+            if rtcp {
+                log(format!("rtcp type {} from {ssrc}", buf[1]));
+            }
+            let header = pkt[..clear].to_vec();
+            let plain = pkt[clear..n - 20].to_vec();
             st.clients
                 .values()
-                .filter(|c| c.ssrc != ssrc)
+                .filter(|c| !owns(c, ssrc))
                 .filter_map(|c| {
                     let (k, a) = (c.key.as_ref()?, c.addr?);
                     let mut nonce = [0u8; 4];
@@ -170,6 +179,11 @@ async fn udp_loop(udp: Arc<UdpSocket>, state: S) {
             }
         }
     }
+}
+
+/// Each client gets three SSRCs: audio, video (+1) and video retransmission (+2).
+fn owns(c: &Client, ssrc: u32) -> bool {
+    (c.ssrc..c.ssrc + 3).contains(&ssrc)
 }
 
 fn to_all_but(st: &State, except: u64, out: impl Fn() -> Out) {
@@ -294,14 +308,19 @@ async fn client(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, s
                         let server: u64 = d["server_id"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
                         log(format!("identify user {user} server {server} max_dave {}", d["max_dave_protocol_version"]));
                         let mut st = state.lock().unwrap();
-                        st.next_ssrc += 1;
+                        st.next_ssrc += 10;
                         let ssrc = st.next_ssrc;
-                        st.clients.insert(user, Client { user, ssrc, key: None, addr: None, tx: tx.clone(), key_package: None });
+                        st.clients.insert(user, Client { user, ssrc, video: None, key: None, addr: None, tx: tx.clone(), key_package: None });
+                        let streams = if d["video"].as_bool() == Some(true) {
+                            json!([{"type": "video", "rid": "100", "ssrc": ssrc + 1, "rtx_ssrc": ssrc + 2, "quality": 100, "active": false}])
+                        } else {
+                            json!([])
+                        };
                         me = Some(user);
                         let _ = tx.send(Out::Json(8, json!({"heartbeat_interval": 13750.0, "v": 8})));
                         let _ = tx.send(Out::Json(
                             2,
-                            json!({"ssrc": ssrc, "ip": "127.0.0.1", "port": udp_port, "modes": ["aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize"]}),
+                            json!({"ssrc": ssrc, "ip": "127.0.0.1", "port": udp_port, "modes": ["aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize"], "streams": streams}),
                         ));
                     }
                     1 => {
@@ -323,6 +342,11 @@ async fn client(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, s
                         for (u, s) in &others {
                             let _ = tx.send(Out::Json(5, json!({"user_id": u.to_string(), "ssrc": s, "speaking": 0})));
                         }
+                        for c in st.clients.values().filter(|c| c.user != user) {
+                            if let Some(v) = &c.video {
+                                let _ = tx.send(Out::Json(12, v.clone()));
+                            }
+                        }
                         to_all_but(&st, user, || Out::Json(11, json!({"user_ids": [user.to_string()]})));
                         to_all_but(&st, user, || Out::Json(5, json!({"user_id": user.to_string(), "ssrc": ssrc, "speaking": 0})));
                     }
@@ -335,6 +359,17 @@ async fn client(ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>, s
                         let ssrc = st.clients[&user].ssrc;
                         let sp = d["speaking"].clone();
                         to_all_but(&st, user, || Out::Json(5, json!({"user_id": user.to_string(), "ssrc": ssrc, "speaking": sp})));
+                    }
+                    12 => {
+                        let Some(user) = me else { continue };
+                        let mut v = d.clone();
+                        v["user_id"] = json!(user.to_string());
+                        log(format!("video from {user}: {}x{} @ {}", d["streams"][0]["max_resolution"]["width"], d["streams"][0]["max_resolution"]["height"], d["streams"][0]["max_framerate"]));
+                        let mut st = state.lock().unwrap();
+                        if let Some(c) = st.clients.get_mut(&user) {
+                            c.video = Some(v.clone());
+                        }
+                        to_all_but(&st, user, || Out::Json(12, v.clone()));
                     }
                     7 => {
                         log("resume");

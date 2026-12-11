@@ -157,6 +157,36 @@ enum Qr {
 }
 
 /// The call we're in or joining.
+/// A screen share connection: our own (Go Live) or one we watch.
+struct StreamSession {
+    key: String,
+    /// Whose screen it is.
+    user: u64,
+    /// The voice channel it belongs to.
+    channel: u64,
+    /// The stream's voice server, from STREAM_CREATE.
+    rtc_server: Option<u64>,
+    /// (token, endpoint) from STREAM_SERVER_UPDATE.
+    server: Option<(String, Option<String>)>,
+    /// Our capture, waiting for the connection (our own share only).
+    capture: Option<crate::video::capture::Capture>,
+    call: Option<crate::voice::Call>,
+    connected: Option<bool>,
+    problem: Option<String>,
+    /// (width, height, frames per second) of our own share.
+    size: Option<(usize, usize, f32)>,
+}
+
+/// A started screen capture, passed from the picker back to the UI.
+#[derive(Clone)]
+pub struct Picked(std::sync::Arc<std::sync::Mutex<Option<crate::video::capture::Capture>>>);
+
+impl std::fmt::Debug for Picked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Picked")
+    }
+}
+
 struct VoiceSession {
     guild: Option<u64>,
     channel: u64,
@@ -210,6 +240,14 @@ pub struct App {
     ringing: HashMap<u64, Vec<u64>>,
     /// Why the last call ended, shown until the next one.
     voice_note: Option<String>,
+    sharing: Option<StreamSession>,
+    watching: Option<StreamSession>,
+    /// The newest picture of the stream we watch.
+    stream_picture: Option<(image::Handle, u32, u32)>,
+    /// The screen picker is open.
+    picking: bool,
+    /// Why the last screen share ended (or couldn't start).
+    stream_note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +296,13 @@ pub enum Message {
     ToggleDeafen,
     /// Don't take a ringing DM call.
     DeclineCall(u64),
+    /// Open the screen picker and Go Live in our voice channel.
+    ShareScreen,
+    CaptureReady(Result<Picked, String>),
+    StopSharing,
+    /// Watch someone's screen share: (voice channel, user).
+    Watch(u64, u64),
+    StopWatching,
     Voice(crate::voice::VoiceEvent),
 }
 
@@ -368,6 +413,11 @@ impl App {
             speaking: HashSet::new(),
             ringing: HashMap::new(),
             voice_note: None,
+            sharing: None,
+            watching: None,
+            stream_picture: None,
+            picking: false,
+            stream_note: None,
         };
         let task = if app.token.is_none() { paint_backdrop() } else { Task::none() };
         (app, task)
@@ -388,6 +438,10 @@ impl App {
                 .map(Message::Gateway),
                 Subscription::run(|| iced::stream::channel(64, crate::voice::events)).map(Message::Voice),
                 iced::event::listen_with(|ev, _, _| match ev {
+                    iced::Event::Window(iced::window::Event::Rescaled(f)) => {
+                        crate::voice::set_scale_factor(f);
+                        None
+                    }
                     iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Character(c), modifiers, .. })
                         if modifiers.command() && !modifiers.shift() && c.eq_ignore_ascii_case("v") =>
                     {
@@ -803,6 +857,88 @@ impl App {
                 }
             }
             Message::Voice(ev) => self.on_voice(ev),
+            Message::ShareScreen => {
+                if self.voice.is_none() || self.sharing.is_some() || self.picking {
+                    return Task::none();
+                }
+                self.picking = true;
+                self.stream_note = None;
+                return Task::perform(
+                    async {
+                        match tokio::task::spawn_blocking(crate::video::capture::start).await {
+                            Ok(Ok(c)) => Ok(Picked(std::sync::Arc::new(std::sync::Mutex::new(Some(c))))),
+                            Ok(Err(e)) => Err(e),
+                            Err(_) => Err("Screen capture stopped".into()),
+                        }
+                    },
+                    Message::CaptureReady,
+                );
+            }
+            Message::CaptureReady(r) => {
+                self.picking = false;
+                match r {
+                    Ok(p) => {
+                        let capture = p.0.lock().ok().and_then(|mut c| c.take());
+                        let (Some(capture), Some(v), Some(me)) = (capture, &self.voice, self.store.as_ref().map(|s| s.me)) else { return Task::none() };
+                        let key = gateway::stream_key(v.guild, v.channel, me);
+                        let size = Some((capture.size.0, capture.size.1, capture.fps));
+                        gateway::stream_create(v.guild, v.channel);
+                        self.sharing = Some(StreamSession {
+                            key,
+                            user: me,
+                            channel: v.channel,
+                            rtc_server: None,
+                            server: None,
+                            capture: Some(capture),
+                            call: None,
+                            connected: None,
+                            problem: None,
+                            size,
+                        });
+                    }
+                    Err(e) => self.stream_note = Some(e),
+                }
+            }
+            Message::StopSharing => {
+                if let Some(s) = self.sharing.take() {
+                    gateway::stream_delete(&s.key);
+                }
+            }
+            Message::Watch(channel, user) => {
+                let Some(store) = &self.store else { return Task::none() };
+                let guild = store.channels.get(&channel).and_then(|c| c.guild);
+                let key = gateway::stream_key(guild, channel, user);
+                if self.watching.as_ref().is_some_and(|w| w.key == key) {
+                    return Task::none();
+                }
+                if let Some(old) = self.watching.take() {
+                    gateway::stream_delete(&old.key);
+                }
+                // Watching needs us in the same voice channel, as in Discord.
+                let join = self.join_voice(channel);
+                gateway::stream_watch(&key);
+                self.stream_picture = None;
+                self.stream_note = None;
+                self.watching = Some(StreamSession {
+                    key,
+                    user,
+                    channel,
+                    rtc_server: None,
+                    server: None,
+                    capture: None,
+                    call: None,
+                    connected: None,
+                    problem: None,
+                    size: None,
+                });
+                return join;
+            }
+            Message::StopWatching => {
+                if let Some(w) = self.watching.take() {
+                    gateway::stream_delete(&w.key);
+                }
+                self.stream_picture = None;
+            }
         }
         Task::none()
     }
@@ -832,6 +968,14 @@ impl App {
 
     /// Hangs up. `reason` is shown when the call ended by itself.
     fn leave_voice(&mut self, reason: Option<String>) {
+        // Screen shares live inside the call: they end with it.
+        if let Some(s) = self.sharing.take() {
+            gateway::stream_delete(&s.key);
+        }
+        if let Some(w) = self.watching.take() {
+            gateway::stream_delete(&w.key);
+        }
+        self.stream_picture = None;
         if let Some(v) = self.voice.take() {
             gateway::voice_state(v.guild, None, self.self_mute, self.self_deaf);
         }
@@ -869,9 +1013,63 @@ impl App {
         v.call = Some(crate::voice::start(info, v.controls.clone()));
     }
 
+    /// Starts a screen share connection once its server, token and our session are known.
+    fn connect_stream(&mut self, share: bool) {
+        let Some(store) = &self.store else { return };
+        let (me, session) = (store.me, store.session_id.clone());
+        let slot = if share { &mut self.sharing } else { &mut self.watching };
+        let Some(st) = slot else { return };
+        if st.call.is_some() {
+            return;
+        }
+        let (Some(rtc), Some((token, Some(endpoint)))) = (st.rtc_server, &st.server) else { return };
+        let media = if share {
+            match st.capture.take() {
+                Some(c) => crate::voice::Media::Share(c),
+                None => return,
+            }
+        } else {
+            crate::voice::Media::Watch
+        };
+        let info = crate::voice::JoinInfo { server_id: rtc, channel_id: st.channel, user_id: me, session_id: session, token: token.clone(), endpoint: endpoint.clone() };
+        st.connected = None;
+        st.call = Some(crate::voice::start_media(info, std::sync::Arc::new(crate::voice::Controls::default()), media));
+    }
+
+    fn on_stream(&mut self, share: bool, ev: crate::voice::StreamEvent) {
+        use crate::voice::StreamEvent;
+        if let StreamEvent::Frame = ev {
+            if self.watching.is_some()
+                && let Some(f) = crate::voice::take_frame()
+            {
+                self.stream_picture = Some((image::Handle::from_rgba(f.w, f.h, f.rgba), f.source.0, f.source.1));
+            }
+            return;
+        }
+        let slot = if share { &mut self.sharing } else { &mut self.watching };
+        let Some(st) = slot else { return };
+        match ev {
+            StreamEvent::Connected { e2ee } => st.connected = Some(e2ee),
+            StreamEvent::Problem(p) => st.problem = Some(p),
+            StreamEvent::Ended(reason) => {
+                if st.call.is_some() {
+                    let key = std::mem::take(&mut st.key);
+                    *slot = None;
+                    gateway::stream_delete(&key);
+                    if !share {
+                        self.stream_picture = None;
+                    }
+                    self.stream_note = Some(reason);
+                }
+            }
+            StreamEvent::Frame => {}
+        }
+    }
+
     fn on_voice(&mut self, ev: crate::voice::VoiceEvent) {
         use crate::voice::VoiceEvent;
         match ev {
+            VoiceEvent::Stream { share, ev } => self.on_stream(share, ev),
             VoiceEvent::Connected { e2ee } => {
                 if let Some(v) = &mut self.voice {
                     v.connected = Some(e2ee);
@@ -989,6 +1187,49 @@ impl App {
                     }
                 }
                 return self.load_faces();
+            }
+            Event::StreamCreate { key, rtc_server } => {
+                let mut connect = None;
+                for (share, slot) in [(true, &mut self.sharing), (false, &mut self.watching)] {
+                    if let Some(st) = slot
+                        && st.key == key
+                    {
+                        st.rtc_server = Some(rtc_server);
+                        connect = Some(share);
+                    }
+                }
+                if let Some(share) = connect {
+                    if share {
+                        gateway::stream_set_paused(&key, false);
+                    }
+                    self.connect_stream(share);
+                }
+            }
+            Event::StreamServer { key, token, endpoint } => {
+                let mut connect = None;
+                for (share, slot) in [(true, &mut self.sharing), (false, &mut self.watching)] {
+                    if let Some(st) = slot
+                        && st.key == key
+                    {
+                        st.call = None;
+                        st.server = Some((token.clone(), endpoint.clone()));
+                        connect = Some(share);
+                    }
+                }
+                if let Some(share) = connect {
+                    self.connect_stream(share);
+                }
+            }
+            Event::StreamDelete { key, reason } => {
+                if self.sharing.as_ref().is_some_and(|s| s.key == key) {
+                    self.sharing = None;
+                    self.stream_note = Some(stream_end_reason(reason.as_deref(), true));
+                }
+                if self.watching.as_ref().is_some_and(|s| s.key == key) {
+                    self.watching = None;
+                    self.stream_picture = None;
+                    self.stream_note = Some(stream_end_reason(reason.as_deref(), false));
+                }
             }
             Event::CallDelete(channel) => {
                 self.ringing.remove(&channel);
@@ -1269,7 +1510,8 @@ impl App {
                 .style(|_| bg(surface(BG)))
                 .into();
         };
-        row![self.view_rail(store), self.view_channels(store), self.view_chat(store)].into()
+        let main = if self.watching.is_some() { self.view_stream(store) } else { self.view_chat(store) };
+        row![self.view_rail(store), self.view_channels(store), main].into()
     }
 
     fn view_login(&self) -> Element<'_, Message> {
@@ -1553,6 +1795,48 @@ impl App {
         .height(Length::Fill)
         .style(|_| bg(surface(BG_SIDE)))
         .into()
+    }
+
+    /// Someone's screen share, filling the main area.
+    fn view_stream<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
+        let Some(w) = &self.watching else { return Space::new().into() };
+        let name = store.users.get(&w.user).map(|n| n.to_string()).unwrap_or_else(|| "Someone".into());
+        let mut head = row![live_pill(), text(format!("Watching {name}")).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if let Some((_, pw, ph)) = &self.stream_picture {
+            head = head.push(text(format!("{pw}×{ph}")).size(12).color(FAINT));
+        }
+        match w.connected {
+            Some(true) => head = head.push(text("End-to-end encrypted").size(12).color(GREEN)),
+            Some(false) => head = head.push(text("Encrypted in transit").size(12).color(FAINT)),
+            None => {}
+        }
+        head = head.push(Space::new().width(Length::Fill)).push(
+            button(text("Stop watching").size(13)).padding([6, 12]).style(|_, s| call_style(Color::from_rgb8(0x4e, 0x50, 0x58), s)).on_press(Message::StopWatching),
+        );
+        let header = container(head).padding([10, 16]).width(Length::Fill).style(|_| bg(surface(BG)));
+        let body: Element<'a, Message> = match &self.stream_picture {
+            Some((h, _, _)) => {
+                let h = h.clone();
+                // The decoder shrinks pictures to this area, so a big screen
+                // shown in a small window costs little to draw.
+                iced::widget::responsive(move |size| {
+                    crate::voice::set_view_size(size.width, size.height);
+                    image(h.clone()).content_fit(iced::ContentFit::Contain).width(Length::Fill).height(Length::Fill).into()
+                })
+                .into()
+            }
+            None => {
+                let msg = match (&w.problem, w.call.is_some(), w.connected) {
+                    (Some(p), _, _) => p.clone(),
+                    (None, false, _) | (None, true, None) => "Connecting to the stream…".into(),
+                    (None, true, Some(_)) => "Waiting for the picture…".into(),
+                };
+                container(text(msg).size(15).color(MUTED)).center(Length::Fill).into()
+            }
+        };
+        column![header, container(body).width(Length::Fill).height(Length::Fill).style(|_| bg(Color::BLACK))].width(Length::Fill).height(Length::Fill).into()
     }
 
     fn view_chat<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
@@ -1977,11 +2261,15 @@ impl App {
         .spacing(6)
         .align_y(Alignment::Center);
         if st.streaming {
-            r = r.push(
-                container(text("LIVE").size(10).font(BOLD).color(Color::WHITE))
-                    .padding([1, 5])
-                    .style(|_| container::Style { background: Some(Background::Color(RED)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() }),
-            );
+            let pill = container(text("LIVE").size(10).font(BOLD).color(Color::WHITE))
+                .padding([1, 5])
+                .style(|_| container::Style { background: Some(Background::Color(RED)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() });
+            // Someone else's share: a click watches it.
+            if user == store.me {
+                r = r.push(pill);
+            } else {
+                r = r.push(button(pill).padding(0).style(|_, _| button::Style::default()).on_press(Message::Watch(st.channel, user)));
+            }
         }
         if st.deafened {
             r = r.push(image(crate::icons::get(Icon::HeadphonesOff, Tint::Red)).width(15).height(15));
@@ -2036,11 +2324,28 @@ impl App {
             if let Some(p) = &v.problem {
                 info = info.push(text(p.clone()).size(11).color(Color::from_rgb8(0xf0, 0xb2, 0x32)));
             }
+            if let Some(sh) = &self.sharing {
+                let detail = match (sh.connected, sh.size) {
+                    (Some(_), Some((w, h, fps))) => format!("Sharing your screen · {w}×{h} · {} fps", fps.round()),
+                    (Some(_), None) => "Sharing your screen".into(),
+                    (None, _) => "Starting screen share…".into(),
+                };
+                info = info.push(row![live_pill(), text(detail).size(11).color(Color::WHITE)].spacing(6).align_y(Alignment::Center));
+                if let Some(p) = &sh.problem {
+                    info = info.push(text(p.clone()).size(11).color(Color::from_rgb8(0xf0, 0xb2, 0x32)));
+                }
+            } else if self.picking {
+                info = info.push(text("Choose a screen or window to share…").size(11).color(MUTED));
+            } else if let Some(n) = &self.stream_note {
+                info = info.push(text(n.clone()).size(11).color(MUTED).shaping(text::Shaping::Advanced));
+            }
             let (mute, deaf) = (self.self_mute || self.self_deaf, self.self_deaf);
+            let sharing = self.sharing.is_some();
             col = col.push(info).push(
                 row![
                     icon_button(if mute { Icon::MicOff } else { Icon::Mic }, if mute { Tint::Red } else { Tint::Light }, mute, Message::ToggleMute),
                     icon_button(if deaf { Icon::HeadphonesOff } else { Icon::Headphones }, if deaf { Tint::Red } else { Tint::Light }, deaf, Message::ToggleDeafen),
+                    icon_button(Icon::Screen, if sharing { Tint::Red } else { Tint::Light }, sharing, if sharing { Message::StopSharing } else { Message::ShareScreen }),
                     Space::new().width(Length::Fill),
                     button(container(image(crate::icons::get(Icon::Phone, Tint::Light)).width(20).height(20)).center(32))
                         .padding(0)
@@ -2066,6 +2371,23 @@ impl App {
                 })
                 .into(),
         )
+    }
+}
+
+fn live_pill<'a>() -> Element<'a, Message> {
+    container(text("LIVE").size(10).font(BOLD).color(Color::WHITE))
+        .padding([1, 5])
+        .style(|_| container::Style { background: Some(Background::Color(RED)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() })
+        .into()
+}
+
+/// Words for why a screen share ended, from Discord's STREAM_DELETE reason.
+fn stream_end_reason(reason: Option<&str>, mine: bool) -> String {
+    match (reason, mine) {
+        (Some("unauthorized"), _) => "Discord didn't allow the screen share".into(),
+        (Some("stream_full"), _) => "That stream is full".into(),
+        (_, true) => "Screen share ended".into(),
+        (_, false) => "The stream ended".into(),
     }
 }
 

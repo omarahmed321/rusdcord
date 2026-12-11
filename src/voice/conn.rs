@@ -1,9 +1,10 @@
 //! The voice gateway connection, UDP setup, DAVE handshake, and the threads
 //! that send and receive audio.
 
-use super::audio::{self, Capture, Mixer, FRAME};
+use super::audio::{self, Mixer, FRAME};
 use super::crypto::{self, Cipher};
-use super::{emit, Controls, JoinInfo, VoiceEvent};
+use super::{emit, Controls, JoinInfo, Media, StreamEvent, VoiceEvent};
+use crate::video::{self, capture::Capture, Depacketizer, H264Decoder, H264Encoder};
 use davey::{DaveSession, MediaType, ProposalsOperationType};
 use futures_util::{SinkExt, StreamExt};
 use rand_core::RngCore;
@@ -21,6 +22,11 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 const OPUS_SILENCE: [u8; 3] = [0xF8, 0xFF, 0xFE];
+/// RTP payload types we offer for screen share video.
+const H264_PT: u8 = 101;
+const H264_RTX_PT: u8 = 102;
+/// Largest RTP payload for video, leaving room for headers under a 1200-byte MTU.
+const VIDEO_PAYLOAD: usize = 1100;
 const DAVE_MARKER: [u8; 2] = [0xFA, 0xFA];
 
 /// State shared by the gateway task and the audio threads.
@@ -33,8 +39,30 @@ struct Shared {
     users: Mutex<HashMap<u32, u64>>,
     controls: Arc<Controls>,
     stop: AtomicBool,
-    capture: Arc<Capture>,
+    capture: Arc<audio::Capture>,
     mixer: Arc<Mixer>,
+    /// A screen share connection rather than the call itself: Some(true)
+    /// for our own share, Some(false) for one we watch.
+    stream: Option<bool>,
+    /// Someone new can see our share (a viewer joined, or the end-to-end keys
+    /// changed): send a key frame so they get a picture right away.
+    want_key: AtomicBool,
+}
+
+impl Shared {
+    fn connected(&self, e2ee: bool) {
+        emit(match self.stream {
+            Some(share) => VoiceEvent::Stream { share, ev: StreamEvent::Connected { e2ee } },
+            None => VoiceEvent::Connected { e2ee },
+        });
+    }
+
+    fn problem(&self, p: String) {
+        emit(match self.stream {
+            Some(share) => VoiceEvent::Stream { share, ev: StreamEvent::Problem(p) },
+            None => VoiceEvent::Problem(p),
+        });
+    }
 }
 
 fn rand_u32() -> u32 {
@@ -124,7 +152,9 @@ fn discover(udp: &UdpSocket, ssrc: u32) -> Result<(String, u16), String> {
 }
 
 /// Runs a call until it ends or `stopped` fires. Returns why it ended.
-pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sync::oneshot::Receiver<()>) -> String {
+pub async fn run(info: JoinInfo, controls: Arc<Controls>, media: Media, mut stopped: tokio::sync::oneshot::Receiver<()>) -> String {
+    let stream = !matches!(media, Media::Voice);
+    let share = matches!(media, Media::Share(_));
     let mut ws = match connect(&info.endpoint).await {
         Ok(ws) => ws,
         Err(e) => return e,
@@ -139,6 +169,8 @@ pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sy
             "session_id": info.session_id,
             "token": info.token,
             "max_dave_protocol_version": davey::DAVE_PROTOCOL_VERSION,
+            "video": stream,
+            "streams": if stream { json!([{"type": "screen", "rid": "100", "quality": 100}]) } else { json!([]) },
         }),
     )
     .await
@@ -164,6 +196,9 @@ pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sy
     let ssrc = ready.get("ssrc").and_then(Value::as_u64).unwrap_or(0) as u32;
     let ip = ready.get("ip").and_then(Value::as_str).unwrap_or_default().to_owned();
     let port = ready.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
+    let stream0 = ready.get("streams").and_then(|s| s.get(0));
+    let video_ssrc = stream0.and_then(|s| s.get("ssrc")).and_then(Value::as_u64).map(|v| v as u32).unwrap_or(ssrc.wrapping_add(1));
+    let rtx_ssrc = stream0.and_then(|s| s.get("rtx_ssrc")).and_then(Value::as_u64).map(|v| v as u32).unwrap_or(ssrc.wrapping_add(2));
     let modes: Vec<String> = ready.get("modes").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_default();
     let Some(mode) = crypto::choose(&modes) else {
         return "The voice server offered no encryption mode rusdcord supports".into();
@@ -173,6 +208,11 @@ pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sy
         Ok(u) => u,
         Err(e) => return format!("Couldn't open a UDP socket ({e})"),
     };
+    if matches!(media, Media::Watch) {
+        // A key frame arrives as a burst of packets; room for a few of them
+        // means a busy moment doesn't lose one and freeze the picture.
+        let _ = socket2::SockRef::from(&udp).set_recv_buffer_size(4 << 20);
+    }
     let (my_ip, my_port) = match tokio::task::spawn_blocking({
         let u = udp.try_clone();
         move || discover(&u.map_err(|e| e.to_string())?, ssrc)
@@ -183,7 +223,14 @@ pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sy
         Ok(Err(e)) => return e,
         Err(_) => return "UDP discovery failed".into(),
     };
-    if !send(&mut ws, 1, json!({"protocol": "udp", "data": {"address": my_ip, "port": my_port, "mode": mode}})).await {
+    let mut select = json!({"protocol": "udp", "data": {"address": my_ip, "port": my_port, "mode": mode}});
+    if stream {
+        select["codecs"] = json!([
+            {"name": "opus", "type": "audio", "priority": 1000, "payload_type": crypto::OPUS_PT},
+            {"name": "H264", "type": "video", "priority": 1000, "payload_type": H264_PT, "rtx_payload_type": H264_RTX_PT, "encode": true, "decode": true},
+        ]);
+    }
+    if !send(&mut ws, 1, select).await {
         return "Couldn't talk to the voice server".into();
     }
 
@@ -210,8 +257,10 @@ pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sy
         users: Mutex::new(HashMap::new()),
         controls,
         stop: AtomicBool::new(false),
-        capture: Arc::new(Capture::default()),
+        capture: Arc::new(audio::Capture::default()),
         mixer: Arc::new(Mixer::default()),
+        stream: stream.then_some(share),
+        want_key: AtomicBool::new(false),
     });
     *shared.mixer.volume.lock().unwrap() = 1.0;
 
@@ -220,35 +269,63 @@ pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sy
         return "Couldn't set up end-to-end encryption".into();
     }
 
-    // Audio devices and the media threads.
-    let (devices, problems) = audio::open(shared.capture.clone(), shared.mixer.clone());
-    for p in problems {
-        emit(VoiceEvent::Problem(p));
-    }
+    // The media threads: audio for a call, video for a screen share.
     let (speak_tx, mut speak_rx) = unbounded_channel::<bool>();
-    let tx_thread = {
-        let s = shared.clone();
+    let (end_tx, mut end_rx) = unbounded_channel::<String>();
+    let mut threads = Vec::new();
+    let mut devices = None;
+    let spawn = |name: &str, f: Box<dyn FnOnce(UdpSocket) + Send>| {
         let u = udp.try_clone();
-        std::thread::Builder::new().name("voice-tx".into()).spawn(move || {
+        std::thread::Builder::new().name(name.into()).spawn(move || {
             if let Ok(u) = u {
-                send_loop(s, u, speak_tx)
+                f(u)
             }
         })
     };
-    let rx_thread = {
-        let s = shared.clone();
-        let u = udp.try_clone();
-        std::thread::Builder::new().name("voice-rx".into()).spawn(move || {
-            if let Ok(u) = u {
-                recv_loop(s, u)
+    match media {
+        Media::Voice => {
+            let (d, problems) = audio::open(shared.capture.clone(), shared.mixer.clone());
+            devices = Some(d);
+            for p in problems {
+                shared.problem(p);
             }
-        })
-    };
+            let s = shared.clone();
+            threads.push(spawn("voice-tx", Box::new(move |u| send_loop(s, u, speak_tx))));
+            let s = shared.clone();
+            threads.push(spawn("voice-rx", Box::new(move |u| recv_loop(s, u))));
+        }
+        Media::Share(cap) => {
+            let (w, h) = cap.size;
+            let fps = cap.fps.round().max(1.0) as u32;
+            let _ = send(
+                &mut ws,
+                12,
+                json!({
+                    "audio_ssrc": ssrc, "video_ssrc": video_ssrc, "rtx_ssrc": rtx_ssrc,
+                    "streams": [{
+                        "type": "video", "rid": "100", "ssrc": video_ssrc, "rtx_ssrc": rtx_ssrc, "active": true, "quality": 100,
+                        "max_bitrate": video::bitrate_for(w, h, cap.fps), "max_framerate": fps,
+                        "max_resolution": {"type": "fixed", "width": w, "height": h},
+                    }],
+                }),
+            )
+            .await;
+            let _ = send(&mut ws, 5, json!({"speaking": 2, "delay": 0, "ssrc": ssrc})).await;
+            let s = shared.clone();
+            threads.push(spawn("video-tx", Box::new(move |u| video_send_loop(s, u, cap, video_ssrc, end_tx))));
+            let s = shared.clone();
+            threads.push(spawn("video-fb", Box::new(move |u| key_request_loop(s, u, video_ssrc))));
+        }
+        Media::Watch => {
+            let s = shared.clone();
+            threads.push(spawn("video-rx", Box::new(move |u| video_recv_loop(s, u))));
+        }
+    }
 
     for m in early {
         gw.handle(&mut ws, m).await;
     }
-    emit(VoiceEvent::Connected { e2ee: gw.e2ee() });
+    shared.connected(gw.e2ee());
 
     let reason = loop {
         let mut next_beat = tokio::time::Instant::now() + interval;
@@ -265,6 +342,10 @@ pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sy
                         break None;
                     }
                 }
+                Some(r) = end_rx.recv() => {
+                    let _ = ws.close(None).await;
+                    break Some(r);
+                }
                 Some(on) = speak_rx.recv() => {
                     let _ = send(&mut ws, 5, json!({"speaking": if on { 1 } else { 0 }, "delay": 0, "ssrc": ssrc})).await;
                 }
@@ -280,7 +361,7 @@ pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sy
                             let was = gw.e2ee();
                             gw.handle(&mut ws, m).await;
                             if gw.e2ee() != was {
-                                emit(VoiceEvent::Connected { e2ee: gw.e2ee() });
+                                gw.shared.connected(gw.e2ee());
                             }
                         }
                     }
@@ -299,10 +380,7 @@ pub async fn run(info: JoinInfo, controls: Arc<Controls>, mut stopped: tokio::sy
 
     shared.stop.store(true, Ordering::Relaxed);
     shared.capture.ready.notify_all();
-    if let Ok(t) = tx_thread {
-        let _ = t.join();
-    }
-    if let Ok(t) = rx_thread {
+    for t in threads.into_iter().flatten() {
         let _ = t.join();
     }
     drop(devices);
@@ -419,7 +497,25 @@ impl Gateway {
                     self.recognized.insert(user);
                 }
             }
+            In::Json(12, d) => {
+                // Video: someone's audio/video SSRCs (how we know whose stream a packet is).
+                if let Some(user) = id(&d, "user_id") {
+                    let mut users = self.shared.users.lock().unwrap();
+                    for k in ["audio_ssrc", "video_ssrc", "rtx_ssrc"] {
+                        if let Some(v) = d.get(k).and_then(Value::as_u64).filter(|v| *v != 0) {
+                            users.insert(v as u32, user);
+                        }
+                    }
+                    for st in d.get("streams").and_then(Value::as_array).into_iter().flatten() {
+                        if let Some(v) = st.get("ssrc").and_then(Value::as_u64).filter(|v| *v != 0) {
+                            users.insert(v as u32, user);
+                        }
+                    }
+                    self.recognized.insert(user);
+                }
+            }
             In::Json(11, d) => {
+                self.shared.want_key.store(true, Ordering::Relaxed);
                 if let Some(ids) = d.get("user_ids").and_then(Value::as_array) {
                     self.recognized.extend(ids.iter().filter_map(|v| v.as_str().and_then(|s| s.parse::<u64>().ok())));
                 }
@@ -450,6 +546,7 @@ impl Gateway {
                 let tid = d.get("transition_id").and_then(Value::as_u64).unwrap_or(0) as u16;
                 if let Some(s) = self.shared.dave.lock().unwrap().as_mut() {
                     let _ = s.execute_transition(tid);
+                    self.shared.want_key.store(true, Ordering::Relaxed);
                     self.dave_version = s.protocol_version().get();
                 }
             }
@@ -480,6 +577,7 @@ impl Gateway {
                 let r = self.shared.dave.lock().unwrap().as_mut().map(|s| s.process_commit(&p[2..]));
                 match r {
                     Some(Ok(true)) => {
+                        self.shared.want_key.store(true, Ordering::Relaxed);
                         self.prepare(tid, self.dave_version);
                         self.transition_ready(ws, tid).await;
                     }
@@ -493,6 +591,7 @@ impl Gateway {
                 let r = self.shared.dave.lock().unwrap().as_mut().map(|s| s.process_welcome(&p[2..], Some(&expected)));
                 match r {
                     Some(Ok(())) => {
+                        self.shared.want_key.store(true, Ordering::Relaxed);
                         self.prepare(tid, self.dave_version);
                         self.transition_ready(ws, tid).await;
                     }
@@ -668,6 +767,163 @@ fn recv_loop(s: Arc<Shared>, udp: UdpSocket) {
         }
         if let Ok(k) = peer.dec.decode_float(opus, &mut pcm, false) {
             s.mixer.push(ssrc, &pcm[..k * 2]);
+        }
+    }
+}
+
+/// Captures, encodes and sends our screen.
+fn video_send_loop(s: Arc<Shared>, udp: UdpSocket, cap: Capture, ssrc: u32, ended: UnboundedSender<String>) {
+    let mut enc: Option<H264Encoder> = None;
+    let mut seq = rand_u32() as u16;
+    let ts0 = rand_u32();
+    let mut nonce = rand_u32();
+    let start = Instant::now();
+    let mut pkt = Vec::with_capacity(1500);
+    let mut e2e = Vec::with_capacity(256 * 1024);
+    let mut last_key = Instant::now();
+    while !s.stop.load(Ordering::Relaxed) {
+        if let Some(why) = cap.slot.ended.lock().unwrap().take() {
+            let _ = ended.send(why);
+            return;
+        }
+        let Some(frame) = cap.slot.take(Duration::from_millis(100)) else { continue };
+        let mut key = false;
+        if enc.as_ref().is_none_or(|e| e.w != frame.w || e.h != frame.h) {
+            match H264Encoder::new(frame.w, frame.h, cap.fps) {
+                Ok(e) => enc = Some(e),
+                Err(e) => {
+                    let _ = ended.send(e);
+                    return;
+                }
+            }
+            key = true;
+        }
+        // A fresh key frame now and then, in case one was lost on the way,
+        // and soon after a new viewer arrives (at most one a second).
+        let asked = last_key.elapsed() > Duration::from_secs(1) && s.want_key.swap(false, Ordering::Relaxed);
+        if asked || last_key.elapsed() > Duration::from_secs(10) {
+            key = true;
+        }
+        if key {
+            last_key = Instant::now();
+        }
+        let Some(e) = enc.as_mut() else { continue };
+        let Some(au) = e.encode(&frame, key, start.elapsed().as_millis() as u64) else { continue };
+        let payload: &[u8] = {
+            let mut dave = s.dave.lock().unwrap();
+            match dave.as_mut() {
+                Some(d) if d.is_ready() => match d.encrypt_into(MediaType::VIDEO, davey::Codec::H264, au, &mut e2e) {
+                    Ok(()) => &e2e,
+                    Err(_) => continue,
+                },
+                _ => au,
+            }
+        };
+        let ts = ts0.wrapping_add((start.elapsed().as_secs_f64() * 90_000.0) as u32);
+        let parts = video::packetize(payload, VIDEO_PAYLOAD);
+        let last = parts.len().saturating_sub(1);
+        for (k, part) in parts.iter().enumerate() {
+            let h = crypto::rtp_header_pt(H264_PT, k == last, seq, ts, ssrc);
+            if s.cipher.seal(&h, part, nonce, &mut pkt) {
+                let _ = udp.send(&pkt);
+            }
+            nonce = nonce.wrapping_add(1);
+            seq = seq.wrapping_add(1);
+            // Spread a big key frame out a little so it isn't dropped in one burst.
+            if k % 32 == 31 {
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        }
+    }
+}
+
+/// Listens for viewers asking for a key frame (RTCP PLI or FIR), e.g. after
+/// they lost a packet, so their picture comes back right away.
+fn key_request_loop(s: Arc<Shared>, udp: UdpSocket, video_ssrc: u32) {
+    let _ = udp.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut buf = [0u8; 1500];
+    while !s.stop.load(Ordering::Relaxed) {
+        let Ok(n) = udp.recv(&mut buf) else { continue };
+        let pkt = &mut buf[..n];
+        if !crypto::is_rtcp(pkt) {
+            continue;
+        }
+        let Some(body) = s.cipher.open(pkt) else { continue };
+        if crypto::key_frame_request(pkt, body) == Some(video_ssrc) {
+            s.want_key.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+struct Viewer {
+    dep: Depacketizer,
+    dec: H264Decoder,
+    /// When we last asked this sender for a key frame.
+    asked: Option<Instant>,
+}
+
+/// Receives, decrypts and decodes a stream we watch.
+fn video_recv_loop(s: Arc<Shared>, udp: UdpSocket) {
+    let _ = udp.set_read_timeout(Some(Duration::from_millis(100)));
+    let mut buf = vec![0u8; 2048];
+    let mut viewers: HashMap<u32, Viewer> = HashMap::new();
+    let mut nonce = rand_u32();
+    let mut out = Vec::with_capacity(64);
+    let mut warned = false;
+    while !s.stop.load(Ordering::Relaxed) {
+        let Ok(n) = udp.recv(&mut buf) else { continue };
+        let Some(rtp) = crypto::rtp_parse(&buf[..n]) else { continue };
+        if rtp.pt != H264_PT || rtp.ssrc == s.ssrc {
+            continue;
+        }
+        let Some(range) = s.cipher.open(&mut buf[..n]) else { continue };
+        let v = match viewers.entry(rtp.ssrc) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => match H264Decoder::new() {
+                Ok(dec) => e.insert(Viewer { dep: Depacketizer::new(), dec, asked: None }),
+                Err(err) => {
+                    if !warned {
+                        warned = true;
+                        s.problem(err);
+                    }
+                    continue;
+                }
+            },
+        };
+        let au = v.dep.push(rtp.seq, rtp.ts, rtp.marker, &buf[range]);
+        // Lost our place: ask for a key frame (again every half second until one comes).
+        if v.dep.need_key && v.asked.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
+            v.asked = Some(Instant::now());
+            let (h, media) = crypto::pli(s.ssrc, rtp.ssrc);
+            if s.cipher.seal(&h, &media, nonce, &mut out) {
+                let _ = udp.send(&out);
+            }
+            nonce = nonce.wrapping_add(1);
+        }
+        let Some(au) = au else { continue };
+        let user = s.users.lock().unwrap().get(&rtp.ssrc).copied();
+        let plain: Vec<u8>;
+        let au: &[u8] = {
+            let mut dave = s.dave.lock().unwrap();
+            let encrypted = au.ends_with(&DAVE_MARKER);
+            match (dave.as_mut(), user) {
+                (Some(d), Some(u)) if encrypted => match d.decrypt(u, MediaType::VIDEO, &au) {
+                    Ok(p) => {
+                        plain = p;
+                        &plain
+                    }
+                    Err(_) => {
+                        v.dep.need_key = true;
+                        continue;
+                    }
+                },
+                (Some(_), None) if encrypted => continue,
+                (Some(d), Some(u)) if !d.can_passthrough(u) && d.is_ready() => continue,
+                _ => &au,
+            }
+        };
+        if let Some(picture) = v.dec.decode(au, super::wants_frame().then(super::view_size)) {
+            super::publish(picture);
         }
     }
 }

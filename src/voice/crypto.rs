@@ -67,6 +67,9 @@ impl Cipher {
         if pkt.len() < RTP_HEADER + TAG + NONCE {
             return None;
         }
+        if is_rtcp(pkt) {
+            return self.open_after(pkt, RTCP_HEADER, 0);
+        }
         let csrc = (pkt[0] & 0x0f) as usize * 4;
         let has_ext = pkt[0] & 0x10 != 0;
         let mut clear = RTP_HEADER + csrc;
@@ -78,6 +81,11 @@ impl Cipher {
             ext_words = u16::from_be_bytes([pkt[clear + 2], pkt[clear + 3]]) as usize;
             clear += 4;
         }
+        self.open_after(pkt, clear, ext_words)
+    }
+
+    /// Decrypts what follows the first `clear` bytes (which are authenticated).
+    fn open_after(&self, pkt: &mut [u8], clear: usize, ext_words: usize) -> Option<std::ops::Range<usize>> {
         let end = pkt.len().checked_sub(TAG + NONCE)?;
         if end < clear {
             return None;
@@ -108,6 +116,36 @@ impl Cipher {
     }
 }
 
+/// RTCP keeps its first 8 bytes (header and sender) in the clear.
+pub const RTCP_HEADER: usize = 8;
+
+/// RTCP packet types are 200 to 206 in the byte where RTP has its payload type.
+pub fn is_rtcp(pkt: &[u8]) -> bool {
+    pkt.len() >= RTCP_HEADER && (200..=206).contains(&pkt[1])
+}
+
+/// A picture loss indication (RFC 4585): asks the sender of `media` for a key frame.
+pub fn pli(sender: u32, media: u32) -> ([u8; RTCP_HEADER], [u8; 4]) {
+    let mut h = [0u8; RTCP_HEADER];
+    h[0] = 0x81; // version 2, feedback type 1 (PLI)
+    h[1] = 206; // payload-specific feedback
+    h[2..4].copy_from_slice(&2u16.to_be_bytes()); // length in words, minus one
+    h[4..8].copy_from_slice(&sender.to_be_bytes());
+    (h, media.to_be_bytes())
+}
+
+/// The media SSRC a PLI or FIR asks a key frame of, from a decrypted packet.
+pub fn key_frame_request(pkt: &[u8], body: std::ops::Range<usize>) -> Option<u32> {
+    let fmt = pkt[0] & 0x1f;
+    if pkt[1] != 206 || !(fmt == 1 || fmt == 4) || body.len() < 4 {
+        return None;
+    }
+    // A PLI names the media in its header; a FIR in its first entry, after a zero.
+    let at = if fmt == 4 { body.start + 4 } else { body.start };
+    let b = pkt.get(at..at + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
 pub fn rtp_header(seq: u16, timestamp: u32, ssrc: u32) -> [u8; RTP_HEADER] {
     let mut h = [0u8; RTP_HEADER];
     h[0] = 0x80;
@@ -116,6 +154,35 @@ pub fn rtp_header(seq: u16, timestamp: u32, ssrc: u32) -> [u8; RTP_HEADER] {
     h[4..8].copy_from_slice(&timestamp.to_be_bytes());
     h[8..12].copy_from_slice(&ssrc.to_be_bytes());
     h
+}
+
+/// An RTP header with any payload type and the marker bit (video).
+pub fn rtp_header_pt(pt: u8, marker: bool, seq: u16, timestamp: u32, ssrc: u32) -> [u8; RTP_HEADER] {
+    let mut h = rtp_header(seq, timestamp, ssrc);
+    h[1] = pt | if marker { 0x80 } else { 0 };
+    h
+}
+
+/// The fixed RTP header fields of a media packet (not RTCP).
+pub struct Rtp {
+    pub pt: u8,
+    pub marker: bool,
+    pub seq: u16,
+    pub ts: u32,
+    pub ssrc: u32,
+}
+
+pub fn rtp_parse(pkt: &[u8]) -> Option<Rtp> {
+    if pkt.len() < RTP_HEADER || pkt[0] >> 6 != 2 || (200..=204).contains(&pkt[1]) {
+        return None;
+    }
+    Some(Rtp {
+        pt: pkt[1] & 0x7f,
+        marker: pkt[1] & 0x80 != 0,
+        seq: u16::from_be_bytes([pkt[2], pkt[3]]),
+        ts: u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]),
+        ssrc: u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]),
+    })
 }
 
 /// (sequence, ssrc) of an RTP packet, or None for RTCP and junk.
@@ -141,6 +208,21 @@ mod tests {
             let r = c.open(&mut out).unwrap();
             assert_eq!(&out[r], b"opus frame");
         }
+    }
+
+    #[test]
+    fn key_frame_request_round_trip() {
+        let c = Cipher::new(AES, &[3u8; 32]).unwrap();
+        let (h, media) = pli(11, 2001);
+        let mut out = Vec::new();
+        assert!(c.seal(&h, &media, 4, &mut out));
+        assert!(is_rtcp(&out));
+        let body = c.open(&mut out).unwrap();
+        assert_eq!(key_frame_request(&out, body), Some(2001));
+        // An RTP packet with the marker bit isn't mistaken for RTCP.
+        let mut v = rtp_header_pt(101, true, 1, 0, 5).to_vec();
+        v.extend_from_slice(&[0; 20]);
+        assert!(!is_rtcp(&v));
     }
 
     #[test]
