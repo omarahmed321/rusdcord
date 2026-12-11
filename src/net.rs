@@ -192,6 +192,20 @@ pub async fn ack(token: String, channel: u64, message: u64) {
     let _ = authed(client().post(url), &token).json(&json!({ "token": null })).send().await;
 }
 
+/// Rings the other people in a DM or group DM once we've joined its call.
+pub async fn ring(token: String, channel: u64) -> Result<(), String> {
+    let url = format!("{}/channels/{channel}/call/ring", api_base());
+    let resp = authed(client().post(url), &token).json(&json!({ "recipients": null })).send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if status.is_success() { Ok(()) } else { Err(err_text(status, &resp.text().await.unwrap_or_default())) }
+}
+
+/// Stops our own phone ringing for an incoming DM call we're not taking.
+pub async fn stop_ringing(token: String, channel: u64, me: u64) {
+    let url = format!("{}/channels/{channel}/call/stop-ringing", api_base());
+    let _ = authed(client().post(url), &token).json(&json!({ "recipients": [me.to_string()] })).send().await;
+}
+
 pub enum LoginResult {
     Token(String),
     Mfa(String),

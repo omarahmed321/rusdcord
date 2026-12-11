@@ -30,13 +30,13 @@ pub fn opt_snowflake<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::
     Ok(Option::<W>::deserialize(d)?.map(|w| w.0).filter(|&v| v != 0))
 }
 
-fn snowflakes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
+pub fn snowflakes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u64>, D::Error> {
     #[derive(Deserialize)]
     struct W(#[serde(deserialize_with = "snowflake")] u64);
     Ok(Option::<Vec<W>>::deserialize(d)?.unwrap_or_default().into_iter().map(|w| w.0).collect())
 }
 
-fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+pub fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,
@@ -281,9 +281,46 @@ pub struct GuildRaw {
     /// Present in GUILD_CREATE: our own member entry among others.
     #[serde(default, deserialize_with = "null_default")]
     pub members: Vec<MemberRaw>,
+    /// Who is in which voice channel right now.
+    #[serde(default, deserialize_with = "null_default")]
+    pub voice_states: Vec<VoiceStateRaw>,
 }
 
-#[derive(Deserialize, Default)]
+/// Someone joining, leaving or changing state in a voice channel or DM call.
+#[derive(Deserialize, Default, Clone)]
+pub struct VoiceStateRaw {
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub guild_id: Option<u64>,
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub channel_id: Option<u64>,
+    #[serde(deserialize_with = "snowflake")]
+    pub user_id: u64,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub self_mute: bool,
+    #[serde(default)]
+    pub self_deaf: bool,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub deaf: bool,
+    #[serde(default)]
+    pub self_stream: Option<bool>,
+    #[serde(default)]
+    pub member: Option<MemberRaw>,
+}
+
+/// One person's place in voice, as the channel list shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VoiceState {
+    pub channel: u64,
+    pub muted: bool,
+    pub deafened: bool,
+    pub streaming: bool,
+}
+
+#[derive(Deserialize, Default, Clone)]
 pub struct MemberRaw {
     #[serde(default, deserialize_with = "opt_snowflake")]
     pub user_id: Option<u64>,
@@ -692,6 +729,10 @@ pub struct Store {
     pub recent: VecDeque<u64>,
     pub muted_channels: std::collections::HashSet<u64>,
     pub muted_guilds: std::collections::HashSet<u64>,
+    /// The gateway session, which voice connections name.
+    pub session_id: String,
+    /// (guild id, or 0 for DM calls; user) to where they are in voice.
+    pub voice: HashMap<(u64, u64), VoiceState>,
 }
 
 /// The colour of a member's highest coloured role, or 0.
@@ -727,7 +768,7 @@ fn compute_view(owner: u64, me: u64, guild_id: u64, roles: &HashMap<u64, u64>, m
 
 impl Store {
     pub fn from_ready(r: ReadyRaw) -> Self {
-        let mut s = Store { me: r.user.id, my_name: r.user.display().to_owned(), ..Default::default() };
+        let mut s = Store { me: r.user.id, my_name: r.user.display().to_owned(), session_id: r.session_id.clone(), ..Default::default() };
         s.learn_user(&r.user);
         for u in &r.users {
             s.learn_user(u);
@@ -792,6 +833,10 @@ impl Store {
             if let Some(u) = &m.user {
                 self.learn_user(u);
             }
+        }
+        self.voice.retain(|(scope, _), _| *scope != g.id);
+        for v in &g.voice_states {
+            self.voice_state(VoiceStateRaw { guild_id: Some(g.id), ..v.clone() });
         }
         let muted = self.muted_guilds.contains(&g.id);
         let mut ids = Vec::new();
@@ -1048,6 +1093,31 @@ impl Store {
 
     pub fn knows_member(&self, guild: u64, user: u64) -> bool {
         self.guilds.iter().find(|g| g.id == guild).is_some_and(|g| g.member_colors.contains_key(&user))
+    }
+
+    /// Records a voice state change (from READY, GUILD_CREATE, CALL_CREATE or VOICE_STATE_UPDATE).
+    pub fn voice_state(&mut self, v: VoiceStateRaw) {
+        if let Some(u) = v.member.as_ref().and_then(|m| m.user.as_ref()) {
+            self.learn_user(u);
+        }
+        let scope = v.guild_id.unwrap_or(0);
+        match v.channel_id {
+            Some(channel) => {
+                let streaming = v.self_stream.unwrap_or(false);
+                let st = VoiceState { channel, muted: v.self_mute || v.mute, deafened: v.self_deaf || v.deaf, streaming };
+                self.voice.insert((scope, v.user_id), st);
+            }
+            None => {
+                self.voice.remove(&(scope, v.user_id));
+            }
+        }
+    }
+
+    /// Who's in a voice channel or DM call, by name.
+    pub fn voice_members(&self, channel: u64) -> Vec<(u64, VoiceState)> {
+        let mut v: Vec<(u64, VoiceState)> = self.voice.iter().filter(|(_, s)| s.channel == channel).map(|((_, u), s)| (*u, *s)).collect();
+        v.sort_by_cached_key(|(u, _)| self.users.get(u).map(|n| n.to_lowercase()).unwrap_or_default());
+        v
     }
 
     /// A batch of members from the gateway.

@@ -156,6 +156,21 @@ enum Qr {
     Ended(String),
 }
 
+/// The call we're in or joining.
+struct VoiceSession {
+    guild: Option<u64>,
+    channel: u64,
+    /// Our gateway session, once Discord confirms we're in the channel.
+    session: Option<String>,
+    /// (guild or DM channel id, token, endpoint) from VOICE_SERVER_UPDATE.
+    server: Option<(u64, String, Option<String>)>,
+    call: Option<crate::voice::Call>,
+    controls: std::sync::Arc<crate::voice::Controls>,
+    /// None while connecting; Some(e2ee) once audio flows.
+    connected: Option<bool>,
+    problem: Option<String>,
+}
+
 pub struct App {
     token: Option<String>,
     login: Login,
@@ -185,6 +200,16 @@ pub struct App {
     nonce: u64,
     scroll: Id,
     input: Id,
+    voice: Option<VoiceSession>,
+    /// Mute and deafen, kept between calls like Discord does.
+    self_mute: bool,
+    self_deaf: bool,
+    /// People talking right now in our call.
+    speaking: HashSet<u64>,
+    /// DM calls ringing, by channel: who is being rung.
+    ringing: HashMap<u64, Vec<u64>>,
+    /// Why the last call ended, shown until the next one.
+    voice_note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +250,15 @@ pub enum Message {
     Open(String),
     Logout,
     Done,
+    JoinVoice(u64),
+    /// Start a call in a DM: join it, then ring the others.
+    StartCall(u64),
+    LeaveVoice,
+    ToggleMute,
+    ToggleDeafen,
+    /// Don't take a ringing DM call.
+    DeclineCall(u64),
+    Voice(crate::voice::VoiceEvent),
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -328,6 +362,12 @@ impl App {
             nonce: 0,
             scroll: Id::unique(),
             input: Id::unique(),
+            voice: None,
+            self_mute: false,
+            self_deaf: false,
+            speaking: HashSet::new(),
+            ringing: HashMap::new(),
+            voice_note: None,
         };
         let task = if app.token.is_none() { paint_backdrop() } else { Task::none() };
         (app, task)
@@ -346,6 +386,7 @@ impl App {
                     iced::stream::channel(64, async move |out| gateway::run(t, out).await)
                 })
                 .map(Message::Gateway),
+                Subscription::run(|| iced::stream::channel(64, crate::voice::events)).map(Message::Voice),
                 iced::event::listen_with(|ev, _, _| match ev {
                     iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Character(c), modifiers, .. })
                         if modifiers.command() && !modifiers.shift() && c.eq_ignore_ascii_case("v") =>
@@ -702,6 +743,9 @@ impl App {
                 }
             }
             Message::Logout => {
+                self.leave_voice(None);
+                self.ringing.clear();
+                self.voice_note = None;
                 delete_token();
                 self.token = None;
                 self.store = None;
@@ -724,8 +768,133 @@ impl App {
                 save_see_through(on);
             }
             Message::Done => {}
+            Message::JoinVoice(channel) => {
+                let t = self.join_voice(channel);
+                // Answering a DM call opens that conversation, as in Discord.
+                let dm = self.store.as_ref().and_then(|s| s.channels.get(&channel)).is_some_and(|c| c.guild.is_none());
+                if dm && self.channel != Some(channel) {
+                    self.guild = None;
+                    return Task::batch([t, self.update(Message::SelectChannel(channel))]);
+                }
+                return t;
+            }
+            Message::StartCall(channel) => {
+                let t = self.join_voice(channel);
+                let ring = Task::perform(net::ring(self.tok(), channel), |_| Message::Done);
+                return Task::batch([t, ring]);
+            }
+            Message::LeaveVoice => self.leave_voice(None),
+            Message::ToggleMute => {
+                // Unmuting while deafened undeafens too, as in Discord.
+                if self.self_deaf && self.self_mute {
+                    self.self_deaf = false;
+                }
+                self.self_mute = !self.self_mute;
+                self.push_voice_controls();
+            }
+            Message::ToggleDeafen => {
+                self.self_deaf = !self.self_deaf;
+                self.push_voice_controls();
+            }
+            Message::DeclineCall(channel) => {
+                self.ringing.remove(&channel);
+                if let Some(me) = self.store.as_ref().map(|s| s.me) {
+                    return Task::perform(net::stop_ringing(self.tok(), channel, me), |_| Message::Done);
+                }
+            }
+            Message::Voice(ev) => self.on_voice(ev),
         }
         Task::none()
+    }
+
+    fn join_voice(&mut self, channel: u64) -> Task<Message> {
+        let Some(store) = &self.store else { return Task::none() };
+        if self.voice.as_ref().is_some_and(|v| v.channel == channel) {
+            return Task::none();
+        }
+        let guild = store.channels.get(&channel).and_then(|c| c.guild);
+        // Leaving a call in another server first keeps Discord from holding both.
+        if let Some(old) = &self.voice
+            && old.guild != guild
+        {
+            gateway::voice_state(old.guild, None, self.self_mute, self.self_deaf);
+        }
+        let controls = std::sync::Arc::new(crate::voice::Controls::default());
+        controls.muted.store(self.self_mute || self.self_deaf, std::sync::atomic::Ordering::Relaxed);
+        controls.deafened.store(self.self_deaf, std::sync::atomic::Ordering::Relaxed);
+        self.voice = Some(VoiceSession { guild, channel, session: None, server: None, call: None, controls, connected: None, problem: None });
+        self.speaking.clear();
+        self.voice_note = None;
+        self.ringing.remove(&channel);
+        gateway::voice_state(guild, Some(channel), self.self_mute || self.self_deaf, self.self_deaf);
+        self.load_faces()
+    }
+
+    /// Hangs up. `reason` is shown when the call ended by itself.
+    fn leave_voice(&mut self, reason: Option<String>) {
+        if let Some(v) = self.voice.take() {
+            gateway::voice_state(v.guild, None, self.self_mute, self.self_deaf);
+        }
+        self.speaking.clear();
+        self.voice_note = reason;
+    }
+
+    /// Tells the running call and everyone else about mute and deafen.
+    fn push_voice_controls(&mut self) {
+        let (mute, deaf) = (self.self_mute || self.self_deaf, self.self_deaf);
+        if let Some(v) = &self.voice {
+            v.controls.muted.store(mute, std::sync::atomic::Ordering::Relaxed);
+            v.controls.deafened.store(deaf, std::sync::atomic::Ordering::Relaxed);
+            gateway::voice_state(v.guild, Some(v.channel), mute, deaf);
+        }
+    }
+
+    /// Starts the voice connection once we have both our session and the server.
+    fn connect_voice(&mut self) {
+        let Some(me) = self.store.as_ref().map(|s| s.me) else { return };
+        let Some(v) = &mut self.voice else { return };
+        if v.call.is_some() {
+            return;
+        }
+        let (Some(session), Some((server, token, Some(endpoint)))) = (&v.session, &v.server) else { return };
+        let info = crate::voice::JoinInfo {
+            server_id: *server,
+            channel_id: v.channel,
+            user_id: me,
+            session_id: session.clone(),
+            token: token.clone(),
+            endpoint: endpoint.clone(),
+        };
+        v.connected = None;
+        v.call = Some(crate::voice::start(info, v.controls.clone()));
+    }
+
+    fn on_voice(&mut self, ev: crate::voice::VoiceEvent) {
+        use crate::voice::VoiceEvent;
+        match ev {
+            VoiceEvent::Connected { e2ee } => {
+                if let Some(v) = &mut self.voice {
+                    v.connected = Some(e2ee);
+                }
+            }
+            VoiceEvent::Problem(p) => {
+                if let Some(v) = &mut self.voice {
+                    v.problem = Some(p);
+                }
+            }
+            VoiceEvent::Ended(reason) => {
+                if self.voice.as_ref().is_some_and(|v| v.call.is_some()) {
+                    self.leave_voice(Some(reason));
+                }
+            }
+            VoiceEvent::Speaking(user, on) => {
+                if on && self.voice.is_some() {
+                    self.speaking.insert(user);
+                } else {
+                    self.speaking.remove(&user);
+                }
+            }
+        }
     }
 
     fn on_event(&mut self, ev: Event) -> Task<Message> {
@@ -743,6 +912,14 @@ impl App {
             }
             Event::Ready(cell) => {
                 let Some(mut store) = cell.lock().ok().and_then(|mut c| c.take()) else { return Task::none() };
+                // A new gateway session: the old voice session is gone, so join again.
+                if let Some(v) = &mut self.voice {
+                    v.call = None;
+                    v.session = None;
+                    v.server = None;
+                    v.connected = None;
+                    gateway::voice_state(v.guild, Some(v.channel), self.self_mute || self.self_deaf, self.self_deaf);
+                }
                 // Keep nothing stale: refetch the open channel.
                 self.loading.clear();
                 self.no_more.clear();
@@ -764,6 +941,61 @@ impl App {
                 return self.load_faces();
             }
             Event::Resumed => {}
+            Event::VoiceState(v) => {
+                let Some(store) = &mut self.store else { return Task::none() };
+                let mine = v.user_id == store.me && v.session_id.as_deref() == Some(store.session_id.as_str());
+                let raw = (*v).clone();
+                store.voice_state(*v);
+                if mine && let Some(call) = &mut self.voice {
+                    match raw.channel_id {
+                        Some(c) if c == call.channel => {
+                            call.session = raw.session_id;
+                            self.connect_voice();
+                        }
+                        // Moved to another channel by a moderator: follow.
+                        Some(c) if raw.guild_id == call.guild => {
+                            call.channel = c;
+                            call.call = None;
+                            call.session = raw.session_id;
+                            self.connect_voice();
+                        }
+                        None if raw.guild_id == call.guild => self.leave_voice(Some("Disconnected from the call".into())),
+                        _ => {}
+                    }
+                }
+                return self.load_faces();
+            }
+            Event::VoiceServer { server, token, endpoint } => {
+                if let Some(v) = &mut self.voice
+                    && v.guild.unwrap_or(v.channel) == server
+                {
+                    // A new server (or a moved one): reconnect there.
+                    v.call = None;
+                    v.server = Some((server, token, endpoint));
+                    self.connect_voice();
+                }
+            }
+            Event::Call { channel, ringing, states } => {
+                if let Some(store) = &mut self.store {
+                    for st in states {
+                        store.voice_state(st);
+                    }
+                    let me = store.me;
+                    let in_call = self.voice.as_ref().is_some_and(|v| v.channel == channel);
+                    if ringing.contains(&me) && !in_call {
+                        self.ringing.insert(channel, ringing);
+                    } else {
+                        self.ringing.remove(&channel);
+                    }
+                }
+                return self.load_faces();
+            }
+            Event::CallDelete(channel) => {
+                self.ringing.remove(&channel);
+                if let Some(store) = &mut self.store {
+                    store.voice.retain(|(scope, _), st| *scope != 0 || st.channel != channel);
+                }
+            }
             Event::Members(cell) => {
                 let Some((guild, members)) = cell.lock().ok().and_then(|mut c| c.take()) else { return Task::none() };
                 if let Some(store) = &mut self.store {
@@ -936,6 +1168,19 @@ impl App {
                     wear(m.author_id, false, &mut extras);
                 }
             }
+        }
+        // People in the voice channels on screen, and in our call.
+        for ((scope, user), st) in &store.voice {
+            let shown = match self.guild {
+                Some(g) => *scope == g,
+                None => *scope == 0,
+            };
+            if shown || self.voice.as_ref().is_some_and(|v| v.channel == st.channel) {
+                want.extend(store.avatars.get(user).cloned());
+            }
+        }
+        for u in self.ringing.values().flatten() {
+            want.extend(store.avatars.get(u).cloned());
         }
         if self.guild.is_none() {
             for u in store.dms.iter().take(40).filter_map(|id| store.channels.get(id)?.dm_user) {
@@ -1207,6 +1452,7 @@ impl App {
             let icon: Element<'_, Message> = match c.kind {
                 1 => self.dressed_face(store, c.dm_user.unwrap_or(c.id), c.dm_user.and_then(|u| store.avatars.get(&u)).map(|a| &**a), &c.name, 32.0),
                 3 => face_placeholder(c.id, &c.name, 32.0),
+                2 | 13 => image(crate::icons::get(crate::icons::Icon::Speaker, crate::icons::Tint::Muted)).width(18).height(18).into(),
                 _ => text(prefix.trim_end()).size(15).color(FAINT).wrapping(text::Wrapping::None).into(),
             };
             let label = text(c.name.clone()).size(15).color(color).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None);
@@ -1238,8 +1484,20 @@ impl App {
                 }
                 None => container(r.width(Length::Fill)).padding([6, 8]).into(),
             };
-            let b = button(content).width(Length::Fill).padding(0).style(move |_, s| item_style(selected, s));
-            col = col.push(if c.is_text() { b.on_press(Message::SelectChannel(c.id)) } else { b });
+            let in_here = self.voice.as_ref().is_some_and(|v| v.channel == c.id);
+            let b = button(content).width(Length::Fill).padding(0).style(move |_, s| item_style(selected || in_here, s));
+            col = col.push(if c.is_text() {
+                b.on_press(Message::SelectChannel(c.id))
+            } else if c.kind == 2 {
+                b.on_press(Message::JoinVoice(c.id))
+            } else {
+                b
+            });
+            if c.kind == 2 {
+                for (user, st) in store.voice_members(c.id) {
+                    col = col.push(self.voice_member(store, user, st));
+                }
+            }
         }
         let status = match self.status {
             Status::Connected => (GREEN, store.my_name.clone()),
@@ -1286,6 +1544,9 @@ impl App {
                 .style(|_| bg(surface(Color::from_rgb8(0x26, 0x27, 0x2c)))),
             );
         }
+        if let Some(panel) = self.voice_panel(store) {
+            side = side.push(panel);
+        }
         side = side.push(footer);
         container(side)
         .width(240)
@@ -1320,14 +1581,42 @@ impl App {
         let ch = store.channels.get(&cid);
         let name = ch.map(|c| c.name.clone()).unwrap_or_default();
         let guild = ch.and_then(|c| c.guild);
-        let header = container(
-            row![
-                text(if guild.is_some() { "#" } else { "@" }).size(18).color(FAINT),
-                text(name.clone()).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
+        let mut head = row![
+            text(if guild.is_some() { "#" } else { "@" }).size(18).color(FAINT),
+            text(name.clone()).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if guild.is_none() {
+            let in_call = self.voice.as_ref().is_some_and(|v| v.channel == cid);
+            head = head.push(Space::new().width(Length::Fill));
+            // Who's in this DM's call right now.
+            for (user, _) in store.voice_members(cid) {
+                let n = store.users.get(&user).map(|n| n.to_string()).unwrap_or_default();
+                let talking = in_call && self.speaking.contains(&user);
+                head = head.push(container(self.face(user, store.avatars.get(&user).map(|a| &**a), &n, 24.0)).center(28).style(move |_| container::Style {
+                    border: Border { color: if talking { GREEN } else { Color::TRANSPARENT }, width: 2.0, radius: 14.0.into() },
+                    ..Default::default()
+                }));
+            }
+            head = head.push(if in_call {
+                button(row![image(crate::icons::get(crate::icons::Icon::Phone, crate::icons::Tint::Light)).width(18).height(18), text("Leave").size(13)].spacing(6).align_y(Alignment::Center))
+                    .padding([5, 10])
+                    .style(|_, s| call_style(RED, s))
+                    .on_press(Message::LeaveVoice)
+            } else if store.voice_members(cid).is_empty() {
+                button(row![image(crate::icons::get(crate::icons::Icon::Phone, crate::icons::Tint::Light)).width(18).height(18), text("Call").size(13)].spacing(6).align_y(Alignment::Center))
+                    .padding([5, 10])
+                    .style(|_, s| call_style(GREEN, s))
+                    .on_press(Message::StartCall(cid))
+            } else {
+                button(row![image(crate::icons::get(crate::icons::Icon::Phone, crate::icons::Tint::Light)).width(18).height(18), text("Join call").size(13)].spacing(6).align_y(Alignment::Center))
+                    .padding([5, 10])
+                    .style(|_, s| call_style(GREEN, s))
+                    .on_press(Message::JoinVoice(cid))
+            });
+        }
+        let header = container(head)
             .padding([14, 16])
             .width(Length::Fill)
             .style(|_| container::Style { border: Border { color: BG_RAIL, width: 0.0, radius: 0.0.into() }, ..bg(BG) });
@@ -1648,6 +1937,141 @@ impl App {
         }
         face_placeholder(id, name, size)
     }
+}
+
+/// A small square button holding one icon, for the voice controls.
+fn icon_button<'a>(icon: crate::icons::Icon, tint: crate::icons::Tint, on: bool, msg: Message) -> Element<'a, Message> {
+    button(container(image(crate::icons::get(icon, tint)).width(20).height(20)).center(32))
+        .padding(0)
+        .style(move |_, s| button::Style {
+            background: if on {
+                Some(Background::Color(Color::from_rgba8(0xf2, 0x3f, 0x43, 0.15)))
+            } else if matches!(s, button::Status::Hovered | button::Status::Pressed) {
+                Some(Background::Color(HOVER))
+            } else {
+                None
+            },
+            border: Border { radius: 6.0.into(), ..Border::default() },
+            ..Default::default()
+        })
+        .on_press(msg)
+        .into()
+}
+
+impl App {
+    /// One person under a voice channel: picture (ringed green while they
+    /// talk), name, and whether they're muted, deafened or streaming.
+    fn voice_member<'a>(&'a self, store: &'a Store, user: u64, st: model::VoiceState) -> Element<'a, Message> {
+        use crate::icons::{Icon, Tint};
+        let name = store.users.get(&user).map(|n| n.to_string()).unwrap_or_else(|| "Someone".into());
+        let talking = self.speaking.contains(&user) && self.voice.as_ref().is_some_and(|v| v.channel == st.channel);
+        let face = container(self.face(user, store.avatars.get(&user).map(|a| &**a), &name, 22.0)).center(26).style(move |_| container::Style {
+            border: Border { color: if talking { GREEN } else { Color::TRANSPARENT }, width: 2.0, radius: 13.0.into() },
+            ..Default::default()
+        });
+        let mut r = row![
+            face,
+            text(name).size(13).color(if talking { Color::WHITE } else { MUTED }).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if st.streaming {
+            r = r.push(
+                container(text("LIVE").size(10).font(BOLD).color(Color::WHITE))
+                    .padding([1, 5])
+                    .style(|_| container::Style { background: Some(Background::Color(RED)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() }),
+            );
+        }
+        if st.deafened {
+            r = r.push(image(crate::icons::get(Icon::HeadphonesOff, Tint::Red)).width(15).height(15));
+        } else if st.muted {
+            r = r.push(image(crate::icons::get(Icon::MicOff, Tint::Red)).width(15).height(15));
+        }
+        container(r).padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 30.0 }).into()
+    }
+
+    /// The panel above the footer: an incoming call, the call we're in, or why
+    /// the last one ended.
+    fn voice_panel<'a>(&'a self, store: &'a Store) -> Option<Element<'a, Message>> {
+        use crate::icons::{Icon, Tint};
+        let mut col = column![].spacing(8);
+        for (channel, _) in self.ringing.iter().filter(|(c, _)| self.voice.as_ref().is_none_or(|v| v.channel != **c)) {
+            let who = store.channels.get(channel).map(|c| c.name.clone()).unwrap_or_else(|| "Someone".into());
+            col = col.push(
+                column![
+                    text("Incoming call").size(12).font(BOLD).color(GREEN),
+                    text(who).size(14).color(Color::WHITE).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
+                    row![
+                        button(text("Join").size(13)).padding([5, 12]).style(|_, s| call_style(GREEN, s)).on_press(Message::JoinVoice(*channel)),
+                        button(text("Decline").size(13)).padding([5, 12]).style(|_, s| call_style(RED, s)).on_press(Message::DeclineCall(*channel)),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(4),
+            );
+        }
+        if let Some(v) = &self.voice {
+            let (state, color) = match v.connected {
+                Some(_) => ("Voice connected", GREEN),
+                None => ("Connecting…", Color::from_rgb8(0xf0, 0xb2, 0x32)),
+            };
+            let place = match store.channels.get(&v.channel) {
+                Some(c) => match c.guild.and_then(|g| store.guilds.iter().find(|x| x.id == g)) {
+                    Some(g) => format!("{} / {}", c.name, g.name),
+                    None => c.name.clone(),
+                },
+                None => "Call".into(),
+            };
+            let mut info = column![
+                text(state).size(13).font(BOLD).color(color),
+                text(place).size(12).color(MUTED).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
+            ]
+            .spacing(1);
+            match v.connected {
+                Some(true) => info = info.push(text("End-to-end encrypted").size(11).color(GREEN)),
+                Some(false) => info = info.push(text("Encrypted in transit").size(11).color(FAINT)),
+                None => {}
+            }
+            if let Some(p) = &v.problem {
+                info = info.push(text(p.clone()).size(11).color(Color::from_rgb8(0xf0, 0xb2, 0x32)));
+            }
+            let (mute, deaf) = (self.self_mute || self.self_deaf, self.self_deaf);
+            col = col.push(info).push(
+                row![
+                    icon_button(if mute { Icon::MicOff } else { Icon::Mic }, if mute { Tint::Red } else { Tint::Light }, mute, Message::ToggleMute),
+                    icon_button(if deaf { Icon::HeadphonesOff } else { Icon::Headphones }, if deaf { Tint::Red } else { Tint::Light }, deaf, Message::ToggleDeafen),
+                    Space::new().width(Length::Fill),
+                    button(container(image(crate::icons::get(Icon::Phone, Tint::Light)).width(20).height(20)).center(32))
+                        .padding(0)
+                        .style(|_, s| call_style(RED, s))
+                        .on_press(Message::LeaveVoice),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            );
+        } else if let Some(note) = &self.voice_note {
+            col = col.push(text(format!("Call ended: {note}")).size(12).color(MUTED).shaping(text::Shaping::Advanced));
+        } else if self.ringing.is_empty() {
+            return None;
+        }
+        Some(
+            container(col)
+                .padding([10, 10])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(surface(Color::from_rgb8(0x23, 0x24, 0x28)))),
+                    border: Border { color: Color::from_rgba8(0, 0, 0, 0.35), width: 1.0, radius: 0.0.into() },
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+}
+
+fn call_style(c: Color, s: button::Status) -> button::Style {
+    let c = if matches!(s, button::Status::Hovered | button::Status::Pressed) { Color { r: c.r * 0.85, g: c.g * 0.85, b: c.b * 0.85, a: 1.0 } } else { c };
+    button::Style { background: Some(Background::Color(c)), text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Border::default() }, ..Default::default() }
 }
 
 fn rgb(c: u32) -> Color {

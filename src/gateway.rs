@@ -14,7 +14,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
-use crate::model::{ChannelRaw, GuildRaw, Message, MessageRaw, ReadyRaw, Store, opt_snowflake, snowflake};
+use crate::model::{ChannelRaw, GuildRaw, Message, MessageRaw, ReadyRaw, Store, VoiceStateRaw, opt_snowflake, snowflake};
 use crate::net;
 
 /// Capability flags: lazy user notes, versioned read states and guild
@@ -37,6 +37,17 @@ pub fn request_members(guild: u64, users: &[u64]) {
         let ids: Vec<String> = chunk.iter().map(|u| u.to_string()).collect();
         command(json!({"op": 8, "d": {"guild_id": [guild.to_string()], "user_ids": ids, "presences": false}}));
     }
+}
+
+/// Joins, moves to or (with no channel) leaves a voice channel or DM call (op 4).
+pub fn voice_state(guild: Option<u64>, channel: Option<u64>, mute: bool, deaf: bool) {
+    command(json!({"op": 4, "d": {
+        "guild_id": guild.map(|g| g.to_string()),
+        "channel_id": channel.map(|c| c.to_string()),
+        "self_mute": mute,
+        "self_deaf": deaf,
+        "self_video": false,
+    }}));
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +75,12 @@ pub enum Event {
     GuildUpsert(std::sync::Arc<std::sync::Mutex<Option<GuildRaw>>>),
     GuildDelete(u64),
     Members(Shared<(u64, Vec<crate::model::MemberRaw>)>),
+    VoiceState(Box<VoiceStateRaw>),
+    /// Where to connect for voice: the guild (or DM channel), token and endpoint.
+    VoiceServer { server: u64, token: String, endpoint: Option<String> },
+    /// A DM call started or changed: who is being rung, and who's in it.
+    Call { channel: u64, ringing: Vec<u64>, states: Vec<VoiceStateRaw> },
+    CallDelete(u64),
 }
 
 impl std::fmt::Debug for Event {
@@ -81,6 +98,10 @@ impl std::fmt::Debug for Event {
             Event::GuildUpsert(_) => f.write_str("GuildUpsert"),
             Event::GuildDelete(id) => write!(f, "GuildDelete({id})"),
             Event::Members(_) => f.write_str("Members"),
+            Event::VoiceState(v) => write!(f, "VoiceState({}: {:?})", v.user_id, v.channel_id),
+            Event::VoiceServer { server, .. } => write!(f, "VoiceServer({server})"),
+            Event::Call { channel, .. } => write!(f, "Call({channel})"),
+            Event::CallDelete(c) => write!(f, "CallDelete({c})"),
         }
     }
 }
@@ -455,6 +476,42 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
             }
             let c: Chunk = serde_json::from_str(d).ok()?;
             Event::Members(wrap((c.guild_id, c.members)))
+        }
+        "VOICE_STATE_UPDATE" => Event::VoiceState(Box::new(serde_json::from_str::<VoiceStateRaw>(d).ok()?)),
+        "VOICE_SERVER_UPDATE" => {
+            #[derive(Deserialize)]
+            struct Server {
+                #[serde(default, deserialize_with = "opt_snowflake")]
+                guild_id: Option<u64>,
+                #[serde(default, deserialize_with = "opt_snowflake")]
+                channel_id: Option<u64>,
+                token: String,
+                #[serde(default)]
+                endpoint: Option<String>,
+            }
+            let v: Server = serde_json::from_str(d).ok()?;
+            Event::VoiceServer { server: v.guild_id.or(v.channel_id)?, token: v.token, endpoint: v.endpoint }
+        }
+        "CALL_CREATE" | "CALL_UPDATE" => {
+            #[derive(Deserialize)]
+            struct CallRaw {
+                #[serde(deserialize_with = "snowflake")]
+                channel_id: u64,
+                #[serde(default, deserialize_with = "crate::model::snowflakes")]
+                ringing: Vec<u64>,
+                #[serde(default, deserialize_with = "crate::model::null_default")]
+                voice_states: Vec<VoiceStateRaw>,
+            }
+            let c: CallRaw = serde_json::from_str(d).ok()?;
+            Event::Call { channel: c.channel_id, ringing: c.ringing, states: c.voice_states }
+        }
+        "CALL_DELETE" => {
+            #[derive(Deserialize)]
+            struct Gone {
+                #[serde(deserialize_with = "snowflake")]
+                channel_id: u64,
+            }
+            Event::CallDelete(serde_json::from_str::<Gone>(d).ok()?.channel_id)
         }
         "GUILD_DELETE" => {
             let g: IdOnly = serde_json::from_str(d).ok()?;

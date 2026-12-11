@@ -11,10 +11,12 @@ A small, fast, native Discord client written in Rust. No browser engine and no E
 - Reading and sending messages, mentions, links, embeds and image attachments. Sent messages appear at once and are matched with the server's copy.
 - Messages longer than 2000 characters can be sent as a `message.txt` file, like the official client.
 - Arabic and mixed Arabic/English text: correct shaping, right-to-left lines aligned to the right, Arabic channel and server names. Noto Sans and Noto Sans Arabic are built in, so it looks the same on every machine.
+- Voice calls in server voice channels, DMs and group DMs, with Discord's end-to-end encryption (DAVE) and Opus audio. Join or ring with one click, answer or decline incoming calls, mute and deafen, and see who is in each voice channel with a green ring around whoever is talking.
+- Profile pictures, avatar decorations, nameplates and server tags. Paste a copied picture straight into a message.
 - Automatic reconnect: resumes the session after a dropped connection and replays missed events.
 - Linux (Wayland and X11) and Windows.
 
-Not yet: voice calls, video and screen share, reactions, threads, editing messages.
+Not yet: video and screen share, reactions, threads, editing messages.
 
 ## Measured numbers
 
@@ -26,7 +28,7 @@ Measured on Linux x86_64 against a local test server, release build.
 | Memory after scrolling a channel of 40 full-HD pictures | about 72 MB at the peak, back to about 36 MB after leaving it |
 | CPU when idle | under 1% |
 | Time from launch to window on screen | about 20 ms |
-| Linux binary | about 12 MB, no extra files needed |
+| Linux binary | about 15 MB, no extra files needed |
 | Windows .exe | about 9–10 MB |
 | Network when idle | one heartbeat about every 41 seconds on a compressed connection |
 
@@ -88,6 +90,8 @@ cargo run --release
 
 The server also has control endpoints (`/control/post`, `/control/close`, `/control/op7`, `/control/op9`, `/control/log`) to push messages and test reconnects, and a QR login gateway driven by `/control/ra_scan`, `/control/ra_approve` and `/control/ra_cancel`. Leave out `RUSDCORD_TOKEN` to see the login screen. See the top of the file.
 
+Voice calls can be tested the same way with `tools/fake_voice`, a stand-in voice server (voice gateway, UDP relay and the DAVE end-to-end encryption steps). Build it with `cargo build --release` in that folder, run `fake_voice 8766 8767 dave=1 113`, and the fake Discord sends clients there when they join the "Voice" channel. `RUSDCORD_VOICE_TONE=1` replaces the microphone with a test tone and `RUSDCORD_VOICE_DUMP=out.raw` writes what you'd hear to a file, so it works on machines without sound. `rusdcord --voice-test ENDPOINT SERVER CHANNEL USER SECONDS` joins a call from the command line, without a window.
+
 `cargo test` runs the unit tests (zlib stream, message parsing, text direction).
 
 ## Releasing
@@ -111,6 +115,8 @@ GPL-3.0-or-later. The bundled Noto fonts are under the SIL Open Font License (`a
 rusdcord برنامج ديسكورد خفيف وسريع مكتوب بلغة Rust، من غير متصفح ولا Electron. بيشتغل على لينكس (Wayland و X11) وويندوز، وبياخد حوالي 23 ميجا رام وهو فاضي، والملف نفسه حوالي 12 ميجا.
 
 بيدعم العربي كويس: الحروف متوصلة صح، والسطور العربي بتتظبط على اليمين، والرسايل اللي فيها عربي وإنجليزي مع بعض بتظهر مظبوط. الخطوط مدمجة جوه البرنامج.
+
+فيه مكالمات صوت في رومات السيرفرات والخاص والجروبات، متشفرة من الطرف للطرف زي ديسكورد بالظبط، ومعاها ميوت وديفن وبتشوف مين بيتكلم بدايرة خضرا حوالين صورته.
 
 تقدر تسجل دخول بالـ QR code من موبايل ديسكورد، أو بالإيميل والباسورد (ومعاه كود الحماية)، أو بالتوكن. الرسايل الطويلة أكتر من 2000 حرف تقدر تبعتها كملف `message.txt`.
 

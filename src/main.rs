@@ -2,12 +2,14 @@
 
 mod app;
 mod backdrop;
+mod icons;
 mod gateway;
 mod model;
 mod net;
 mod paste;
 mod qr_login;
 mod rtl_input;
+mod voice;
 
 // The system allocator measured lighter than mimalloc here (mimalloc's eager
 // arenas got backed by 2 MB huge pages on Linux). On glibc we cap the number of
@@ -34,6 +36,9 @@ static NOTO_ARABIC_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansArabic-
 
 fn main() -> iced::Result {
     tune_malloc();
+    if voice::test_cli(&std::env::args().collect::<Vec<_>>()) {
+        return Ok(());
+    }
     // Two async workers are plenty for one socket and a few downloads.
     if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         // SAFETY: called first thing in main, before any other thread exists.

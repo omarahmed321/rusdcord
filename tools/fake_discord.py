@@ -7,6 +7,9 @@ Control endpoints (for tests):
   POST /control/op7            send op 7 RECONNECT
   POST /control/op9?resumable=false
   GET  /control/log            JSON list of everything received
+  POST /control/dispatch       {"t": "CALL_CREATE", "d": {...}}  -> any dispatch to every client
+  op 4 (voice state) answers with VOICE_STATE_UPDATE + VOICE_SERVER_UPDATE pointing at $FAKE_VOICE
+    (default ws://127.0.0.1:8766, run tools/fake_voice there)
   WS   /ra                      remote-auth (QR login) gateway; POST /control/ra_scan, /control/ra_approve, /control/ra_cancel drive it
 """
 import asyncio, json, sys, time, zlib, itertools, os
@@ -49,7 +52,9 @@ GUILD = {
         {"id": "112", "type": 0, "name": "general-english", "position": 1, "parent_id": "110", "last_message_id": "0"},
         {"id": "113", "type": 2, "name": "Voice", "position": 2, "parent_id": "110"},
     ],
+    "voice_states": [{"user_id": "3", "channel_id": "113", "session_id": "other", "self_mute": False, "self_deaf": False, "mute": False, "deaf": False}],
 }
+VOICE_ENDPOINT = os.environ.get("FAKE_VOICE", "ws://127.0.0.1:8766")
 DM = {"id": "200", "type": 1, "recipient_ids": ["3"], "last_message_id": "0"}
 
 def msg(channel, author, content, **extra):
@@ -101,6 +106,7 @@ class Conn:
             await self.ws.send_bytes(out)
 
 sessions = {}  # session_id -> {"seq": n, "buffer": [payloads]}
+voice_joined = {}  # session_id -> voice channel id
 conns = set()
 
 async def dispatch_all(t, d):
@@ -156,6 +162,21 @@ async def gateway(request):
                 ss = sessions[c.session]
                 ss["seq"] += 1
                 await c.send({"op": 0, "t": "GUILD_MEMBERS_CHUNK", "s": ss["seq"], "d": {"guild_id": "100", "members": members, "chunk_index": 0, "chunk_count": 1}})
+            elif op == 4:
+                d = p["d"]
+                ss = sessions[c.session]
+                vs = {"guild_id": d.get("guild_id"), "channel_id": d.get("channel_id"), "user_id": "2", "session_id": c.session,
+                      "self_mute": d.get("self_mute", False), "self_deaf": d.get("self_deaf", False), "mute": False, "deaf": False,
+                      "member": {"user": ME, "roles": []}}
+                ss["seq"] += 1
+                await c.send({"op": 0, "t": "VOICE_STATE_UPDATE", "s": ss["seq"], "d": vs})
+                if d.get("channel_id") and not voice_joined.get(c.session) == d.get("channel_id"):
+                    voice_joined[c.session] = d.get("channel_id")
+                    ss["seq"] += 1
+                    await c.send({"op": 0, "t": "VOICE_SERVER_UPDATE", "s": ss["seq"], "d": {"token": "voice-token", "guild_id": d.get("guild_id"),
+                                  **({} if d.get("guild_id") else {"channel_id": d.get("channel_id")}), "endpoint": VOICE_ENDPOINT}})
+                elif not d.get("channel_id"):
+                    voice_joined.pop(c.session, None)
             elif op == 6:
                 sid = p["d"].get("session_id")
                 if p["d"].get("token") != TOKEN or sid not in sessions:
@@ -366,6 +387,22 @@ async def c_ra_cancel(request):
     await ws.close(code=1000)
     return web.json_response({"ok": True})
 
+async def call_ring(request):
+    auth(request)
+    log("rest_ring", channel=request.match_info["ch"], body=await request.json())
+    return web.Response(status=204)
+
+async def stop_ringing(request):
+    auth(request)
+    log("rest_stop_ringing", channel=request.match_info["ch"], body=await request.json())
+    return web.Response(status=204)
+
+async def c_dispatch(request):
+    """POST /control/dispatch {"t": "...", "d": {...}}: send any dispatch to every client."""
+    body = await request.json()
+    await dispatch_all(body["t"], body["d"])
+    return web.json_response({"ok": True})
+
 async def ra_login(request):
     body = await request.json()
     log("rest_ra_login", ticket=body.get("ticket"))
@@ -389,6 +426,9 @@ app.router.add_get("/assets/collectibles/{tail:.*}", cdn_file)
 app.router.add_get("/guild-tag-badges/{g}/{file}", cdn_file)
 app.router.add_get("/embed/avatars/{file}", cdn_file)
 app.router.add_post("/control/post", c_post)
+app.router.add_post("/control/dispatch", c_dispatch)
+app.router.add_post("/api/v9/channels/{ch}/call/ring", call_ring)
+app.router.add_post("/api/v9/channels/{ch}/call/stop-ringing", stop_ringing)
 app.router.add_post("/control/close", c_close)
 app.router.add_post("/control/op7", c_op7)
 app.router.add_post("/control/op9", c_op9)

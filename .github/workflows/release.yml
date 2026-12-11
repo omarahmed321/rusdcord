@@ -25,6 +25,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+      # ALSA headers for the voice-call audio (cpal); libopus is built from source with cmake.
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev cmake
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked

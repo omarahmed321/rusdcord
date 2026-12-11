@@ -1,0 +1,17 @@
+[package]
+name = "fake_voice"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A stand-in Discord voice server for testing rusdcord's voice calls: voice gateway v8, UDP relay with transport encryption, and a DAVE delivery service."
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "sync"] }
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+serde_json = "1"
+openmls = "0.8.1"
+openmls_rust_crypto = "0.5.1"
+openmls_basic_credential = "0.5"
+aes-gcm = "0.10"
+rand = "0.8"
