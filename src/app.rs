@@ -11,6 +11,7 @@ use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding,
 use crate::gateway::{self, Event, Status};
 use crate::model::{self, Message as Msg, Seg, Store};
 use crate::net;
+use crate::qr_login;
 
 // ---------- colours ----------
 
@@ -50,6 +51,8 @@ const IMAGE_BUDGET: usize = 16 * 1024 * 1024;
 const IMAGE_WINDOW: usize = 20;
 /// Discord's message length limit without Nitro.
 const MAX_MESSAGE: usize = 2000;
+/// Size of the white square that holds the QR code on the login screen.
+const QR_SIDE: f32 = 176.0;
 
 enum Img {
     Loading,
@@ -137,6 +140,18 @@ struct Login {
     ticket: Option<String>,
     busy: bool,
     error: Option<String>,
+    qr: Qr,
+    /// Bumped to start a fresh QR session.
+    qr_round: u32,
+}
+
+#[derive(Default)]
+enum Qr {
+    #[default]
+    Waiting,
+    Code(image::Handle),
+    Scanned(String),
+    Ended(String),
 }
 
 pub struct App {
@@ -171,6 +186,8 @@ pub enum Message {
     LoginPassword,
     LoginMfa,
     LoginResult(Result<(Option<String>, Option<String>), String>),
+    QrLogin(qr_login::Event),
+    QrRetry,
     Gateway(Event),
     SelectGuild(Option<u64>),
     SelectChannel(u64),
@@ -257,6 +274,10 @@ impl App {
                 iced::stream::channel(64, async move |out| gateway::run(t, out).await)
             })
             .map(Message::Gateway),
+            // The QR code lives only while the login screen is up and no code has ended.
+            None if !matches!(self.login.qr, Qr::Ended(_)) => {
+                Subscription::run_with(self.login.qr_round, |_| iced::stream::channel(8, async move |out| qr_login::run(out).await)).map(Message::QrLogin)
+            }
             None => Subscription::none(),
         }
     }
@@ -304,6 +325,20 @@ impl App {
                 self.login.busy = true;
                 let code = self.login.code.trim().replace(' ', "");
                 return Task::perform(net::login_mfa(ticket, code), |r| Message::LoginResult(r.map(|t| (Some(t), None))));
+            }
+            Message::QrLogin(ev) => match ev {
+                qr_login::Event::Code(h) => self.login.qr = Qr::Code(h),
+                qr_login::Event::Scanned(name) => self.login.qr = Qr::Scanned(name),
+                qr_login::Event::Ended(why) => self.login.qr = Qr::Ended(why),
+                qr_login::Event::Token(t) => {
+                    save_token(&t);
+                    self.token = Some(t);
+                    self.login = Login::default();
+                }
+            },
+            Message::QrRetry => {
+                self.login.qr = Qr::Waiting;
+                self.login.qr_round = self.login.qr_round.wrapping_add(1);
             }
             Message::LoginResult(r) => {
                 self.login.busy = false;
@@ -781,17 +816,52 @@ impl App {
             left = left.push(Space::new().height(4)).push(text(e.clone()).size(14).color(Color::from_rgb8(0xfa, 0x77, 0x7c)).shaping(text::Shaping::Advanced));
         }
 
-        // Right: token login, where Discord shows its QR code.
+        // Right: the QR code, like Discord's, with token login under it.
+        let sub = Color::from_rgb8(0xb5, 0xba, 0xc1);
+        let qr_box = |inner: Element<'static, Message>| {
+            container(inner).width(QR_SIDE).height(QR_SIDE).center(QR_SIDE).style(|_| container::Style {
+                background: Some(Background::Color(Color::WHITE)),
+                border: Border { radius: 8.0.into(), ..Border::default() },
+                ..Default::default()
+            })
+        };
+        let small = |t: String| text(t).size(13).color(Color::from_rgb8(0x5c, 0x5e, 0x66)).center();
+        let (qr_inner, qr_title, qr_sub): (Element<'_, Message>, &str, String) = match &l.qr {
+            Qr::Waiting => (qr_box(small("Getting a code…".into()).into()).into(), "Log in with QR Code", "Scan this with the Discord mobile app to log in instantly.".into()),
+            Qr::Code(h) => (
+                qr_box(iced::widget::image(h.clone()).width(QR_SIDE - 16.0).height(QR_SIDE - 16.0).filter_method(image::FilterMethod::Nearest).into()).into(),
+                "Log in with QR Code",
+                "Scan this with the Discord mobile app to log in instantly.".into(),
+            ),
+            Qr::Scanned(name) => (
+                qr_box(small("Scanned".into()).into()).into(),
+                "Check your phone!",
+                if name.is_empty() { "Approve the login on your phone.".into() } else { format!("Logging in as {name}. Approve it on your phone.") },
+            ),
+            Qr::Ended(why) => (
+                qr_box(
+                    column![small(why.clone()), button(text("New code").size(13).font(BOLD).color(Color::WHITE)).padding([6, 12]).style(|_, s| primary_style(s)).on_press(Message::QrRetry)]
+                        .spacing(10)
+                        .padding(10)
+                        .align_x(Alignment::Center)
+                        .into(),
+                )
+                .into(),
+                "Log in with QR Code",
+                "Scan this with the Discord mobile app to log in instantly.".into(),
+            ),
+        };
         let right = column![
-            Space::new().height(28),
-            container(text("Log in with a token").size(20).font(BOLD).color(Color::WHITE)).center_x(Length::Fill),
-            container(text("Paste your account token to sign in without a password.").size(14).color(Color::from_rgb8(0xb5, 0xba, 0xc1)).center()).center_x(Length::Fill),
-            Space::new().height(12),
-            label("TOKEN"),
-            field("", &l.token).secure(true).on_input(Message::TokenChanged).on_submit(Message::LoginToken),
+            container(qr_inner).center_x(Length::Fill),
+            Space::new().height(6),
+            container(text(qr_title).size(20).font(BOLD).color(Color::WHITE)).center_x(Length::Fill),
+            container(text(qr_sub).size(14).color(sub).center().shaping(text::Shaping::Advanced)).center_x(Length::Fill),
             Space::new().height(10),
+            label("OR USE A TOKEN"),
+            field("", &l.token).secure(true).on_input(Message::TokenChanged).on_submit(Message::LoginToken),
+            Space::new().height(6),
             wide_button("Log In with Token", Some(Message::LoginToken)),
-            Space::new().height(Length::Fill),
+            Space::new().height(10),
             text("Discord's terms don't allow third-party clients. Using one can get an account banned.").size(12).color(FAINT),
         ]
         .spacing(6)
@@ -803,7 +873,6 @@ impl App {
             .style(|_| container::Style {
                 background: Some(Background::Color(BG)),
                 border: Border { radius: 8.0.into(), ..Border::default() },
-                shadow: iced::Shadow { color: Color::from_rgba8(0, 0, 0, 0.35), offset: iced::Vector::new(0.0, 4.0), blur_radius: 24.0 },
                 ..Default::default()
             });
         container(card).center(Length::Fill).padding(24).style(|_| container::Style {

@@ -7,6 +7,7 @@ Control endpoints (for tests):
   POST /control/op7            send op 7 RECONNECT
   POST /control/op9?resumable=false
   GET  /control/log            JSON list of everything received
+  WS   /ra                      remote-auth (QR login) gateway; POST /control/ra_scan, /control/ra_approve, /control/ra_cancel drive it
 """
 import asyncio, json, sys, time, zlib, itertools
 from aiohttp import web, WSMsgType
@@ -276,6 +277,75 @@ async def c_op9(request):
 async def c_log(request):
     return web.json_response(events)
 
+# ---------- remote auth (QR login), protocol v2 ----------
+# FAKE_RA_PROOF=nonce|proof|any picks which nonce-proof shape the fake accepts.
+import os, base64, hashlib
+RA_PROOF = os.environ.get("FAKE_RA_PROOF", "any")
+ra = {"ws": None, "key": None}
+
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+def ra_encrypt(data):
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from cryptography.hazmat.primitives import hashes
+    return base64.b64encode(ra["key"].encrypt(data, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))).decode()
+
+async def remote_auth(request):
+    from cryptography.hazmat.primitives.serialization import load_der_public_key
+    log("ra_connect", origin=request.headers.get("Origin"))
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    ra["ws"] = ws
+    await ws.send_json({"op": "hello", "heartbeat_interval": 41250, "timeout_ms": 120000})
+    nonce = os.urandom(32)
+    spki = None
+    async for m in ws:
+        if m.type != WSMsgType.TEXT:
+            continue
+        d = json.loads(m.data)
+        op = d.get("op")
+        log("ra_" + str(op), **{k: v for k, v in d.items() if k != "op" and k != "encoded_public_key"})
+        if op == "init":
+            spki = base64.b64decode(d["encoded_public_key"])
+            ra["key"] = load_der_public_key(spki)
+            await ws.send_json({"op": "nonce_proof", "encrypted_nonce": ra_encrypt(nonce)})
+        elif op == "nonce_proof":
+            ok_nonce = d.get("nonce") == b64u(nonce)
+            ok_proof = d.get("proof") == b64u(hashlib.sha256(nonce).digest())
+            ok = ok_nonce if RA_PROOF == "nonce" else ok_proof if RA_PROOF == "proof" else (ok_nonce or ok_proof)
+            if not ok:
+                await ws.close(code=4002)
+                break
+            await ws.send_json({"op": "pending_remote_init", "fingerprint": b64u(hashlib.sha256(spki).digest())})
+        elif op == "heartbeat":
+            await ws.send_json({"op": "heartbeat_ack"})
+    ra["ws"] = None
+    return ws
+
+async def c_ra_scan(request):
+    await ra["ws"].send_json({"op": "pending_ticket", "encrypted_user_payload": ra_encrypt(b"1:0:0:omar")})
+    return web.json_response({"ok": True})
+
+async def c_ra_approve(request):
+    ws = ra["ws"]
+    await ws.send_json({"op": "pending_login", "ticket": "ticket-1"})
+    await ws.close(code=1000)
+    return web.json_response({"ok": True})
+
+async def c_ra_cancel(request):
+    ws = ra["ws"]
+    await ws.send_json({"op": "cancel"})
+    await ws.close(code=1000)
+    return web.json_response({"ok": True})
+
+async def ra_login(request):
+    body = await request.json()
+    log("rest_ra_login", ticket=body.get("ticket"))
+    if body.get("ticket") != "ticket-1":
+        return web.json_response({"message": "bad ticket"}, status=400)
+    return web.json_response({"encrypted_token": ra_encrypt(TOKEN.encode())})
+
 app = web.Application(client_max_size=50 * 1024 * 1024)
 app.router.add_get("/", gateway)
 app.router.add_get("/resume", gateway)
@@ -291,4 +361,9 @@ app.router.add_post("/control/close", c_close)
 app.router.add_post("/control/op7", c_op7)
 app.router.add_post("/control/op9", c_op9)
 app.router.add_get("/control/log", c_log)
+app.router.add_get("/ra", remote_auth)
+app.router.add_post("/control/ra_scan", c_ra_scan)
+app.router.add_post("/control/ra_approve", c_ra_approve)
+app.router.add_post("/control/ra_cancel", c_ra_cancel)
+app.router.add_post("/api/v9/users/@me/remote-auth/login", ra_login)
 web.run_app(app, host="127.0.0.1", port=PORT, print=None)

@@ -258,3 +258,21 @@ pub async fn fetch_image(url: String, max_w: u32, max_h: u32) -> Result<iced::wi
     .await
     .map_err(|e| e.to_string())?
 }
+
+/// Trades the ticket from a scanned QR code for the token, still encrypted to our key.
+pub async fn remote_auth_login(ticket: String) -> Result<String, String> {
+    let url = format!("{}/users/@me/remote-auth/login", api_base());
+    let resp = client()
+        .post(url)
+        .header("X-Super-Properties", super_properties())
+        .json(&json!({ "ticket": ticket }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    if v.get("captcha_key").is_some() || v.get("captcha_sitekey").is_some() {
+        return Err("Discord asked for a captcha. Log in with your token instead.".into());
+    }
+    v["encrypted_token"].as_str().map(str::to_owned).ok_or_else(|| err_text(status, &v.to_string()))
+}

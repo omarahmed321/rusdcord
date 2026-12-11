@@ -4,6 +4,7 @@ mod app;
 mod gateway;
 mod model;
 mod net;
+mod qr_login;
 
 // The system allocator measured lighter than mimalloc here (mimalloc's eager
 // arenas got backed by 2 MB huge pages on Linux). On glibc we cap the number of

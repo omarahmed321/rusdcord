@@ -6,7 +6,7 @@ A small, fast, native Discord client written in Rust. No browser engine and no E
 
 ## What works
 
-- Log in with email and password (including 2-step codes) or with a token. The token is saved in your config folder with owner-only permissions.
+- Log in by scanning a QR code with the Discord phone app, with email and password (including 2-step codes), or with a token. The token is saved in your config folder with owner-only permissions.
 - Servers, channels, categories, DMs and group DMs, with unread and mention markers.
 - Reading and sending messages, mentions, links, embeds and image attachments. Sent messages appear at once and are matched with the server's copy.
 - Messages longer than 2000 characters can be sent as a `message.txt` file, like the official client.
@@ -81,11 +81,12 @@ On Linux the build needs the usual window-system libraries. On Arch: `libxkbcomm
 python3 tools/fake_discord.py 8765 fake.log
 RUSDCORD_API=http://127.0.0.1:8765/api/v9 \
 RUSDCORD_GATEWAY=ws://127.0.0.1:8765 \
+RUSDCORD_REMOTE_AUTH=ws://127.0.0.1:8765/ra \
 RUSDCORD_TOKEN=fake-token-123 \
 cargo run --release
 ```
 
-The server also has control endpoints (`/control/post`, `/control/close`, `/control/op7`, `/control/op9`, `/control/log`) to push messages and test reconnects. See the top of the file.
+The server also has control endpoints (`/control/post`, `/control/close`, `/control/op7`, `/control/op9`, `/control/log`) to push messages and test reconnects, and a QR login gateway driven by `/control/ra_scan`, `/control/ra_approve` and `/control/ra_cancel`. Leave out `RUSDCORD_TOKEN` to see the login screen. See the top of the file.
 
 `cargo test` runs the unit tests (zlib stream, message parsing, text direction).
 
@@ -111,6 +112,6 @@ rusdcord برنامج ديسكورد خفيف وسريع مكتوب بلغة Rus
 
 بيدعم العربي كويس: الحروف متوصلة صح، والسطور العربي بتتظبط على اليمين، والرسايل اللي فيها عربي وإنجليزي مع بعض بتظهر مظبوط. الخطوط مدمجة جوه البرنامج.
 
-تقدر تسجل دخول بالإيميل والباسورد (ومعاه كود الحماية) أو بالتوكن. الرسايل الطويلة أكتر من 2000 حرف تقدر تبعتها كملف `message.txt`.
+تقدر تسجل دخول بالـ QR code من موبايل ديسكورد، أو بالإيميل والباسورد (ومعاه كود الحماية)، أو بالتوكن. الرسايل الطويلة أكتر من 2000 حرف تقدر تبعتها كملف `message.txt`.
 
 تنبيه: ديسكورد مش بيسمح بالبرامج الخارجية اللي بتدخل بحساب عادي، فاستخدامه ممكن يعرض الحساب للحظر.
