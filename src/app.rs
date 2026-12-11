@@ -174,6 +174,9 @@ pub struct App {
     img_window: usize,
     /// The typed message is over Discord's limit; offer to send it as a file.
     too_long: bool,
+    /// A copied picture waiting to go out with the next message.
+    pasted: Option<crate::paste::Pasted>,
+    paste_error: Option<String>,
     nonce: u64,
     scroll: Id,
     input: Id,
@@ -202,6 +205,10 @@ pub enum Message {
     Send,
     UploadLong,
     CancelLong,
+    /// Ctrl+V anywhere: look for a picture on the clipboard.
+    PasteKey,
+    PasteRead(Result<Option<crate::paste::Pasted>, String>),
+    PasteRemove,
     Sent { channel: u64, nonce: String, result: Result<(), String> },
     ImageLoaded(String, Result<image::Handle, String>),
     FaceLoaded(String, Result<image::Handle, String>),
@@ -264,6 +271,8 @@ impl App {
             asked_members: HashSet::new(),
             img_window: IMAGE_WINDOW,
             too_long: false,
+            pasted: None,
+            paste_error: None,
             nonce: 0,
             scroll: Id::unique(),
             input: Id::unique(),
@@ -278,11 +287,21 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         match &self.token {
-            Some(t) => Subscription::run_with(t.clone(), |t| {
-                let t = t.clone();
-                iced::stream::channel(64, async move |out| gateway::run(t, out).await)
-            })
-            .map(Message::Gateway),
+            Some(t) => Subscription::batch([
+                Subscription::run_with(t.clone(), |t| {
+                    let t = t.clone();
+                    iced::stream::channel(64, async move |out| gateway::run(t, out).await)
+                })
+                .map(Message::Gateway),
+                iced::event::listen_with(|ev, _, _| match ev {
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Character(c), modifiers, .. })
+                        if modifiers.command() && !modifiers.shift() && c.eq_ignore_ascii_case("v") =>
+                    {
+                        Some(Message::PasteKey)
+                    }
+                    _ => None,
+                }),
+            ]),
             // The QR code lives only while the login screen is up and no code has ended.
             None if !matches!(self.login.qr, Qr::Ended(_)) => {
                 Subscription::run_with(self.login.qr_round, |_| iced::stream::channel(8, async move |out| qr_login::run(out).await)).map(Message::QrLogin)
@@ -387,6 +406,10 @@ impl App {
                 }
             }
             Message::SelectChannel(id) => {
+                if self.channel != Some(id) {
+                    self.pasted = None;
+                    self.paste_error = None;
+                }
                 self.channel = Some(id);
                 self.img_window = IMAGE_WINDOW;
                 self.composer.clear();
@@ -482,11 +505,39 @@ impl App {
             }
             Message::Composer(s) => {
                 self.composer = s;
+                self.paste_error = None;
                 if self.too_long && self.composer.chars().count() <= MAX_MESSAGE {
                     self.too_long = false;
                 }
             }
-            Message::CancelLong => self.too_long = false,
+            Message::CancelLong => {
+                self.too_long = false;
+                return operation::focus(self.input.clone());
+            }
+            Message::PasteKey => {
+                if self.channel.is_none() {
+                    return Task::none();
+                }
+                return Task::perform(
+                    async { tokio::task::spawn_blocking(crate::paste::read).await.unwrap_or_else(|e| Err(e.to_string())) },
+                    Message::PasteRead,
+                );
+            }
+            Message::PasteRead(r) => match r {
+                Ok(Some(p)) => {
+                    self.pasted = Some(p);
+                    self.paste_error = None;
+                    return operation::focus(self.input.clone());
+                }
+                Ok(None) => {}
+                Err(e) => self.paste_error = Some(e),
+            },
+            Message::PasteRemove => {
+                self.pasted = None;
+                self.paste_error = None;
+                trim_heap();
+                return operation::focus(self.input.clone());
+            }
             Message::UploadLong => {
                 // Like Discord: a message over the limit goes up as message.txt.
                 let content = self.composer.trim().to_owned();
@@ -510,16 +561,43 @@ impl App {
                 return Task::batch([
                     Task::perform(net::send_text_file(self.tok(), id, content, nonce), move |r| Message::Sent { channel: id, nonce: n2.clone(), result: r }),
                     operation::snap_to_end(self.scroll.clone()),
+                    operation::focus(self.input.clone()),
                 ]);
             }
             Message::Send => {
                 let content = self.composer.trim().to_owned();
                 let Some(id) = self.channel else { return Task::none() };
-                if content.is_empty() {
-                    return Task::none();
-                }
                 if content.chars().count() > MAX_MESSAGE {
                     self.too_long = true;
+                    return Task::none();
+                }
+                if let Some(p) = self.pasted.take() {
+                    self.composer.clear();
+                    self.paste_error = None;
+                    let nonce = self.next_nonce();
+                    let attachment = model::Attachment {
+                        filename: p.filename.into(),
+                        url: String::new(),
+                        preview: None,
+                        width: p.width,
+                        height: p.height,
+                        size: p.bytes.len() as u64,
+                    };
+                    self.push_pending(id, content.clone(), vec![attachment], &nonce);
+                    let n2 = nonce.clone();
+                    let bytes = std::sync::Arc::try_unwrap(p.bytes).unwrap_or_else(|a| (*a).clone());
+                    return Task::batch([
+                        Task::perform(net::send_file(self.tok(), id, content, nonce, p.filename, p.mime, bytes), move |r| Message::Sent {
+                            channel: id,
+                            nonce: n2.clone(),
+                            result: r,
+                        }),
+                        operation::snap_to_end(self.scroll.clone()),
+                        // The preview above the box went away, which rebuilds the box.
+                        operation::focus(self.input.clone()),
+                    ]);
+                }
+                if content.is_empty() {
                     return Task::none();
                 }
                 self.composer.clear();
@@ -1157,6 +1235,30 @@ impl App {
             composer = composer.push(text(format!("{}", MAX_MESSAGE as i64 - len as i64)).color(if len > MAX_MESSAGE { RED } else { MUTED }));
         }
         let mut bottom = column![].spacing(8);
+        if let Some(p) = &self.pasted {
+            bottom = bottom.push(
+                container(
+                    row![
+                        image(p.thumb.clone()).height(72).content_fit(iced::ContentFit::Contain),
+                        column![
+                            text(p.filename).size(14).font(BOLD).color(TEXT),
+                            text(format!("{}×{}  ·  {}", p.width, p.height, human_size(p.bytes.len() as u64))).size(12).color(MUTED),
+                            text("Press Enter to send, with or without a message.").size(12).color(FAINT),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text("Remove").size(13)).padding([6, 12]).style(|_, s| item_style(false, s)).on_press(Message::PasteRemove),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding(10)
+                .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() }),
+            );
+        }
+        if let Some(e) = &self.paste_error {
+            bottom = bottom.push(text(format!("Couldn't paste the picture: {e}")).size(13).color(RED));
+        }
         if self.too_long {
             bottom = bottom.push(
                 container(

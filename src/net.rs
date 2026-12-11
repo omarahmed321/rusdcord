@@ -154,21 +154,30 @@ pub async fn send_message(token: String, channel: u64, content: String, nonce: S
 
 /// Sends a long message as a `message.txt` attachment, the way Discord does.
 pub async fn send_text_file(token: String, channel: u64, content: String, nonce: String) -> Result<(), String> {
+    send_file(token, channel, String::new(), nonce, "message.txt", "text/plain; charset=utf-8", content.into_bytes()).await
+}
+
+/// Sends a message with one file attached, the way Discord's client does
+/// for small uploads (multipart with payload_json).
+pub async fn send_file(
+    token: String,
+    channel: u64,
+    content: String,
+    nonce: String,
+    filename: &str,
+    mime: &str,
+    bytes: Vec<u8>,
+) -> Result<(), String> {
     let url = format!("{}/channels/{channel}/messages", api_base());
     let payload = json!({
-        "content": "",
+        "content": content,
         "nonce": nonce,
         "tts": false,
         "flags": 0,
-        "attachments": [{ "id": "0", "filename": "message.txt" }],
+        "attachments": [{ "id": "0", "filename": filename }],
     });
-    let file = reqwest::multipart::Part::bytes(content.into_bytes())
-        .file_name("message.txt")
-        .mime_str("text/plain; charset=utf-8")
-        .map_err(|e| e.to_string())?;
-    let form = reqwest::multipart::Form::new()
-        .text("payload_json", payload.to_string())
-        .part("files[0]", file);
+    let file = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned()).mime_str(mime).map_err(|e| e.to_string())?;
+    let form = reqwest::multipart::Form::new().text("payload_json", payload.to_string()).part("files[0]", file);
     let resp = authed(client().post(url), &token).multipart(form).send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     if status.is_success() {

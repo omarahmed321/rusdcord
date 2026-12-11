@@ -4,6 +4,7 @@ mod app;
 mod gateway;
 mod model;
 mod net;
+mod paste;
 mod qr_login;
 mod rtl_input;
 

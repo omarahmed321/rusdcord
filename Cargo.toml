@@ -34,6 +34,8 @@ rsa = { version = "0.9", default-features = false, features = ["std", "u64_digit
 sha2 = { version = "0.10", default-features = false }
 rand_core = { version = "0.6", features = ["getrandom"] }
 qrcode = { version = "0.14", default-features = false }
+# Pasting a copied picture into the message box (X11, Wayland data-control, Windows).
+arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 
 [profile.release]
 opt-level = 3
