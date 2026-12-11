@@ -22,8 +22,17 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    env:
+      # Static C runtime: the .exe runs without installing the VC++ redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
+      - run: cargo build --release --locked
+      # A test build of the .exe from every push, under Actions > CI > Artifacts.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rusdcord-windows-exe
+          path: target/release/rusdcord.exe
+          retention-days: 30
