@@ -20,6 +20,19 @@ pub enum Icon {
     Phone,
     Speaker,
     Screen,
+    Gear,
+    Plus,
+    Close,
+    CameraOff,
+    /// A page with a folded corner: upload a file.
+    File,
+    Play,
+    Pause,
+    /// A filled square: stop recording.
+    /// A compass: Discord's sign for Quests.
+    Compass,
+    /// Speech bubbles: direct messages.
+    Chat,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -27,6 +40,8 @@ pub enum Tint {
     Light,
     Muted,
     Red,
+    /// Dark grey, for an icon on a light button.
+    Dark,
 }
 
 impl Tint {
@@ -35,6 +50,7 @@ impl Tint {
             Tint::Light => [0xdb, 0xde, 0xe1],
             Tint::Muted => [0x94, 0x9b, 0xa4],
             Tint::Red => [0xf2, 0x3f, 0x43],
+            Tint::Dark => [0x31, 0x33, 0x38],
         }
     }
 }
@@ -106,6 +122,43 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             let edge = ((x - 20.0).abs() - 13.0).max((y - 18.0).abs() - 9.0);
             cover(edge.abs() - 1.3).max(line(p, (20.0, 27.5), (20.0, 31.0), 1.3)).max(line(p, (14.0, 32.0), (26.0, 32.0), 1.4))
         }
+        Icon::Gear => {
+            let (dx, dy) = (p.0 - 20.0, p.1 - 20.0);
+            let r = (dx * dx + dy * dy).sqrt();
+            let a = dy.atan2(dx);
+            // Eight teeth: the outer edge steps out where cos(8a) is high.
+            let tooth = if (a * 8.0).cos() > 0.25 { 15.0 } else { 11.5 };
+            cover(r - tooth).min(cover(4.5 - r))
+        }
+        Icon::Plus => line(p, (20.0, 10.0), (20.0, 30.0), 2.2).max(line(p, (10.0, 20.0), (30.0, 20.0), 2.2)),
+        Icon::Close => line(p, (12.0, 12.0), (28.0, 28.0), 2.0).max(line(p, (28.0, 12.0), (12.0, 28.0), 2.0)),
+        Icon::CameraOff => slashed(camera(p), p),
+        Icon::File => {
+            let (x, y) = p;
+            let body = ((x - 19.0).abs() - 9.0).max((y - 20.0).abs() - 12.0);
+            // The folded corner: cut off the top right and draw its fold.
+            let corner = (x - 21.0) - (y - 8.0);
+            let outline = cover(body.abs() - 1.3) * if corner > 0.0 { 0.0 } else { 1.0 };
+            outline.max(line(p, (21.0, 8.0), (28.0, 15.0), 1.3)).max(line(p, (21.0, 8.0), (21.0, 15.0), 1.3)).max(line(p, (21.0, 15.0), (28.0, 15.0), 1.3))
+        }
+        Icon::Play => {
+            let (x, y) = p;
+            let half = 10.8 * (30.0 - x) / 18.0;
+            if (12.0..=30.0).contains(&x) { cover((y - 20.0).abs() - half) } else { 0.0 }
+        }
+        Icon::Pause => line(p, (15.0, 11.0), (15.0, 29.0), 3.0).max(line(p, (25.0, 11.0), (25.0, 29.0), 3.0)),
+        Icon::Compass => {
+            let (dx, dy) = (p.0 - 20.0, p.1 - 20.0);
+            let ring = cover(((dx * dx + dy * dy).sqrt() - 13.0).abs() - 1.6);
+            // A needle: a thin diamond from top right to bottom left.
+            let (u, v) = ((dx + dy) * std::f32::consts::FRAC_1_SQRT_2, (dx - dy) * std::f32::consts::FRAC_1_SQRT_2);
+            ring.max(cover(u.abs() * 2.2 + v.abs() * 0.55 - 5.0))
+        }
+        Icon::Chat => {
+            let (x, y) = p;
+            let bubble = cover((((x - 20.0) / 14.0).powi(2) + ((y - 18.0) / 10.0).powi(2)).sqrt() * 10.0 - 10.0);
+            bubble.max(line(p, (12.0, 24.0), (9.0, 31.0), 2.5))
+        }
         Icon::Speaker => {
             let body = line(p, (10.0, 17.0), (10.0, 23.0), 3.0);
             // The cone: a triangle from the body out to the right.
@@ -119,6 +172,16 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
                 .max(ring(p, (21.0, 20.0), 10.5, 1.3, |dx, dy| dx > 0.0 && dy.abs() < dx * 1.3))
         }
     }
+}
+
+fn camera(p: (f32, f32)) -> f32 {
+    let (x, y) = p;
+    let body = ((x - 16.0).abs() - 9.0).max((y - 20.0).abs() - 7.5);
+    let lens = {
+        let half = 3.0 + (x - 26.0) * 0.6;
+        if (26.0..=33.0).contains(&x) { cover((y - 20.0).abs() - half) } else { 0.0 }
+    };
+    cover(body).max(lens)
 }
 
 fn paint(icon: Icon, tint: Tint) -> Vec<u8> {
@@ -139,9 +202,15 @@ fn paint(icon: Icon, tint: Tint) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    const ALL: [Icon; 16] = [
+        Icon::Mic, Icon::MicOff, Icon::Headphones, Icon::HeadphonesOff, Icon::Phone, Icon::Speaker, Icon::Screen,
+        Icon::Gear, Icon::Plus, Icon::Close, Icon::CameraOff, Icon::File, Icon::Play, Icon::Pause,
+        Icon::Compass, Icon::Chat,
+    ];
+
     #[test]
     fn icons_have_ink() {
-        for icon in [Icon::Mic, Icon::MicOff, Icon::Headphones, Icon::HeadphonesOff, Icon::Phone, Icon::Speaker, Icon::Screen] {
+        for icon in ALL {
             let px = paint(icon, Tint::Light);
             let ink = px.chunks(4).filter(|p| p[3] > 128).count();
             assert!(ink > 60 && ink < (SIZE * SIZE / 2) as usize, "{icon:?}: {ink}");

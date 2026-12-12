@@ -34,7 +34,7 @@ ids = itertools.count(1000)
 def snow():
     return str(int(time.time() * 1000 - 1420070400000) << 22 | next(ids))
 
-ME = {"id": "2", "username": "omar", "global_name": "عمر", "avatar": "me456"}
+ME = {"id": "2", "username": "omar", "global_name": "عمر", "avatar": "me456", "email": "omar@example.com"}
 USERS = [
     {"id": "3", "username": "ahmed", "global_name": "أحمد", "avatar": "a_abc123",
      "avatar_decoration_data": {"asset": "a_deco1", "sku_id": "1"},
@@ -44,7 +44,7 @@ USERS = [
 ]
 GUILD = {
     "id": "100",
-    "properties": {"name": "سيرفر الأصحاب", "owner_id": "3", "icon": None},
+    "properties": {"name": "سيرفر الأصحاب", "owner_id": "3", "icon": "gicon1"},
     "roles": [{"id": "100", "permissions": str(1024 | 2048 | 65536), "color": 0, "position": 0},
               {"id": "200", "name": "Mods", "permissions": "0", "color": 0xE91E63, "position": 2},
               {"id": "201", "name": "Members", "permissions": "0", "color": 0, "position": 1, "colors": {"primary_color": 0x3BA55C, "secondary_color": 0x2B8A4A, "tertiary_color": None}}],
@@ -155,7 +155,8 @@ async def gateway(request):
                          "user": ME, "users": USERS, "guilds": [GUILD], "private_channels": [DM],
                          "read_state": {"entries": [{"id": "111", "last_message_id": history["111"][1]["id"], "mention_count": 1}], "version": 1},
                          "user_guild_settings": {"entries": [], "version": 0},
-                         "merged_members": [[{"user_id": "2", "roles": []}]]}
+                         "merged_members": [[{"user_id": "2", "roles": []}]],
+                         "user_settings": {"status": "idle"}}
                 await c.send({"op": 0, "t": "READY", "s": 1, "d": ready})
             elif op == 8:
                 roles = {"3": ["200", "201"], "4": ["201"], "2": []}
@@ -266,12 +267,21 @@ async def post_message_multipart(request):
             payload = json.loads(await part.text())
         else:
             data = await part.read()
+            UPLOADS[part.filename] = (data, part.headers.get("Content-Type") or "application/octet-stream")
             files.append({"field": part.name, "filename": part.filename, "size": len(data),
                           "content_type": part.headers.get("Content-Type"), "text": data.decode("utf-8", "replace")})
     log("rest_upload", path=request.path, payload=payload, files=[{k: v for k, v in f.items() if k != "text"} for f in files],
         text_head=files[0]["text"][:80] if files else None, text_len=len(files[0]["text"]) if files else 0)
-    atts = [{"id": snow(), "filename": f["filename"], "url": f"{BASE}/file/{f['filename']}", "proxy_url": f"{BASE}/file/{f['filename']}",
-             "size": f["size"], "content_type": f["content_type"]} for f in files]
+    meta = payload.get("attachments") or []
+    atts = []
+    for i, f in enumerate(files):
+        a = {"id": snow(), "filename": f["filename"], "url": f"{BASE}/file/{f['filename']}", "proxy_url": f"{BASE}/file/{f['filename']}",
+             "size": f["size"], "content_type": f["content_type"]}
+        if i < len(meta):
+            for k in ("duration_secs", "waveform"):
+                if k in meta[i]:
+                    a[k] = meta[i][k]
+        atts.append(a)
     m = msg(ch, ME, payload.get("content", ""), nonce=payload.get("nonce"), attachments=atts)
     history.setdefault(ch, []).append(m)
     await dispatch_all("MESSAGE_CREATE", m)
@@ -421,6 +431,58 @@ async def c_ra_cancel(request):
     await ws.close(code=1000)
     return web.json_response({"ok": True})
 
+UPLOADS = {}
+
+async def uploaded_file(request):
+    name = request.match_info["name"]
+    log("file", name=name)
+    data, mime = UPLOADS.get(name, (IMG, "image/png"))
+    return web.Response(body=data, content_type=mime)
+
+async def guild_icon(request):
+    log("cdn_icon", guild=request.match_info["g"], file=request.match_info["file"], q=request.query_string)
+    return web.Response(body=png("guild_icon.png"), content_type="image/png")
+
+async def user_settings(request):
+    auth(request)
+    body = await request.json()
+    log("rest_settings", body=body)
+    return web.json_response(body)
+
+QUESTS = [
+    {"id": "900", "config": {"expires_at": "2027-01-15T00:00:00+00:00",
+        "messages": {"quest_name": "Rust Forge Quest", "game_title": "Rust Forge", "game_publisher": "Ferris Games"},
+        "task_config": {"tasks": {"PLAY_ON_DESKTOP": {"target": 900}}},
+        "rewards_config": {"rewards": [{"messages": {"name": "700 Orbs"}}]},
+        "assets": {"hero": "hero.png"}},
+     "user_status": None},
+    {"id": "901", "config": {"expires_at": "2027-01-02T00:00:00+00:00",
+        "messages": {"quest_name": "Night Drive", "game_title": "Night Drive", "game_publisher": "Neon"},
+        "task_config": {"tasks": {"WATCH_VIDEO": {"target": 300}}},
+        "rewards_config": {"rewards": [{"messages": {"name": "Avatar Decoration"}}]},
+        "assets": {"hero": "hero.png"}},
+     "user_status": {"enrolled_at": "2026-12-10T00:00:00+00:00", "progress": {"WATCH_VIDEO": {"value": 120}}}},
+]
+
+async def quests(request):
+    auth(request)
+    log("rest", path=request.path)
+    return web.json_response({"quests": QUESTS})
+
+async def quest_enroll(request):
+    auth(request)
+    body = await request.json()
+    qid = request.match_info["id"]
+    log("rest_enroll", quest=qid, body=body)
+    for q in QUESTS:
+        if q["id"] == qid:
+            q["user_status"] = {"enrolled_at": "2026-12-12T00:00:00+00:00", "progress": {}}
+    return web.json_response({"ok": True})
+
+async def quest_asset(request):
+    log("cdn_quest", path=request.path)
+    return web.Response(body=png("plate.png"), content_type="image/png")
+
 async def call_ring(request):
     auth(request)
     log("rest_ring", channel=request.match_info["ch"], body=await request.json())
@@ -454,6 +516,12 @@ app.router.add_post("/api/v9/channels/{ch}/messages/{mid}/ack", ack)
 app.router.add_post("/api/v9/auth/login", login)
 app.router.add_post("/api/v9/auth/mfa/totp", mfa)
 app.router.add_get("/img/{name}", img)
+app.router.add_get("/file/{name}", uploaded_file)
+app.router.add_get("/icons/{g}/{file}", guild_icon)
+app.router.add_patch("/api/v9/users/@me/settings", user_settings)
+app.router.add_get("/api/v9/quests/@me", quests)
+app.router.add_post("/api/v9/quests/{id}/enroll", quest_enroll)
+app.router.add_get("/quests/{id}/{file}", quest_asset)
 app.router.add_get("/avatars/{uid}/{file}", avatar)
 app.router.add_get("/avatar-decoration-presets/{file}", cdn_file)
 app.router.add_get("/assets/collectibles/{tail:.*}", cdn_file)

@@ -157,8 +157,7 @@ pub async fn send_text_file(token: String, channel: u64, content: String, nonce:
     send_file(token, channel, String::new(), nonce, "message.txt", "text/plain; charset=utf-8", content.into_bytes()).await
 }
 
-/// Sends a message with one file attached, the way Discord's client does
-/// for small uploads (multipart with payload_json).
+/// Sends a message with one file attached.
 pub async fn send_file(
     token: String,
     channel: u64,
@@ -168,16 +167,52 @@ pub async fn send_file(
     mime: &str,
     bytes: Vec<u8>,
 ) -> Result<(), String> {
+    let file = Upload { name: filename.to_owned(), mime: mime.to_owned(), bytes: bytes.into() };
+    send_files(token, channel, content, nonce, vec![file], None).await
+}
+
+/// A file going out with a message.
+#[derive(Debug, Clone)]
+pub struct Upload {
+    pub name: String,
+    pub mime: String,
+    pub bytes: std::sync::Arc<[u8]>,
+}
+
+/// A voice message's length in seconds and its waveform (base64, one byte of
+/// loudness per step), which Discord draws in the message.
+#[derive(Debug, Clone)]
+pub struct VoiceNote {
+    pub seconds: f32,
+    pub waveform: String,
+}
+
+/// Sends a message with files attached, the way Discord's client does for
+/// small uploads (multipart with payload_json). With `voice`, the one file is
+/// sent as a voice message.
+pub async fn send_files(token: String, channel: u64, content: String, nonce: String, files: Vec<Upload>, voice: Option<VoiceNote>) -> Result<(), String> {
     let url = format!("{}/channels/{channel}/messages", api_base());
+    let attachments: Vec<Value> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| match &voice {
+            Some(v) => json!({ "id": i.to_string(), "filename": f.name, "duration_secs": v.seconds, "waveform": v.waveform }),
+            None => json!({ "id": i.to_string(), "filename": f.name }),
+        })
+        .collect();
     let payload = json!({
         "content": content,
         "nonce": nonce,
         "tts": false,
-        "flags": 0,
-        "attachments": [{ "id": "0", "filename": filename }],
+        // 8192: IS_VOICE_MESSAGE.
+        "flags": if voice.is_some() { 8192 } else { 0 },
+        "attachments": attachments,
     });
-    let file = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned()).mime_str(mime).map_err(|e| e.to_string())?;
-    let form = reqwest::multipart::Form::new().text("payload_json", payload.to_string()).part("files[0]", file);
+    let mut form = reqwest::multipart::Form::new().text("payload_json", payload.to_string());
+    for (i, f) in files.into_iter().enumerate() {
+        let part = reqwest::multipart::Part::bytes(f.bytes.to_vec()).file_name(f.name).mime_str(&f.mime).map_err(|e| e.to_string())?;
+        form = form.part(format!("files[{i}]"), part);
+    }
     let resp = authed(client().post(url), &token).multipart(form).send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     if status.is_success() {
@@ -185,6 +220,47 @@ pub async fn send_file(
     } else {
         Err(err_text(status, &resp.text().await.unwrap_or_default()))
     }
+}
+
+/// Saves our status in Discord's settings, so it shows the same on every
+/// device. The live change goes over the gateway; this only makes it stick.
+pub async fn save_status(token: String, status: String) {
+    let url = format!("{}/users/@me/settings", api_base());
+    let _ = authed(client().patch(url), &token).json(&json!({ "status": status })).send().await;
+}
+
+/// Downloads a file, for playing a voice message.
+pub async fn fetch_bytes(url: String) -> Result<Vec<u8>, String> {
+    let resp = client().get(&url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(resp.status().to_string());
+    }
+    Ok(resp.bytes().await.map_err(|e| e.to_string())?.to_vec())
+}
+
+/// The Quests offered to this account.
+pub async fn fetch_quests(token: String) -> Result<Vec<crate::model::Quest>, String> {
+    let url = format!("{}/quests/@me", api_base());
+    let resp = authed(client().get(url), &token).send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(err_text(status, &body));
+    }
+    let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    Ok(crate::model::Quest::list(&v))
+}
+
+/// Accepts a Quest, as the Accept Quest button in Discord does.
+pub async fn enroll_quest(token: String, id: String) -> Result<(), String> {
+    let url = format!("{}/quests/{id}/enroll", api_base());
+    let resp = authed(client().post(url), &token)
+        .json(&json!({ "location": 11, "is_targeted": false, "metadata_raw": null }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if status.is_success() { Ok(()) } else { Err(err_text(status, &resp.text().await.unwrap_or_default())) }
 }
 
 pub async fn ack(token: String, channel: u64, message: u64) {
@@ -316,6 +392,43 @@ pub async fn fetch_face(url: String, side: u32) -> Result<iced::widget::image::H
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// A server picture, cut two ways: a circle, and the rounded square it turns
+/// into when hovered or selected (the renderer can't round images itself).
+pub async fn fetch_guild_icon(url: String, side: u32) -> Result<(iced::widget::image::Handle, iced::widget::image::Handle), String> {
+    let _slot = image_slots().acquire().await.map_err(|e| e.to_string())?;
+    let resp = client().get(&url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(resp.status().to_string());
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+        drop(bytes);
+        let (w, h) = (img.width(), img.height());
+        let s = w.min(h);
+        let img = img.crop_imm((w - s) / 2, (h - s) / 2, s, s).resize_exact(side, side, image::imageops::FilterType::Triangle).into_rgba8();
+        let mut round = img.clone();
+        round_mask(&mut round);
+        let mut square = img;
+        rounded_square_mask(&mut square, side as f32 / 3.0);
+        Ok((iced::widget::image::Handle::from_rgba(side, side, round.into_raw()), iced::widget::image::Handle::from_rgba(side, side, square.into_raw())))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Multiplies alpha by an anti-aliased square with corners of radius `r`.
+pub fn rounded_square_mask(img: &mut image::RgbaImage, r: f32) {
+    let side = img.width() as f32;
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let dx = (r - px).max(px - (side - r)).max(0.0);
+        let dy = (r - py).max(py - (side - r)).max(0.0);
+        let cover = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+        p.0[3] = (p.0[3] as f32 * cover) as u8;
+    }
 }
 
 /// Multiplies alpha by an anti-aliased circle that fills the image.

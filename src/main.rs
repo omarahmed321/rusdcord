@@ -3,6 +3,7 @@
 mod anim;
 mod app;
 mod backdrop;
+mod files;
 mod icons;
 mod gateway;
 mod model;
@@ -11,6 +12,7 @@ mod paste;
 mod qr_login;
 mod rtl_input;
 mod video;
+mod voicemsg;
 mod voice;
 
 // The system allocator measured lighter than mimalloc here (mimalloc's eager

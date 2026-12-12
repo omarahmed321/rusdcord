@@ -15,6 +15,13 @@ A small, fast, native Discord client written in Rust. No browser engine and no E
 - Screen share (Go Live) and watching other people's streams, end-to-end encrypted. You share at your screen's own resolution and refresh rate, picked from the system screen picker on Wayland (PipeWire), the whole desktop on X11, or the primary screen on Windows. Video is H.264 (OpenH264), and a stream you watch is scaled down to the size of its window before it is drawn, which keeps CPU and memory low.
 - Profile pictures, avatar decorations, nameplates and server tags. Paste a copied picture straight into a message.
 - Animated profile pictures and avatar decorations. Like Discord, they play while the pointer is over that person's message or DM; Settings can make them always play (paused when the window isn't focused) or never. They play at 30 fps at most and cost nothing while still. Nameplates stay still.
+- Discord's own layout: server pictures on the left that turn from circles into rounded squares with the name on hover, a user panel at the bottom with your picture, status, mute, deafen and settings, and a full-window User Settings screen (My Account, Appearance, Voice & Audio, Log Out). Esc closes it.
+- Your status: Online, Idle, Do Not Disturb or Invisible, picked from the user panel. It is saved and sent to Discord, so other apps show it too.
+- Microphone and speakers: pick any input and output device on the computer, and input and output volume, in Voice & Audio. A change applies to a running call at once.
+- A call screen like Discord's: a tile for each person, a green outline on whoever talks, mute icons, a LIVE badge and Watch button for screen shares, and round mute, deafen, screen share and red disconnect buttons. In a DM it sits above the messages.
+- The + button in the message box: upload files from the computer (up to 10 files of 10 MB each), or record a voice message, which shows in the chat as a waveform you can play. Files can also be dropped onto the window.
+- Quests: see your Quests with their reward, task, progress and end date, and accept them. Progress itself counts through Discord's own app, which sees the game running.
+- See-through window, on by default on Linux, with an opacity slider. With Hyprland or KDE blur on, the desktop shows behind the app like frosted glass.
 - Automatic reconnect: resumes the session after a dropped connection and replays missed events.
 - Linux (Wayland and X11) and Windows.
 
@@ -98,6 +105,8 @@ Voice calls can be tested the same way with `tools/fake_voice`, a stand-in voice
 
 Screen share uses the same `fake_voice` as a stream server: run a second one with `fake_voice 8768 8769 dave=1 113`, and the fake Discord points Go Live there (`FAKE_STREAM` changes the address). `RUSDCORD_SCREEN_TEST=WxH@FPS` replaces the screen with a moving test picture. `rusdcord --stream-test ENDPOINT SERVER CHANNEL USER SECONDS share|watch [last.ppm]` shares or watches a stream from the command line and prints the frame rate.
 
+The fake server also has a server picture, two Quests (`GET /quests/@me`, accepting one logs `rest_enroll`), logs status changes (`op 3` and `PATCH /users/@me/settings`) and keeps uploaded files, so a voice message you send can be played back. To record without a microphone, point ALSA's default capture at a raw file with the `file` plugin in `~/.asoundrc`.
+
 User 3 in the fake server has an animated profile picture and decoration (`tools/anim_avatar.webp`, `tools/deco_anim.png`); `RUSDCORD_ANIMATE=hover|always|off` overrides the setting.
 
 `cargo test` runs the unit tests (zlib stream, message parsing, text direction).
@@ -127,6 +136,8 @@ rusdcord برنامج ديسكورد خفيف وسريع مكتوب بلغة Rus
 فيه مكالمات صوت في رومات السيرفرات والخاص والجروبات، متشفرة من الطرف للطرف زي ديسكورد بالظبط، ومعاها ميوت وديفن وبتشوف مين بيتكلم بدايرة خضرا حوالين صورته.
 
 وفيه مشاركة شاشة (Go Live) ومشاهدة شاشات الناس، متشفرة برضو، بنفس دقة شاشتك وعدد الهرتز بتاعها.
+
+شكله زي ديسكورد: صور السيرفرات على الشمال، وتحت فيه صورتك وحالتك (أونلاين، Idle، عدم الإزعاج، مخفي) وزراير الميوت والديفن والإعدادات. الإعدادات شاشة كاملة زي ديسكورد، ومنها تختار المايك والسماعة لو عندك أكتر من واحد، وتقدر تبدل بينهم وإنت في الكول. شاشة الكول نفسها زي ديسكورد، وزرار الـ + في خانة الكتابة بيبعت ملفات من الكمبيوتر أو رسالة صوتية. وفيه صفحة للـ Quests.
 
 تقدر تسجل دخول بالـ QR code من موبايل ديسكورد، أو بالإيميل والباسورد (ومعاه كود الحماية)، أو بالتوكن. الرسايل الطويلة أكتر من 2000 حرف تقدر تبعتها كملف `message.txt`.
 

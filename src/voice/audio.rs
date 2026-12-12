@@ -8,7 +8,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -19,6 +19,69 @@ pub const FRAME: usize = 960;
 const PREBUFFER: usize = FRAME * 2;
 /// Drop the oldest audio past this much queued (per channel): 200 ms.
 const MAX_QUEUE: usize = FRAME * 10;
+
+/// The microphone and speakers picked in Voice settings, by cpal device id
+/// ("host:device"); None is the system default. A change reopens the devices
+/// of a call in progress.
+static CHOICE: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+static CHOICE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Input and output volume, as f32 bits (1.0 = as is).
+static IN_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+static OUT_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
+
+pub fn choose_devices(input: Option<String>, output: Option<String>) {
+    let mut c = CHOICE.lock().unwrap_or_else(|e| e.into_inner());
+    if *c != (input.clone(), output.clone()) {
+        *c = (input, output);
+        CHOICE_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn set_volumes(input: f32, output: f32) {
+    IN_GAIN.store(input.to_bits(), Ordering::Relaxed);
+    OUT_GAIN.store(output.to_bits(), Ordering::Relaxed);
+}
+
+fn gain(g: &AtomicU32) -> f32 {
+    f32::from_bits(g.load(Ordering::Relaxed))
+}
+
+/// A microphone or speaker the system offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+}
+
+impl std::fmt::Display for AudioDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)
+    }
+}
+
+/// The microphones and speakers on this computer, by name. Slow on some
+/// systems (it asks the sound server), so call it off the UI thread.
+pub fn devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
+    let host = cpal::default_host();
+    let list = |devs: Option<Vec<cpal::Device>>| {
+        let mut out: Vec<AudioDevice> = Vec::new();
+        for d in devs.unwrap_or_default() {
+            let (Ok(id), Ok(desc)) = (d.id(), d.description()) else { continue };
+            let name = desc.name().to_owned();
+            // ALSA lists the same card many ways; keep the first of each name.
+            if name.is_empty() || out.iter().any(|o| o.name == name) {
+                continue;
+            }
+            out.push(AudioDevice { id: id.to_string(), name });
+        }
+        out
+    };
+    (list(host.input_devices().ok().map(Iterator::collect)), list(host.output_devices().ok().map(Iterator::collect)))
+}
+
+fn chosen(host: &cpal::Host, id: Option<&str>) -> Option<cpal::Device> {
+    host.device_by_id(&id?.parse().ok()?)
+}
 
 /// Captured mono samples, waiting for the sender thread.
 #[derive(Default)]
@@ -178,26 +241,43 @@ pub fn open(capture: Arc<Capture>, mixer: Arc<Mixer>) -> (Devices, Vec<String>) 
 
             if tone {
                 fakes.push(fake_mic(capture.clone(), st.clone()));
-            } else {
-                match input_stream(capture.clone()) {
-                    Ok(s) => streams.push(s),
-                    Err(e) => problems.push(format!("Microphone: {e}")),
-                }
             }
-            if let Some(path) = dump {
+            if let Some(path) = &dump {
                 fakes.push(fake_speaker(mixer.clone(), st.clone(), path.into()));
-            } else {
-                match output_stream(mixer.clone()) {
-                    Ok(s) => streams.push(s),
-                    Err(e) => problems.push(format!("Speakers: {e}")),
+            }
+            let open_real = |streams: &mut Vec<cpal::Stream>, problems: &mut Vec<String>| {
+                if !tone {
+                    match input_stream(capture.clone()) {
+                        Ok(s) => streams.push(s),
+                        Err(e) => problems.push(format!("Microphone: {e}")),
+                    }
                 }
-            }
-            for s in &streams {
-                let _ = s.play();
-            }
+                if dump.is_none() {
+                    match output_stream(mixer.clone()) {
+                        Ok(s) => streams.push(s),
+                        Err(e) => problems.push(format!("Speakers: {e}")),
+                    }
+                }
+                for s in streams.iter() {
+                    let _ = s.play();
+                }
+            };
+            let mut seen = CHOICE_GEN.load(Ordering::Relaxed);
+            open_real(&mut streams, &mut problems);
             let _ = tx.send(problems);
             while !st.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
+                // A different microphone or speaker was picked: reopen them.
+                let now = CHOICE_GEN.load(Ordering::Relaxed);
+                if now != seen {
+                    seen = now;
+                    streams.clear();
+                    let mut problems = Vec::new();
+                    open_real(&mut streams, &mut problems);
+                    for p in problems {
+                        eprintln!("{p}");
+                    }
+                }
             }
             drop(streams);
             for f in fakes {
@@ -222,7 +302,8 @@ fn pick_config(configs: Vec<cpal::SupportedStreamConfigRange>, default: cpal::Su
 
 fn input_stream(capture: Arc<Capture>) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
-    let dev = host.default_input_device().ok_or("no microphone found")?;
+    let want = CHOICE.lock().unwrap_or_else(|e| e.into_inner()).0.clone();
+    let dev = chosen(&host, want.as_deref()).or_else(|| host.default_input_device()).ok_or("no microphone found")?;
     let default = dev.default_input_config().map_err(|e| e.to_string())?;
     let configs = dev.supported_input_configs().map(|c| c.collect()).unwrap_or_default();
     let cfg = pick_config(configs, default);
@@ -251,7 +332,8 @@ where
         move |data, _| {
             // Mono: the first channel (a mic is mono even on a stereo device).
             mono.clear();
-            mono.extend(data.chunks(ch).map(|f| f[0].to_sample::<f32>()));
+            let g = gain(&IN_GAIN);
+            mono.extend(data.chunks(ch).map(|f| f[0].to_sample::<f32>() * g));
             match &mut rs {
                 Some(r) => {
                     out.clear();
@@ -269,7 +351,8 @@ where
 
 fn output_stream(mixer: Arc<Mixer>) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
-    let dev = host.default_output_device().ok_or("no speakers found")?;
+    let want = CHOICE.lock().unwrap_or_else(|e| e.into_inner()).1.clone();
+    let dev = chosen(&host, want.as_deref()).or_else(|| host.default_output_device()).ok_or("no speakers found")?;
     let default = dev.default_output_config().map_err(|e| e.to_string())?;
     let configs = dev.supported_output_configs().map(|c| c.collect()).unwrap_or_default();
     let cfg = pick_config(configs, default);
@@ -316,9 +399,10 @@ where
                     None => ready.extend(mix.iter().copied()),
                 }
             }
+            let g = gain(&OUT_GAIN);
             for f in data.chunks_mut(ch) {
-                let l = ready.pop_front().unwrap_or(0.0);
-                let r = ready.pop_front().unwrap_or(0.0);
+                let l = ready.pop_front().unwrap_or(0.0) * g;
+                let r = ready.pop_front().unwrap_or(0.0) * g;
                 match f.len() {
                     1 => f[0] = T::from_sample((l + r) * 0.5),
                     _ => {
@@ -378,6 +462,61 @@ fn fake_speaker(mixer: Arc<Mixer>, stop: Arc<AtomicBool>, path: std::path::PathB
             std::thread::sleep(Duration::from_millis(5));
         }
     })
+}
+
+
+/// Records from the chosen microphone until `stop` is set, keeping the
+/// loudness of the newest frame in `level` (f32 bits, 0..1). Blocks; run it on
+/// a thread of its own. Gives mono 48 kHz samples.
+pub fn record(stop: &AtomicBool, level: &AtomicU32, max_secs: u32) -> Result<Vec<f32>, String> {
+    let capture = Arc::new(Capture::default());
+    let stream = input_stream(capture.clone())?;
+    stream.play().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut frame = [0.0f32; FRAME];
+    let max = (max_secs as usize) * RATE as usize;
+    let start = std::time::Instant::now();
+    while !stop.load(Ordering::Relaxed) && out.len() < max {
+        if capture.take_frame(&mut frame, Duration::from_millis(100)) {
+            let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
+            level.store((rms * 4.0).min(1.0).to_bits(), Ordering::Relaxed);
+            // A device with no clock of its own can hand over sound faster
+            // than it happens; keep no more than the time that has passed.
+            if out.len() < ((start.elapsed().as_secs_f32() + 0.1) * RATE as f32) as usize {
+                out.extend_from_slice(&frame);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Plays mono 48 kHz samples on the chosen speakers until the end or until
+/// `stop` is set, keeping how many samples have played in `pos`. Blocks.
+pub fn play_mono(samples: &[f32], stop: &AtomicBool, pos: &AtomicU64) -> Result<(), String> {
+    let mixer = Arc::new(Mixer::default());
+    *mixer.volume.lock().unwrap() = 1.0;
+    let stream = output_stream(mixer.clone())?;
+    stream.play().map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    let mut stereo = Vec::with_capacity(FRAME * 2);
+    for (i, chunk) in samples.chunks(FRAME).enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // Stay about 100 ms ahead of the speakers.
+        let due = Duration::from_millis(i as u64 * 20).saturating_sub(Duration::from_millis(100));
+        if let Some(wait) = due.checked_sub(start.elapsed()) {
+            std::thread::sleep(wait);
+        }
+        stereo.clear();
+        stereo.extend(chunk.iter().flat_map(|s| [*s, *s]));
+        mixer.push(0, &stereo);
+        pos.store(((i + 1) * FRAME).saturating_sub(4800) as u64, Ordering::Relaxed);
+    }
+    // Let the last frames drain.
+    std::thread::sleep(Duration::from_millis(250));
+    pos.store(samples.len() as u64, Ordering::Relaxed);
+    Ok(())
 }
 
 #[cfg(test)]

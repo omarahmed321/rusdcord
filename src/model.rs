@@ -54,6 +54,9 @@ pub struct UserRaw {
     pub global_name: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
+    /// Only in READY, for ourselves.
+    #[serde(default)]
+    pub email: Option<String>,
     #[serde(default)]
     pub avatar_decoration_data: Option<DecorationRaw>,
     #[serde(default)]
@@ -270,6 +273,8 @@ impl RoleRaw {
 pub struct GuildProps {
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default, deserialize_with = "opt_snowflake")]
     pub owner_id: Option<u64>,
 }
@@ -282,6 +287,8 @@ pub struct GuildRaw {
     pub name: Option<String>,
     #[serde(default, deserialize_with = "opt_snowflake")]
     pub owner_id: Option<u64>,
+    #[serde(default)]
+    pub icon: Option<String>,
     #[serde(default)]
     pub properties: Option<GuildProps>,
     #[serde(default, deserialize_with = "null_default")]
@@ -412,6 +419,14 @@ pub struct ReadyRaw {
     pub user_guild_settings: Entries<GuildSettingsRaw>,
     #[serde(default, deserialize_with = "null_default")]
     pub merged_members: Vec<Vec<MemberRaw>>,
+    #[serde(default)]
+    pub user_settings: Option<UserSettingsRaw>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct UserSettingsRaw {
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -430,6 +445,11 @@ pub struct AttachmentRaw {
     pub size: u64,
     #[serde(default)]
     pub content_type: Option<String>,
+    /// Set on voice messages.
+    #[serde(default)]
+    pub duration_secs: Option<f32>,
+    #[serde(default)]
+    pub waveform: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -524,6 +544,8 @@ pub struct Attachment {
     pub width: u32,
     pub height: u32,
     pub size: u64,
+    /// A voice message: its length in seconds and loudness steps (0..1).
+    pub voice: Option<(f32, Arc<[f32]>)>,
 }
 
 /// Biggest a picture shows in the chat.
@@ -617,7 +639,8 @@ impl Message {
             let h = a.height.unwrap_or(0);
             let preview = (is_image(&a.filename, a.content_type.as_deref()) && !a.proxy_url.is_empty())
                 .then(|| preview_url(&a.proxy_url, w, h));
-            attachments.push(Attachment { filename: a.filename, url: a.url, preview, width: w, height: h, size: a.size });
+            let voice = a.duration_secs.map(|d| (d, Arc::from(crate::voicemsg::levels(a.waveform.as_deref().unwrap_or_default()))));
+            attachments.push(Attachment { filename: a.filename, url: a.url, preview, width: w, height: h, size: a.size, voice });
         }
         let mut embeds = Vec::new();
         for e in m.embeds.unwrap_or_default() {
@@ -634,6 +657,7 @@ impl Message {
                         width: w,
                         height: h,
                         size: 0,
+                        voice: None,
                     });
                 }
             }
@@ -701,6 +725,8 @@ impl Channel {
 pub struct Guild {
     pub id: u64,
     pub name: String,
+    /// The server picture, 96 px.
+    pub icon: Option<Arc<str>>,
     pub owner_id: u64,
     pub roles: HashMap<u64, u64>,
     pub role_names: HashMap<u64, Arc<str>>,
@@ -729,6 +755,10 @@ pub const CACHED_CHANNELS: usize = 6;
 pub struct Store {
     pub me: u64,
     pub my_name: String,
+    pub my_username: String,
+    pub my_email: Option<String>,
+    /// The status saved in Discord's settings when we connected.
+    pub my_status: Option<String>,
     pub guilds: Vec<Guild>,
     pub channels: HashMap<u64, Channel>,
     pub dms: Vec<u64>,
@@ -745,6 +775,88 @@ pub struct Store {
     pub session_id: String,
     /// (guild id, or 0 for DM calls; user) to where they are in voice.
     pub voice: HashMap<(u64, u64), VoiceState>,
+}
+
+/// A Discord Quest: play or watch something to earn a reward.
+#[derive(Debug, Clone, Default)]
+pub struct Quest {
+    pub id: String,
+    pub name: String,
+    pub game: String,
+    pub publisher: String,
+    pub reward: String,
+    /// What to do, in words, e.g. "Play for 15 minutes".
+    pub task: String,
+    /// Seconds (or whatever the task counts) needed and done so far.
+    pub target: u64,
+    pub progress: u64,
+    pub expires: String,
+    pub enrolled: bool,
+    pub completed: bool,
+    pub claimed: bool,
+    pub image: Option<String>,
+}
+
+impl Quest {
+    /// Reads the answer of GET /quests/@me. Fields Discord doesn't send are left empty.
+    pub fn list(v: &serde_json::Value) -> Vec<Quest> {
+        let items = v["quests"].as_array().or_else(|| v.as_array()).cloned().unwrap_or_default();
+        items.iter().filter_map(Quest::one).collect()
+    }
+
+    fn one(q: &serde_json::Value) -> Option<Quest> {
+        let id = q["id"].as_str()?.to_owned();
+        let c = &q["config"];
+        let m = &c["messages"];
+        let st = &q["user_status"];
+        let tasks = c["task_config"]["tasks"].as_object().or_else(|| c["task_config_v2"]["tasks"].as_object());
+        let (kind, target) = tasks
+            .and_then(|t| t.iter().next())
+            .map(|(k, t)| (k.clone(), t["target"].as_u64().unwrap_or(0)))
+            .unwrap_or_default();
+        let progress = st["progress"]
+            .get(&kind)
+            .and_then(|p| p["value"].as_u64())
+            .or_else(|| st["stream_progress_seconds"].as_u64())
+            .unwrap_or(0);
+        let minutes = target.div_ceil(60);
+        let task = match kind.as_str() {
+            "PLAY_ON_DESKTOP" | "PLAY_ON_XBOX" | "PLAY_ON_PLAYSTATION" => format!("Play for {minutes} minutes"),
+            "STREAM_ON_DESKTOP" => format!("Stream the game to a friend for {minutes} minutes"),
+            "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" => format!("Watch the video ({minutes} min)"),
+            "PLAY_ACTIVITY" => format!("Play the Activity for {minutes} minutes"),
+            "" => String::new(),
+            k => k.to_lowercase().replace('_', " "),
+        };
+        let reward = c["rewards_config"]["rewards"]
+            .as_array()
+            .and_then(|r| r.first())
+            .and_then(|r| r["messages"]["name"].as_str().or(r["messages"]["name_with_article"].as_str()))
+            .unwrap_or("A reward")
+            .to_owned();
+        let image = c["assets"]["hero"].as_str().map(|h| {
+            if h.starts_with("http") {
+                h.to_owned()
+            } else {
+                format!("{}/quests/{id}/{h}", cdn())
+            }
+        });
+        Some(Quest {
+            name: m["quest_name"].as_str().unwrap_or("Quest").to_owned(),
+            game: m["game_title"].as_str().unwrap_or_default().to_owned(),
+            publisher: m["game_publisher"].as_str().unwrap_or_default().to_owned(),
+            reward,
+            task,
+            target,
+            progress: progress.min(target.max(progress)),
+            expires: c["expires_at"].as_str().unwrap_or_default().chars().take(10).collect(),
+            enrolled: st["enrolled_at"].is_string(),
+            completed: st["completed_at"].is_string(),
+            claimed: st["claimed_at"].is_string(),
+            image,
+            id,
+        })
+    }
 }
 
 /// The colour of a member's highest coloured role, or 0.
@@ -780,7 +892,15 @@ fn compute_view(owner: u64, me: u64, guild_id: u64, roles: &HashMap<u64, u64>, m
 
 impl Store {
     pub fn from_ready(r: ReadyRaw) -> Self {
-        let mut s = Store { me: r.user.id, my_name: r.user.display().to_owned(), session_id: r.session_id.clone(), ..Default::default() };
+        let mut s = Store {
+            me: r.user.id,
+            my_name: r.user.display().to_owned(),
+            my_username: r.user.username.clone(),
+            my_email: r.user.email.clone(),
+            my_status: r.user_settings.as_ref().and_then(|u| u.status.clone()),
+            session_id: r.session_id.clone(),
+            ..Default::default()
+        };
         s.learn_user(&r.user);
         for u in &r.users {
             s.learn_user(u);
@@ -822,6 +942,7 @@ impl Store {
         }
         let props = g.properties.unwrap_or_default();
         let name = g.name.or(props.name).unwrap_or_else(|| "?".into());
+        let icon = g.icon.or(props.icon).filter(|h| !h.is_empty()).map(|h| Arc::from(format!("{}/icons/{}/{h}.webp?size=96", cdn(), g.id)));
         let owner = g.owner_id.or(props.owner_id).unwrap_or(0);
         let my_roles = my_roles
             .filter(|r| !r.is_empty())
@@ -871,7 +992,7 @@ impl Store {
                 },
             );
         }
-        let guild = Guild { id: g.id, name, owner_id: owner, roles, role_names, role_colors, member_colors, my_roles, channels: ids, muted };
+        let guild = Guild { id: g.id, name, icon, owner_id: owner, roles, role_names, role_colors, member_colors, my_roles, channels: ids, muted };
         match self.guilds.iter_mut().find(|x| x.id == g.id) {
             Some(x) => *x = guild,
             None => self.guilds.push(guild),

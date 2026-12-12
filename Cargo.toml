@@ -11,7 +11,7 @@ rust-version = "1.88"
 # GUI: iced drawing on the CPU with tiny-skia only. No wgpu means no GPU driver
 # memory, no shader compile at start, and a much smaller binary.
 iced = { version = "0.14", default-features = false, features = ["advanced", "tiny-skia", "x11", "wayland", "tokio", "image-without-codecs", "crisp"] }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "fs"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "__rustls-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # One TLS stack (rustls + ring) shared by the gateway socket and HTTP. ring
@@ -62,9 +62,13 @@ opt-level = 2
 iced_graphics = { path = "vendor/iced_graphics" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "file_chooser"] }
+# Talk to PipeWire directly for sound, so every microphone and speaker shows
+# up by its real name and can be picked in Voice settings.
+cpal = { version = "0.18", default-features = false, features = ["pipewire"] }
 pipewire = "0.10"
 x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false }
 windows-capture = "2"

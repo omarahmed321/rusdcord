@@ -39,6 +39,25 @@ pub fn request_members(guild: u64, users: &[u64]) {
     }
 }
 
+/// Our status: "online", "idle", "dnd" or "invisible". Sent in identify too,
+/// so it holds across reconnects.
+static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn presence() -> Value {
+    let s = STATUS.lock().map(|s| s.clone()).unwrap_or_default();
+    let s = if s.is_empty() { "online".to_owned() } else { s };
+    let since = if s == "idle" { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) } else { 0 };
+    json!({"status": s, "since": since, "activities": [], "afk": false})
+}
+
+/// Changes our status now (op 3) and for the next connection.
+pub fn set_status(status: &str) {
+    if let Ok(mut s) = STATUS.lock() {
+        *s = status.to_owned();
+    }
+    command(json!({"op": 3, "d": presence()}));
+}
+
 /// Joins, moves to or (with no channel) leaves a voice channel or DM call (op 4).
 pub fn voice_state(guild: Option<u64>, channel: Option<u64>, mute: bool, deaf: bool) {
     command(json!({"op": 4, "d": {
@@ -478,7 +497,7 @@ fn identify(token: &str) -> Value {
         "token": token,
         "capabilities": CAPABILITIES,
         "properties": net::properties(),
-        "presence": {"status": "unknown", "since": 0, "activities": [], "afk": false},
+        "presence": presence(),
         "compress": false,
         "client_state": {"guild_versions": {}},
     }})
