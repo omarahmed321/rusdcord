@@ -36,7 +36,7 @@ def snow():
 
 ME = {"id": "2", "username": "omar", "global_name": "عمر", "avatar": "me456"}
 USERS = [
-    {"id": "3", "username": "ahmed", "global_name": "أحمد", "avatar": "abc123",
+    {"id": "3", "username": "ahmed", "global_name": "أحمد", "avatar": "a_abc123",
      "avatar_decoration_data": {"asset": "a_deco1", "sku_id": "1"},
      "collectibles": {"nameplate": {"asset": "nameplates/nameplates/twilight/", "palette": "violet", "label": "", "sku_id": "2"}},
      "primary_guild": {"identity_guild_id": "100", "identity_enabled": True, "tag": "RUST", "badge": "bdg1"}},
@@ -305,7 +305,11 @@ async def mfa(request):
     return web.json_response({"message": "Invalid two-factor code", "code": 60008}, status=400)
 
 async def avatar(request):
-    log("cdn_avatar", user=request.match_info["uid"], q=request.query_string)
+    log("cdn_avatar", user=request.match_info["uid"], file=request.match_info["file"], q=request.query_string)
+    # An "a_" hash is an animated picture; Discord sends the animation only
+    # when asked with animated=true, otherwise the first frame.
+    if request.match_info["file"].startswith("a_") and "animated=true" in request.query_string:
+        return web.Response(body=png("anim_avatar.webp"), content_type="image/webp")
     return web.Response(body=IMG, content_type="image/png")
 
 def png(name):
@@ -315,6 +319,8 @@ def png(name):
 async def cdn_file(request):
     path = request.path
     log("cdn", path=path, q=request.query_string)
+    if "decoration" in path and "/a_" in path and "passthrough=true" in request.query_string:
+        return web.Response(body=png("deco_anim.png"), content_type="image/png")
     name = "deco.png" if "decoration" in path else "plate.png" if "collectibles" in path else "badge.png" if "guild-tag" in path else "defav.png"
     return web.Response(body=png(name), content_type="image/png")
 

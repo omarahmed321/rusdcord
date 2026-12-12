@@ -282,6 +282,19 @@ pub async fn fetch_image(url: String, max_w: u32, max_h: u32) -> Result<iced::wi
     .map_err(|e| e.to_string())?
 }
 
+/// An animated profile picture or decoration, decoded into frames.
+pub async fn fetch_anim(url: String, shape: crate::anim::Shape) -> Result<std::sync::Arc<crate::anim::Anim>, String> {
+    let _slot = image_slots().acquire().await.map_err(|e| e.to_string())?;
+    let resp = client().get(&url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(resp.status().to_string());
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || crate::anim::decode(&bytes, shape).map(std::sync::Arc::new))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// A profile picture: cropped to a centered square, scaled to `side`, and cut
 /// to a circle in the pixels themselves so no renderer clipping is needed.
 pub async fn fetch_face(url: String, side: u32) -> Result<iced::widget::image::Handle, String> {

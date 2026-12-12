@@ -14,6 +14,7 @@ A small, fast, native Discord client written in Rust. No browser engine and no E
 - Voice calls in server voice channels, DMs and group DMs, with Discord's end-to-end encryption (DAVE) and Opus audio. Join or ring with one click, answer or decline incoming calls, mute and deafen, and see who is in each voice channel with a green ring around whoever is talking.
 - Screen share (Go Live) and watching other people's streams, end-to-end encrypted. You share at your screen's own resolution and refresh rate, picked from the system screen picker on Wayland (PipeWire), the whole desktop on X11, or the primary screen on Windows. Video is H.264 (OpenH264), and a stream you watch is scaled down to the size of its window before it is drawn, which keeps CPU and memory low.
 - Profile pictures, avatar decorations, nameplates and server tags. Paste a copied picture straight into a message.
+- Animated profile pictures and avatar decorations. Like Discord, they play while the pointer is over that person's message or DM; Settings can make them always play (paused when the window isn't focused) or never. They play at 30 fps at most and cost nothing while still. Nameplates stay still.
 - Automatic reconnect: resumes the session after a dropped connection and replays missed events.
 - Linux (Wayland and X11) and Windows.
 
@@ -96,6 +97,8 @@ The server also has control endpoints (`/control/post`, `/control/close`, `/cont
 Voice calls can be tested the same way with `tools/fake_voice`, a stand-in voice server (voice gateway, UDP relay and the DAVE end-to-end encryption steps). Build it with `cargo build --release` in that folder, run `fake_voice 8766 8767 dave=1 113`, and the fake Discord sends clients there when they join the "Voice" channel. `RUSDCORD_VOICE_TONE=1` replaces the microphone with a test tone and `RUSDCORD_VOICE_DUMP=out.raw` writes what you'd hear to a file, so it works on machines without sound. `rusdcord --voice-test ENDPOINT SERVER CHANNEL USER SECONDS` joins a call from the command line, without a window.
 
 Screen share uses the same `fake_voice` as a stream server: run a second one with `fake_voice 8768 8769 dave=1 113`, and the fake Discord points Go Live there (`FAKE_STREAM` changes the address). `RUSDCORD_SCREEN_TEST=WxH@FPS` replaces the screen with a moving test picture. `rusdcord --stream-test ENDPOINT SERVER CHANNEL USER SECONDS share|watch [last.ppm]` shares or watches a stream from the command line and prints the frame rate.
+
+User 3 in the fake server has an animated profile picture and decoration (`tools/anim_avatar.webp`, `tools/deco_anim.png`); `RUSDCORD_ANIMATE=hover|always|off` overrides the setting.
 
 `cargo test` runs the unit tests (zlib stream, message parsing, text direction).
 

@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod anim;
 mod app;
 mod backdrop;
 mod icons;

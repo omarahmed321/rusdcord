@@ -57,7 +57,29 @@ const QR_SIDE: f32 = 176.0;
 enum Img {
     Loading,
     Ready(image::Handle, usize),
+    /// An animated picture's frames, kept beside its still first frame.
+    Anim(std::sync::Arc<crate::anim::Anim>),
     Failed,
+}
+
+impl Img {
+    /// Bytes of pixels held.
+    fn weight(&self) -> usize {
+        match self {
+            Img::Ready(_, n) => *n,
+            Img::Anim(a) => a.bytes,
+            _ => 0,
+        }
+    }
+}
+
+/// When animated profile pictures and decorations play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimMode {
+    /// While the pointer is over that person's message or row, like Discord.
+    Hover,
+    Always,
+    Off,
 }
 
 #[derive(Default)]
@@ -73,19 +95,17 @@ impl Images {
     }
 
     fn insert(&mut self, url: String, img: Img) {
-        if let Img::Ready(_, n) = &img {
-            self.bytes += n;
-        }
-        if let Some(Img::Ready(_, n)) = self.map.insert(url.clone(), img) {
-            self.bytes -= n;
+        self.bytes += img.weight();
+        if let Some(old) = self.map.insert(url.clone(), img) {
+            self.bytes -= old.weight();
         }
         self.order.retain(|u| *u != url);
         self.order.push_back(url);
         let mut freed = false;
         while self.bytes > IMAGE_BUDGET {
             let Some(old) = self.order.pop_front() else { break };
-            if let Some(Img::Ready(_, n)) = self.map.remove(&old) {
-                self.bytes -= n;
+            if let Some(img) = self.map.remove(&old) {
+                self.bytes -= img.weight();
                 freed = true;
             }
         }
@@ -102,8 +122,8 @@ impl Images {
         let drop: Vec<String> = self.order.iter().filter(|u| !keep.contains(u.as_str())).cloned().collect();
         let freed = !drop.is_empty();
         for u in drop {
-            if let Some(Img::Ready(_, n)) = self.map.remove(&u) {
-                self.bytes -= n;
+            if let Some(img) = self.map.remove(&u) {
+                self.bytes -= img.weight();
             }
             self.order.retain(|x| *x != u);
         }
@@ -227,6 +247,15 @@ pub struct App {
     settings_open: bool,
     /// The see-through choice saved for the next start.
     see_through_next: bool,
+    anim_mode: AnimMode,
+    /// The person whose message or row the pointer is over.
+    hovered: Option<u64>,
+    focused: bool,
+    /// Animated pictures of people on screen: (user, animated URL).
+    anim_shown: Vec<(u64, String)>,
+    anim_clock: std::time::Instant,
+    /// Milliseconds on the animation clock at the last tick.
+    anim_ms: u64,
     nonce: u64,
     scroll: Id,
     input: Id,
@@ -280,6 +309,12 @@ pub enum Message {
     Backdrop(image::Handle),
     ToggleSettings,
     SetSeeThrough(bool),
+    SetAnimMode(AnimMode),
+    /// The pointer went over (Some) or left (None) a person's message or row.
+    Hover(u64, bool),
+    Focus(bool),
+    AnimTick,
+    AnimLoaded(String, Result<std::sync::Arc<crate::anim::Anim>, String>),
     Sent { channel: u64, nonce: String, result: Result<(), String> },
     ImageLoaded(String, Result<image::Handle, String>),
     FaceLoaded(String, Result<image::Handle, String>),
@@ -318,16 +353,43 @@ pub fn see_through() -> bool {
         if let Some(v) = std::env::var_os("RUSDCORD_SEE_THROUGH") {
             return v == "1";
         }
-        settings_path().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|s| s.lines().any(|l| l.trim() == "see_through=1"))
+        setting("see_through").as_deref() == Some("1")
     })
 }
 
 fn save_see_through(on: bool) {
-    if let Some(p) = settings_path() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(p, if on { "see_through=1\n" } else { "see_through=0\n" });
+    save_setting("see_through", if on { "1" } else { "0" });
+}
+
+/// One `key=value` line of the settings file.
+fn setting(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(settings_path()?).ok()?;
+    text.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('=').map(str::to_owned))
+}
+
+fn save_setting(key: &str, value: &str) {
+    let Some(p) = settings_path() else { return };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let old = std::fs::read_to_string(&p).unwrap_or_default();
+    let mut out: String = old.lines().filter(|l| l.split('=').next() != Some(key)).map(|l| format!("{l}\n")).collect();
+    out.push_str(&format!("{key}={value}\n"));
+    let _ = std::fs::write(p, out);
+}
+
+fn load_anim_mode() -> AnimMode {
+    if let Some(v) = std::env::var_os("RUSDCORD_ANIMATE") {
+        return match v.to_str() {
+            Some("always") => AnimMode::Always,
+            Some("off") => AnimMode::Off,
+            _ => AnimMode::Hover,
+        };
+    }
+    match setting("animate").as_deref() {
+        Some("always") => AnimMode::Always,
+        Some("off") => AnimMode::Off,
+        _ => AnimMode::Hover,
     }
 }
 
@@ -404,6 +466,12 @@ impl App {
             paste_error: None,
             settings_open: false,
             see_through_next: see_through(),
+            anim_mode: load_anim_mode(),
+            hovered: None,
+            focused: true,
+            anim_shown: Vec::new(),
+            anim_clock: std::time::Instant::now(),
+            anim_ms: 0,
             nonce: 0,
             scroll: Id::unique(),
             input: Id::unique(),
@@ -437,11 +505,19 @@ impl App {
                 })
                 .map(Message::Gateway),
                 Subscription::run(|| iced::stream::channel(64, crate::voice::events)).map(Message::Voice),
+                // Animated pictures: a 30 fps clock, only while one plays.
+                if self.animating() {
+                    iced::time::every(std::time::Duration::from_millis(33)).map(|_| Message::AnimTick)
+                } else {
+                    Subscription::none()
+                },
                 iced::event::listen_with(|ev, _, _| match ev {
                     iced::Event::Window(iced::window::Event::Rescaled(f)) => {
                         crate::voice::set_scale_factor(f);
                         None
                     }
+                    iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
+                    iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::Focus(false)),
                     iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Character(c), modifiers, .. })
                         if modifiers.command() && !modifiers.shift() && c.eq_ignore_ascii_case("v") =>
                     {
@@ -820,6 +896,39 @@ impl App {
             Message::SetSeeThrough(on) => {
                 self.see_through_next = on;
                 save_see_through(on);
+            }
+            Message::SetAnimMode(m) => {
+                self.anim_mode = m;
+                save_setting(
+                    "animate",
+                    match m {
+                        AnimMode::Hover => "hover",
+                        AnimMode::Always => "always",
+                        AnimMode::Off => "off",
+                    },
+                );
+                return self.load_faces();
+            }
+            Message::Hover(user, inside) => {
+                if inside {
+                    if self.hovered != Some(user) {
+                        self.hovered = Some(user);
+                        if self.anim_mode == AnimMode::Hover {
+                            return self.load_faces();
+                        }
+                    }
+                } else if self.hovered == Some(user) {
+                    self.hovered = None;
+                }
+            }
+            Message::Focus(on) => self.focused = on,
+            Message::AnimTick => self.anim_ms = self.anim_clock.elapsed().as_millis() as u64,
+            Message::AnimLoaded(url, r) => {
+                let img = match r {
+                    Ok(a) => Img::Anim(a),
+                    Err(_) => Img::Failed,
+                };
+                self.faces.insert(url, img);
             }
             Message::Done => {}
             Message::JoinVoice(channel) => {
@@ -1384,14 +1493,18 @@ impl App {
 
     /// Profile pictures for the people in the open channel and the top of the DM list.
     fn load_faces(&mut self) -> Task<Message> {
+        use crate::anim::Shape;
         let Some(store) = &self.store else { return Task::none() };
         let mut want: Vec<std::sync::Arc<str>> = Vec::new();
         // (url, max width, max height)
         let mut extras: Vec<(std::sync::Arc<str>, u32, u32)> = Vec::new();
-        let wear = |id: u64, plate: bool, extras: &mut Vec<(std::sync::Arc<str>, u32, u32)>| {
+        // Pictures that may be animated: (user, still URL, how to cut it).
+        let mut cands: Vec<(u64, std::sync::Arc<str>, Shape)> = Vec::new();
+        let wear = |id: u64, plate: bool, extras: &mut Vec<(std::sync::Arc<str>, u32, u32)>, cands: &mut Vec<(u64, std::sync::Arc<str>, Shape)>| {
             if let Some(look) = store.looks.get(&id) {
                 if let Some(d) = &look.decoration {
                     extras.push((d.clone(), 96, 96));
+                    cands.push((id, d.clone(), Shape::Fit(96, 96)));
                 }
                 if let Some(b) = &look.badge {
                     extras.push((b.clone(), 32, 32));
@@ -1401,12 +1514,18 @@ impl App {
                 }
             }
         };
+        let face = |id: u64, url: Option<&std::sync::Arc<str>>, want: &mut Vec<std::sync::Arc<str>>, cands: &mut Vec<(u64, std::sync::Arc<str>, Shape)>| {
+            if let Some(u) = url {
+                want.push(u.clone());
+                cands.push((id, u.clone(), Shape::Face(64)));
+            }
+        };
         if let Some(list) = self.channel.and_then(|c| store.messages.get(&c)) {
             let mut seen = HashSet::new();
             for m in list {
-                want.extend(m.avatar.clone());
+                face(m.author_id, m.avatar.as_ref(), &mut want, &mut cands);
                 if seen.insert(m.author_id) {
-                    wear(m.author_id, false, &mut extras);
+                    wear(m.author_id, false, &mut extras, &mut cands);
                 }
             }
         }
@@ -1417,16 +1536,16 @@ impl App {
                 None => *scope == 0,
             };
             if shown || self.voice.as_ref().is_some_and(|v| v.channel == st.channel) {
-                want.extend(store.avatars.get(user).cloned());
+                face(*user, store.avatars.get(user), &mut want, &mut cands);
             }
         }
         for u in self.ringing.values().flatten() {
-            want.extend(store.avatars.get(u).cloned());
+            face(*u, store.avatars.get(u), &mut want, &mut cands);
         }
         if self.guild.is_none() {
             for u in store.dms.iter().take(40).filter_map(|id| store.channels.get(id)?.dm_user) {
-                want.extend(store.avatars.get(&u).cloned());
-                wear(u, true, &mut extras);
+                face(u, store.avatars.get(&u), &mut want, &mut cands);
+                wear(u, true, &mut extras, &mut cands);
             }
         }
         let mut out = Vec::new();
@@ -1446,7 +1565,62 @@ impl App {
             self.faces.map.insert(u.clone(), Img::Loading);
             out.push(Task::perform(net::fetch_image(u.clone(), w, h), move |r| Message::ExtraLoaded(u.clone(), r)));
         }
+        // Animations load only when they would play: for the hovered person,
+        // or everyone on screen with "Always".
+        let mut shown = HashSet::new();
+        self.anim_shown.clear();
+        for (user, url, shape) in cands {
+            let Some(a) = crate::model::animated_url(&url) else { continue };
+            if !shown.insert((user, a.clone())) {
+                continue;
+            }
+            self.anim_shown.push((user, a.clone()));
+            if !self.animates(user) || self.faces.get(&a).is_some() {
+                continue;
+            }
+            self.faces.map.insert(a.clone(), Img::Loading);
+            out.push(Task::perform(net::fetch_anim(a.clone(), shape), move |r| Message::AnimLoaded(a.clone(), r)));
+        }
         Task::batch(out)
+    }
+
+    /// Wraps a message or row so hovering it plays that person's animated
+    /// pictures. Only people who have one get the wrapper, so moving the
+    /// pointer over everyone else costs nothing.
+    fn hover_zone<'a>(&self, user: u64, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+        if self.anim_mode != AnimMode::Hover || !self.anim_shown.iter().any(|(u, _)| *u == user) {
+            return content.into();
+        }
+        mouse_area(content).on_enter(Message::Hover(user, true)).on_exit(Message::Hover(user, false)).into()
+    }
+
+    /// Whether this person's animated pictures play right now.
+    fn animates(&self, user: u64) -> bool {
+        match self.anim_mode {
+            AnimMode::Off => false,
+            AnimMode::Hover => self.hovered == Some(user),
+            AnimMode::Always => self.focused,
+        }
+    }
+
+    /// Whether anything on screen is animating, so the clock should tick.
+    fn animating(&self) -> bool {
+        self.anim_shown.iter().any(|(u, a)| self.animates(*u) && matches!(self.faces.get(a), Some(Img::Anim(_))))
+    }
+
+    /// The picture to draw for `url`: the current frame when it's animated
+    /// and playing, otherwise the still picture.
+    fn picture(&self, user: u64, url: &str) -> Option<image::Handle> {
+        if self.animates(user)
+            && let Some(a) = crate::model::animated_url(url)
+            && let Some(Img::Anim(anim)) = self.faces.get(&a)
+        {
+            return Some(anim.frame(self.anim_ms).clone());
+        }
+        match self.faces.get(url) {
+            Some(Img::Ready(h, _)) => Some(h.clone()),
+            _ => None,
+        }
     }
 
     /// Asks for the roles of message authors we don't know yet, so their
@@ -1728,12 +1902,16 @@ impl App {
             };
             let in_here = self.voice.as_ref().is_some_and(|v| v.channel == c.id);
             let b = button(content).width(Length::Fill).padding(0).style(move |_, s| item_style(selected || in_here, s));
-            col = col.push(if c.is_text() {
+            let b = if c.is_text() {
                 b.on_press(Message::SelectChannel(c.id))
             } else if c.kind == 2 {
                 b.on_press(Message::JoinVoice(c.id))
             } else {
                 b
+            };
+            col = col.push(match c.dm_user {
+                Some(u) => self.hover_zone(u, b),
+                None => b.into(),
             });
             if c.kind == 2 {
                 for (user, st) in store.voice_members(c.id) {
@@ -1778,6 +1956,14 @@ impl App {
                         iced::widget::checkbox(self.see_through_next).label("See-through window").on_toggle(Message::SetSeeThrough).size(16).text_size(13),
                         text("Lets your desktop's blur show behind the app. Works best on Hyprland or KDE with blur on.").size(11).color(FAINT),
                         text(note).size(11).color(Color::from_rgb8(0xf0, 0xb2, 0x32)),
+                        text("Animated pictures").size(13),
+                        row![
+                            choice("On hover", self.anim_mode == AnimMode::Hover, Message::SetAnimMode(AnimMode::Hover)),
+                            choice("Always", self.anim_mode == AnimMode::Always, Message::SetAnimMode(AnimMode::Always)),
+                            choice("Off", self.anim_mode == AnimMode::Off, Message::SetAnimMode(AnimMode::Off)),
+                        ]
+                        .spacing(4),
+                        text("Profile pictures and decorations. On hover plays them like Discord and costs nothing when idle.").size(11).color(FAINT),
                     ]
                     .spacing(6),
                 )
@@ -2088,11 +2274,11 @@ impl App {
         } else {
             self.dressed_face(store, m.author_id, m.avatar.as_deref(), &m.author, 40.0)
         };
-        container(row![Space::new().width(12), left, Space::new().width(10), body.width(Length::Fill), Space::new().width(16)])
+        let row = container(row![Space::new().width(12), left, Space::new().width(10), body.width(Length::Fill), Space::new().width(16)])
             .padding(Padding { top: pad_top as f32, right: 0.0, bottom: 2.0, left: 0.0 })
             .width(Length::Fill)
-            .style(move |_| if mentions_me { bg(MENTION_ROW) } else { container::Style::default() })
-            .into()
+            .style(move |_| if mentions_me { bg(MENTION_ROW) } else { container::Style::default() });
+        self.hover_zone(m.author_id, row)
     }
 }
 
@@ -2106,6 +2292,11 @@ impl Store {
 }
 
 // ---------- small widgets & styles ----------
+
+/// One option of a small segmented choice in Settings.
+fn choice<'a>(label: &'a str, on: bool, msg: Message) -> Element<'a, Message> {
+    button(text(label).size(12)).padding([3, 8]).style(move |_, s| item_style(on, s)).on_press(msg).into()
+}
 
 fn bg(c: Color) -> container::Style {
     container::Style { background: Some(Background::Color(c)), ..Default::default() }
@@ -2192,10 +2383,7 @@ impl App {
     fn dressed_face<'a>(&self, store: &Store, id: u64, url: Option<&str>, name: &str, size: f32) -> Element<'a, Message> {
         let slot = (size * 1.2).round();
         let face = container(self.face(id, url, name, size)).center(slot);
-        let deco = store.looks.get(&id).and_then(|l| l.decoration.as_deref()).and_then(|d| match self.faces.get(d) {
-            Some(Img::Ready(h, _)) => Some(h.clone()),
-            _ => None,
-        });
+        let deco = store.looks.get(&id).and_then(|l| l.decoration.as_deref()).and_then(|d| self.picture(id, d));
         match deco {
             Some(h) => iced::widget::Stack::new().push(face).push(image(h).width(slot).height(slot)).into(),
             None => face.into(),
@@ -2216,8 +2404,8 @@ impl App {
     }
 
     fn face<'a>(&self, id: u64, url: Option<&str>, name: &str, size: f32) -> Element<'a, Message> {
-        if let Some(Img::Ready(h, _)) = url.and_then(|u| self.faces.get(u)) {
-            return image(h.clone()).width(size).height(size).into();
+        if let Some(h) = url.and_then(|u| self.picture(id, u)) {
+            return image(h).width(size).height(size).into();
         }
         face_placeholder(id, name, size)
     }

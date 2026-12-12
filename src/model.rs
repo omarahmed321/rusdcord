@@ -108,6 +108,18 @@ pub fn avatar_url(id: u64, hash: Option<&str>) -> Option<Arc<str>> {
     })
 }
 
+/// The animated version of a profile picture or decoration URL, when the
+/// picture is animated ("a_" hash). The plain URL gives its first frame.
+pub fn animated_url(url: &str) -> Option<String> {
+    if url.contains("/avatars/") && url.contains("/a_") {
+        return Some(format!("{url}&animated=true"));
+    }
+    if url.contains("/avatar-decoration-presets/a_") {
+        return url.strip_suffix("passthrough=false").map(|u| format!("{u}passthrough=true"));
+    }
+    None
+}
+
 /// What someone wears: an avatar decoration, a nameplate and a server tag.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Look {
