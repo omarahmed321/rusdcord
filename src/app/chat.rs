@@ -1,0 +1,558 @@
+//! What you do with messages, the way Discord's chat works: formatting,
+//! spoilers, big emoji, replies, editing, deleting, reactions and the
+//! "is typing…" line.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iced::widget::text::Span;
+use iced::widget::{Space, Stack, button, column, container, image, mouse_area, rich_text, row, span, text, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Task, font};
+
+use super::*;
+use crate::icons::{Icon, Tint};
+use crate::markdown::{self, Block, Line, Run};
+use crate::model::Emoji;
+
+/// The reactions on a message's hover bar: Discord's most used ones.
+const QUICK: [&str; 8] = ["👍", "❤️", "😂", "😮", "😢", "🔥", "🎉", "👀"];
+/// Discord keeps a typing note up for 10 seconds after the last typing event.
+const TYPING_SHOWN: Duration = Duration::from_secs(10);
+/// Discord's own client re-sends "typing" about this often while keys are
+/// pressed: enough to keep the note up for others without a request per key.
+const TYPING_RESEND: Duration = Duration::from_secs(8);
+const CODE_BG: Color = Color::from_rgb8(0x1e, 0x1f, 0x22);
+const SPOILER_SHUT: Color = Color::from_rgb8(0x1e, 0x1f, 0x22);
+const SPOILER_OPEN: Color = Color::from_rgba8(0xff, 0xff, 0xff, 0.08);
+/// A fixed id so the edit box can be focused the moment it appears.
+const EDIT_BOX: Id = Id::new("rusdcord-edit");
+
+#[derive(Default)]
+pub struct Chat {
+    /// The message under the pointer, whose tool bar shows.
+    hover: Option<u64>,
+    /// The message the next one answers, with its author's name for the bar.
+    pub(super) replying: Option<(u64, Arc<str>)>,
+    editing: Option<(u64, String)>,
+    confirm_delete: Option<u64>,
+    picker: Option<u64>,
+    /// Spoilers clicked open: (message, spoiler number).
+    pub(super) revealed: HashSet<(u64, u16)>,
+    /// Per channel, who is typing and since when.
+    pub(super) typing: HashMap<u64, Vec<(u64, Arc<str>, Instant)>>,
+    /// When we last told Discord we're typing, and where.
+    typing_sent: Option<(u64, Instant)>,
+    /// Why the last edit, delete or reaction failed.
+    error: Option<String>,
+}
+
+/// What a click on a piece of message text does.
+#[derive(Debug, Clone)]
+pub enum Tap {
+    Url(String),
+    Spoiler(u64, u16),
+}
+
+#[derive(Debug, Clone)]
+pub enum ChatMsg {
+    /// The pointer entered or left a message: (message, its author, inside).
+    Hover(u64, u64, bool),
+    Reply(u64),
+    CancelReply,
+    Edit(u64),
+    EditText(String),
+    SaveEdit,
+    CancelEdit,
+    AskDelete(u64),
+    CancelDelete,
+    Delete(u64),
+    Picker(u64),
+    React(u64, Emoji),
+    Done(Result<(), String>),
+    Tap(Tap),
+    TypingTick,
+}
+
+impl Chat {
+    /// Whether anyone's typing note may need to expire.
+    pub fn ticking(&self) -> bool {
+        !self.typing.is_empty()
+    }
+
+    /// Escape closes the innermost open thing; false when nothing was open.
+    pub fn escape(&mut self) -> bool {
+        if self.editing.take().is_some() || self.confirm_delete.take().is_some() || self.picker.take().is_some() {
+            return true;
+        }
+        self.replying.take().is_some()
+    }
+
+    /// Someone's message arrived, so their typing note goes, like in Discord.
+    pub fn stopped_typing(&mut self, channel: u64, user: u64) {
+        if let Some(list) = self.typing.get_mut(&channel) {
+            list.retain(|(u, ..)| *u != user);
+            if list.is_empty() {
+                self.typing.remove(&channel);
+            }
+        }
+    }
+
+    /// A deleted message: drop what pointed at it.
+    pub fn forget(&mut self, message: u64) {
+        if self.editing.as_ref().is_some_and(|(id, _)| *id == message) {
+            self.editing = None;
+        }
+        if self.replying.as_ref().is_some_and(|(id, _)| *id == message) {
+            self.replying = None;
+        }
+        self.revealed.retain(|(id, _)| *id != message);
+    }
+
+    /// The message our next one answers; taken when it's sent.
+    pub fn take_reply(&mut self) -> Option<u64> {
+        self.typing_sent = None;
+        self.replying.take().map(|(id, _)| id)
+    }
+}
+
+impl App {
+    pub(super) fn update_chat(&mut self, msg: ChatMsg) -> Task<Message> {
+        if !matches!(msg, ChatMsg::Hover(..) | ChatMsg::TypingTick | ChatMsg::Done(_)) {
+            self.chat.error = None;
+        }
+        let channel = self.channel.unwrap_or(0);
+        match msg {
+            ChatMsg::Hover(id, user, inside) => {
+                if inside {
+                    self.chat.hover = Some(id);
+                } else if self.chat.hover == Some(id) {
+                    self.chat.hover = None;
+                    if self.chat.picker == Some(id) {
+                        self.chat.picker = None;
+                    }
+                }
+                // The same pointer move also plays that person's animated picture.
+                return self.update(Message::Hover(user, inside));
+            }
+            ChatMsg::Reply(id) => {
+                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else { return Task::none() };
+                self.chat.replying = Some((id, m.author.clone()));
+                return operation::focus(self.input.clone());
+            }
+            ChatMsg::CancelReply => self.chat.replying = None,
+            ChatMsg::Edit(id) => {
+                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else { return Task::none() };
+                self.chat.editing = Some((id, m.content.clone()));
+                return operation::focus(EDIT_BOX);
+            }
+            ChatMsg::EditText(s) => {
+                if let Some((_, t)) = &mut self.chat.editing {
+                    *t = s;
+                }
+            }
+            ChatMsg::CancelEdit => self.chat.editing = None,
+            ChatMsg::SaveEdit => {
+                let Some((id, new)) = self.chat.editing.take() else { return Task::none() };
+                let new = new.trim().to_owned();
+                // Like Discord: saving an empty edit asks to delete the message instead.
+                if new.is_empty() {
+                    self.chat.confirm_delete = Some(id);
+                    return Task::none();
+                }
+                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else { return Task::none() };
+                if m.content == new {
+                    return Task::none();
+                }
+                m.content = new.clone();
+                m.edited = true;
+                return Task::batch([
+                    Task::perform(net::edit_message(self.tok(), channel, id, new), |r| Message::Chat(ChatMsg::Done(r))),
+                    operation::focus(self.input.clone()),
+                ]);
+            }
+            ChatMsg::AskDelete(id) => self.chat.confirm_delete = Some(id),
+            ChatMsg::CancelDelete => self.chat.confirm_delete = None,
+            ChatMsg::Delete(id) => {
+                self.chat.confirm_delete = None;
+                if let Some(list) = self.store.as_mut().and_then(|s| s.messages.get_mut(&channel)) {
+                    list.retain(|m| m.id != id);
+                }
+                self.chat.forget(id);
+                return Task::perform(net::delete_message(self.tok(), channel, id), |r| Message::Chat(ChatMsg::Done(r)));
+            }
+            ChatMsg::Picker(id) => self.chat.picker = if self.chat.picker == Some(id) { None } else { Some(id) },
+            ChatMsg::React(id, emoji) => {
+                self.chat.picker = None;
+                let Some(store) = &mut self.store else { return Task::none() };
+                let me = store.me;
+                let Some(m) = store.find_message(channel, id) else { return Task::none() };
+                let add = !m.reactions.iter().any(|r| r.emoji == emoji && r.me);
+                // Shown at once; the gateway's echo of our own reaction is then ignored.
+                store.reaction(channel, id, &emoji, me, add);
+                let load = self.load_images();
+                return Task::batch([load, Task::perform(net::react(self.tok(), channel, id, emoji.api_key(), add), |r| Message::Chat(ChatMsg::Done(r)))]);
+            }
+            ChatMsg::Done(Err(e)) => self.chat.error = Some(e),
+            ChatMsg::Done(Ok(())) => {}
+            ChatMsg::Tap(Tap::Url(u)) => return self.update(Message::Open(u)),
+            ChatMsg::Tap(Tap::Spoiler(id, n)) => {
+                self.chat.revealed.insert((id, n));
+            }
+            ChatMsg::TypingTick => {
+                let now = Instant::now();
+                self.chat.typing.retain(|_, list| {
+                    list.retain(|(_, _, at)| now.duration_since(*at) < TYPING_SHOWN);
+                    !list.is_empty()
+                });
+            }
+        }
+        Task::none()
+    }
+
+    pub(super) fn on_typing(&mut self, channel: u64, user: u64, name: Option<String>) {
+        let Some(store) = &self.store else { return };
+        if user == store.me {
+            return;
+        }
+        let name: Arc<str> = match name.or_else(|| store.users.get(&user).map(|n| n.to_string())) {
+            Some(n) => n.into(),
+            None => "Someone".into(),
+        };
+        let list = self.chat.typing.entry(channel).or_default();
+        list.retain(|(u, ..)| *u != user);
+        list.push((user, name, Instant::now()));
+    }
+
+    /// Tells Discord we're typing in the open channel, at most every few seconds.
+    pub(super) fn typed(&mut self) -> Task<Message> {
+        let Some(channel) = self.channel else { return Task::none() };
+        if self.composer.trim().is_empty() {
+            return Task::none();
+        }
+        if self.chat.typing_sent.is_some_and(|(c, at)| c == channel && at.elapsed() < TYPING_RESEND) {
+            return Task::none();
+        }
+        self.chat.typing_sent = Some((channel, Instant::now()));
+        Task::perform(net::typing(self.tok(), channel), |_| Message::Done)
+    }
+
+    /// Custom emoji pictures the open channel shows: in reactions and in
+    /// messages that are only emoji.
+    pub(super) fn emoji_pictures(&self, list: &std::collections::VecDeque<Msg>, window: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for m in list.iter().rev().take(window) {
+            out.extend(m.reactions.iter().filter_map(|r| r.emoji.picture()));
+            if let Some(big) = model::only_emoji(&m.content) {
+                out.extend(big.into_iter().map(|(_, id)| model::emoji_url(id)));
+            }
+        }
+        out
+    }
+
+    // ---------- views ----------
+
+    /// A message's text: formatted, or the edit box while we edit it.
+    pub(super) fn message_text<'a>(&'a self, store: &'a Store, m: &'a Msg, guild: Option<u64>, content: String) -> Option<Element<'a, Message>> {
+        if let Some((id, draft)) = &self.chat.editing
+            && *id == m.id
+        {
+            return Some(self.edit_box(draft));
+        }
+        if content.is_empty() {
+            return None;
+        }
+        if let Some(big) = model::only_emoji(&content) {
+            return Some(self.big_emoji(big, m.edited));
+        }
+        let base = match m.pending {
+            Some(false) => MUTED,
+            Some(true) => RED,
+            None => TEXT,
+        };
+        // iced 0.14 draws span backgrounds and lines in the wrong place on
+        // right-to-left text, so a message with Arabic in it gets colour only.
+        let rtl = has_rtl(&content);
+        let blocks = if markdown::is_plain(&content) {
+            vec![Block::Text(Line::Normal, vec![Run { text: content, style: 0, spoiler: 0 }])]
+        } else {
+            markdown::parse(&content)
+        };
+        let last = blocks.len().saturating_sub(1);
+        let mut col = column![].spacing(2);
+        for (i, block) in blocks.into_iter().enumerate() {
+            let edited = m.edited && i == last;
+            col = col.push(match block {
+                Block::Code(code) => {
+                    let code = container(text(code).font(Font::MONOSPACE).size(13).color(TEXT).shaping(text::Shaping::Advanced))
+                        .padding(8)
+                        .width(Length::Fill)
+                        .style(|_| container::Style { background: Some(Background::Color(CODE_BG)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() });
+                    if edited { column![code, edited_note()].into() } else { code.into() }
+                }
+                Block::Text(line, runs) => self.text_line(store, m.id, guild, line, runs, base, rtl, edited),
+            });
+        }
+        Some(col.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_line<'a>(&self, store: &Store, id: u64, guild: Option<u64>, line: Line, runs: Vec<Run>, base: Color, rtl: bool, edited: bool) -> Element<'a, Message> {
+        let (size, line_style, color) = match line {
+            Line::Heading(1) => (24.0, markdown::BOLD, base),
+            Line::Heading(2) => (20.0, markdown::BOLD, base),
+            Line::Heading(_) => (17.0, markdown::BOLD, base),
+            Line::Sub => (12.0, 0, FAINT),
+            _ => (15.0, 0, base),
+        };
+        let right = starts_rtl(runs.iter().map(|r| r.text.as_str()));
+        let mut spans: Vec<Span<'a, Tap>> = Vec::new();
+        if line == Line::Bullet {
+            spans.push(span("•  ").color(color));
+        }
+        for run in runs {
+            let style = run.style | line_style;
+            if style & markdown::SPOILER != 0 && !self.chat.revealed.contains(&(id, run.spoiler)) {
+                spans.push(shut_spoiler(&run.text, rtl).link(Tap::Spoiler(id, run.spoiler)));
+                continue;
+            }
+            if style & markdown::CODE != 0 {
+                spans.push(styled(span(run.text).color(color), style, rtl));
+                continue;
+            }
+            for seg in store.resolve_mentions(&run.text, guild) {
+                spans.push(match seg {
+                    Seg::Text(t) => styled(span(t).color(color), style, rtl),
+                    Seg::Mention(t) if rtl => styled(span(t).color(MENTION_FG), style | markdown::BOLD, rtl),
+                    Seg::Mention(t) => styled(span(t).color(MENTION_FG).background(MENTION_BG), style, rtl),
+                    Seg::Link(u) => styled(span(u.clone()).color(LINK).underline(!rtl), style, rtl).link(Tap::Url(u)),
+                });
+            }
+        }
+        if edited {
+            spans.push(span(" (edited)").color(FAINT).size(11));
+        }
+        let rich = rich_text(spans).size(size).on_link_click(|t| Message::Chat(ChatMsg::Tap(t)));
+        // A container, not rich_text's own alignment: that draws past the edge in iced 0.14.
+        let el: Element<'a, Message> = if right { container(rich).align_right(Length::Fill).into() } else { rich.into() };
+        if line == Line::Quote {
+            let bar = container(Space::new()).width(4).height(Length::Fill).style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb8(0x4e, 0x50, 0x58))),
+                border: Border { radius: 2.0.into(), ..Border::default() },
+                ..Default::default()
+            });
+            return row![bar, el].spacing(10).height(Length::Shrink).into();
+        }
+        el
+    }
+
+    /// A message that's only custom emoji shows them big, like in Discord.
+    fn big_emoji<'a>(&self, list: Vec<(String, u64)>, edited: bool) -> Element<'a, Message> {
+        let mut r = row![].spacing(4).align_y(Alignment::End);
+        for (name, id) in list {
+            r = r.push(self.emoji_image(&name, Some(id), 48.0));
+        }
+        if edited {
+            r = r.push(edited_note());
+        }
+        r.into()
+    }
+
+    fn emoji_image<'a>(&self, name: &str, id: Option<u64>, side: f32) -> Element<'a, Message> {
+        match id.map(model::emoji_url).and_then(|u| match self.images.get(&u) {
+            Some(Img::Ready(h, _)) => Some(h.clone()),
+            _ => None,
+        }) {
+            Some(h) => image(h).width(side).height(side).into(),
+            None if id.is_some() => text(format!(":{name}:")).size(side * 0.4).color(MUTED).shaping(text::Shaping::Advanced).into(),
+            None => text(name.to_owned()).size(side * 0.8).shaping(text::Shaping::Advanced).into(),
+        }
+    }
+
+    fn edit_box<'a>(&'a self, draft: &'a str) -> Element<'a, Message> {
+        let rtl = starts_rtl([draft]);
+        let input = text_input("Edit message", draft)
+            .id(EDIT_BOX)
+            .on_input(|s| Message::Chat(ChatMsg::EditText(s)))
+            .on_submit(Message::Chat(ChatMsg::SaveEdit))
+            .padding(10)
+            .size(15)
+            .align_x(if rtl { iced::alignment::Horizontal::Right } else { iced::alignment::Horizontal::Left })
+            .style(input_style);
+        let hint = row![
+            text("escape to ").size(12).color(FAINT),
+            link_button("cancel", Message::Chat(ChatMsg::CancelEdit)),
+            text(" • enter to ").size(12).color(FAINT),
+            link_button("save", Message::Chat(ChatMsg::SaveEdit)),
+        ]
+        .align_y(Alignment::Center);
+        column![crate::rtl_input::rtl_keys(input, rtl), hint].spacing(4).into()
+    }
+
+    /// The row of reaction pills under a message.
+    pub(super) fn reactions<'a>(&self, m: &Msg) -> Option<Element<'a, Message>> {
+        if m.reactions.is_empty() {
+            return None;
+        }
+        let mut r = row![].spacing(4);
+        for re in &m.reactions {
+            let me = re.me;
+            let pill = row![self.emoji_image(&re.emoji.name, re.emoji.id, 18.0), text(re.count.to_string()).size(13).color(if me { MENTION_FG } else { MUTED })]
+                .spacing(5)
+                .align_y(Alignment::Center);
+            r = r.push(
+                button(pill)
+                    .padding([2, 7])
+                    .style(move |_, s| button::Style {
+                        background: Some(Background::Color(match (me, s) {
+                            (true, _) => Color::from_rgba8(0x58, 0x65, 0xf2, 0.15),
+                            (false, button::Status::Hovered) => HOVER,
+                            _ => BG_SIDE,
+                        })),
+                        border: Border { color: if me { ACCENT } else { Color::TRANSPARENT }, width: 1.0, radius: 8.0.into() },
+                        ..Default::default()
+                    })
+                    .on_press(Message::Chat(ChatMsg::React(m.id, re.emoji.clone()))),
+            );
+        }
+        Some(r.wrap().vertical_spacing(4).into())
+    }
+
+    /// A message row with its hover tool bar: react, reply, and edit or delete
+    /// for our own. The bar sits over the row's top right corner, as in Discord.
+    pub(super) fn with_tools<'a>(&'a self, store: &Store, m: &Msg, row: Element<'a, Message>) -> Element<'a, Message> {
+        let id = m.id;
+        let open = id != 0 && (self.chat.hover == Some(id) || self.chat.picker == Some(id) || self.chat.confirm_delete == Some(id));
+        let bar: Element<'a, Message> = if !open || self.chat.editing.as_ref().is_some_and(|(e, _)| *e == id) {
+            Space::new().into()
+        } else if self.chat.confirm_delete == Some(id) {
+            tool_bar(
+                row![
+                    text("Delete this message?").size(13).color(TEXT),
+                    button(text("Delete").size(13)).padding([4, 10]).style(|_, s| call_style(RED, s)).on_press(Message::Chat(ChatMsg::Delete(id))),
+                    button(text("Cancel").size(13)).padding([4, 10]).style(|_, s| item_style(false, s)).on_press(Message::Chat(ChatMsg::CancelDelete)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+        } else if self.chat.picker == Some(id) {
+            let mut r = row![].spacing(2);
+            for e in QUICK {
+                r = r.push(button(text(e).size(18).shaping(text::Shaping::Advanced)).padding([2, 5]).style(|_, s| item_style(false, s)).on_press(Message::Chat(ChatMsg::React(id, Emoji::unicode(e)))));
+            }
+            tool_bar(r)
+        } else {
+            let mut r = row![tool(Icon::Smile, "tool-react", ChatMsg::Picker(id)), tool(Icon::Reply, "tool-reply", ChatMsg::Reply(id))].spacing(2);
+            // 19 is a reply; other kinds are system messages, which can't be edited.
+            if m.author_id == store.me && matches!(m.kind, 0 | 19) {
+                r = r.push(tool(Icon::Pencil, "tool-edit", ChatMsg::Edit(id))).push(tool(Icon::Trash, "tool-delete", ChatMsg::AskDelete(id)));
+            }
+            tool_bar(r)
+        };
+        let over = container(bar).align_right(Length::Fill).padding(Padding { top: 2.0, right: 16.0, bottom: 0.0, left: 0.0 });
+        let highlight = open && self.chat.editing.is_none();
+        let base = container(row).style(move |_| if highlight { bg(Color::from_rgba8(0, 0, 0, 0.08)) } else { container::Style::default() });
+        mouse_area(Stack::new().push(base).push(over))
+            .on_enter(Message::Chat(ChatMsg::Hover(id, m.author_id, true)))
+            .on_exit(Message::Chat(ChatMsg::Hover(id, m.author_id, false)))
+            .into()
+    }
+
+    /// "Replying to X" above the composer.
+    pub(super) fn reply_bar<'a>(&self) -> Option<Element<'a, Message>> {
+        let (_, name) = self.chat.replying.as_ref()?;
+        Some(
+            container(
+                row![
+                    text("Replying to ").size(13).color(MUTED),
+                    text(name.to_string()).size(13).font(BOLD).color(TEXT).shaping(text::Shaping::Advanced),
+                    Space::new().width(Length::Fill),
+                    button(text("✕").size(13).color(MUTED)).padding([0, 6]).style(|_, s| item_style(false, s)).on_press(Message::Chat(ChatMsg::CancelReply)),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() })
+            .into(),
+        )
+    }
+
+    /// The small line under the composer: who is typing, or why an action failed.
+    /// It always takes its height so the messages don't jump when it fills.
+    pub(super) fn under_composer<'a>(&self, channel: u64) -> Element<'a, Message> {
+        let line = if let Some(e) = &self.chat.error {
+            text(format!("Couldn't do that: {e}")).color(RED)
+        } else {
+            let names: Vec<&str> = self.chat.typing.get(&channel).map(|l| l.iter().map(|(_, n, _)| &**n).collect()).unwrap_or_default();
+            text(match names.as_slice() {
+                [] => String::new(),
+                [a] => format!("{a} is typing…"),
+                [a, b] => format!("{a} and {b} are typing…"),
+                [a, b, c] => format!("{a}, {b} and {c} are typing…"),
+                _ => "Several people are typing…".into(),
+            })
+            .color(MUTED)
+        };
+        container(line.size(12).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)).height(18).padding(Padding { top: 2.0, right: 0.0, bottom: 0.0, left: 4.0 }).into()
+    }
+}
+
+/// Bold, italic, code, underline and strike for one piece of text. Lines and
+/// backgrounds are left off right-to-left text, which iced draws them wrong on.
+fn styled<'a>(s: Span<'a, Tap>, style: u8, rtl: bool) -> Span<'a, Tap> {
+    let s = if style & markdown::CODE != 0 {
+        let s = s.font(Font::MONOSPACE);
+        if rtl { s } else { s.background(CODE_BG).padding([0, 2]) }
+    } else if style & (markdown::BOLD | markdown::ITALIC) != 0 {
+        s.font(Font {
+            weight: if style & markdown::BOLD != 0 { font::Weight::Bold } else { font::Weight::Normal },
+            style: if style & markdown::ITALIC != 0 { font::Style::Italic } else { font::Style::Normal },
+            ..Font::with_name("Noto Sans")
+        })
+    } else {
+        s
+    };
+    if rtl {
+        return s;
+    }
+    let s = if style & markdown::SPOILER != 0 { s.background(SPOILER_OPEN) } else { s };
+    s.underline(style & markdown::UNDERLINE != 0).strikethrough(style & markdown::STRIKE != 0)
+}
+
+/// A closed spoiler: a dark block over the text, or on right-to-left lines
+/// (where backgrounds draw in the wrong place) the text swapped for shading.
+fn shut_spoiler<'a>(t: &str, rtl: bool) -> Span<'a, Tap> {
+    if rtl {
+        span("▒".repeat(t.chars().count().clamp(1, 24))).color(FAINT)
+    } else {
+        span(t.to_owned()).color(SPOILER_SHUT).background(SPOILER_SHUT)
+    }
+}
+
+fn edited_note<'a>() -> Element<'a, Message> {
+    text("(edited)").size(11).color(FAINT).into()
+}
+
+fn link_button<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
+    button(text(label).size(12).color(LINK)).padding(0).style(|_, _| button::Style::default()).on_press(msg).into()
+}
+
+/// `id` names the button for the end-to-end tests; only one bar shows at a time.
+fn tool<'a>(icon: Icon, id: &'static str, msg: ChatMsg) -> Element<'a, Message> {
+    button(container(image(crate::icons::get(icon, Tint::Light)).width(18).height(18)).center(28).id(id))
+        .padding(0)
+        .style(|_, s| item_style(false, s))
+        .on_press(Message::Chat(msg))
+        .into()
+}
+
+fn tool_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .padding(3)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_SIDE)),
+            border: Border { color: Color::from_rgba8(0, 0, 0, 0.35), width: 1.0, radius: 6.0.into() },
+            ..Default::default()
+        })
+        .into()
+}

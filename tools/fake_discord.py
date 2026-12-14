@@ -81,6 +81,16 @@ history["111"] += [
 for i in range(60):
     history["112"].append(msg("112", S, f"older english message number {i}"))
 history["200"] += [msg("200", A, "إزيك يا عمر؟")]
+# Formatting, reactions, big emoji and a reply, for the chat view.
+_fmt = msg("112", A, "**bold** *italic* __under__ ~~strike~~ `code` ||secret|| and **عربي غامق**",
+           reactions=[{"count": 2, "me": True, "emoji": {"id": None, "name": "👍"}},
+                      {"count": 1, "me": False, "emoji": {"id": "777", "name": "party", "animated": False}}])
+history["112"] += [
+    _fmt,
+    msg("112", S, "# Heading\n> quoted line\n- a point\n-# small print\n```rust\nfn main() {}\n```"),
+    msg("112", A, "<:party:777> <:party:777>"),
+    msg("112", S, "Replying to that", referenced_message=_fmt, message_reference={"message_id": _fmt["id"], "channel_id": "112"}),
+]
 for ch, lst in history.items():
     for c in GUILD["channels"]:
         if c["id"] == ch:
@@ -250,7 +260,13 @@ async def post_message(request):
     content = body.get("content", "")
     if len(content) > 2000:
         return web.json_response({"message": "Invalid Form Body", "code": 50035}, status=400)
-    m = msg(ch, ME, content, nonce=body.get("nonce"))
+    extra = {}
+    ref = (body.get("message_reference") or {}).get("message_id")
+    if ref:
+        target = find(ch, ref)
+        if target:
+            extra = {"referenced_message": target, "message_reference": body["message_reference"], "type": 19}
+    m = msg(ch, ME, content, nonce=body.get("nonce"), **extra)
     history.setdefault(ch, []).append(m)
     await asyncio.sleep(0.3)
     await dispatch_all("MESSAGE_CREATE", m)
@@ -291,6 +307,63 @@ async def post_any_message(request):
     if request.content_type.startswith("multipart/"):
         return await post_message_multipart(request)
     return await post_message(request)
+
+def find(ch, mid):
+    return next((m for m in history.get(ch, []) if m["id"] == mid), None)
+
+async def edit_message(request):
+    auth(request)
+    ch, mid = request.match_info["ch"], request.match_info["mid"]
+    body = await request.json()
+    log("rest_edit", path=request.path, body=body)
+    m = find(ch, mid)
+    if not m or m["author"]["id"] != ME["id"]:
+        return web.json_response({"message": "Cannot edit a message authored by another user", "code": 50005}, status=403)
+    m["content"] = body.get("content", m["content"])
+    m["edited_timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+    await dispatch_all("MESSAGE_UPDATE", m)
+    return web.json_response(m)
+
+async def delete_message(request):
+    auth(request)
+    ch, mid = request.match_info["ch"], request.match_info["mid"]
+    log("rest_delete", path=request.path)
+    m = find(ch, mid)
+    if not m:
+        return web.json_response({"message": "Unknown Message", "code": 10008}, status=404)
+    history[ch].remove(m)
+    await dispatch_all("MESSAGE_DELETE", {"id": mid, "channel_id": ch})
+    return web.Response(status=204)
+
+async def reaction(request):
+    auth(request)
+    ch, mid, raw = request.match_info["ch"], request.match_info["mid"], request.match_info["emoji"]
+    add = request.method == "PUT"
+    log("rest_reaction", path=request.path, emoji=raw, add=add)
+    name, _, eid = raw.partition(":")
+    emoji = {"id": eid or None, "name": name}
+    m = find(ch, mid)
+    if not m:
+        return web.json_response({"message": "Unknown Message", "code": 10008}, status=404)
+    rs = m.setdefault("reactions", [])
+    r = next((r for r in rs if (r["emoji"].get("id") or r["emoji"]["name"]) == (eid or name)), None)
+    if add and not (r and r["me"]):
+        if r:
+            r["count"] += 1; r["me"] = True
+        else:
+            rs.append({"count": 1, "me": True, "emoji": emoji})
+    elif not add and r and r["me"]:
+        r["count"] -= 1; r["me"] = False
+        if r["count"] == 0:
+            rs.remove(r)
+    await dispatch_all("MESSAGE_REACTION_ADD" if add else "MESSAGE_REACTION_REMOVE",
+                       {"user_id": ME["id"], "channel_id": ch, "message_id": mid, "emoji": emoji})
+    return web.Response(status=204)
+
+async def typing(request):
+    auth(request)
+    log("rest_typing", path=request.path)
+    return web.Response(status=204)
 
 async def ack(request):
     auth(request)
@@ -513,6 +586,11 @@ app.router.add_get("/resume/", gateway)
 app.router.add_get("/api/v9/channels/{ch}/messages", get_messages)
 app.router.add_post("/api/v9/channels/{ch}/messages", post_any_message)
 app.router.add_post("/api/v9/channels/{ch}/messages/{mid}/ack", ack)
+app.router.add_patch("/api/v9/channels/{ch}/messages/{mid}", edit_message)
+app.router.add_delete("/api/v9/channels/{ch}/messages/{mid}", delete_message)
+app.router.add_put("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}/@me", reaction)
+app.router.add_delete("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}/@me", reaction)
+app.router.add_post("/api/v9/channels/{ch}/typing", typing)
 app.router.add_post("/api/v9/auth/login", login)
 app.router.add_post("/api/v9/auth/mfa/totp", mfa)
 app.router.add_get("/img/{name}", img)
@@ -527,6 +605,7 @@ app.router.add_get("/avatar-decoration-presets/{file}", cdn_file)
 app.router.add_get("/assets/collectibles/{tail:.*}", cdn_file)
 app.router.add_get("/guild-tag-badges/{g}/{file}", cdn_file)
 app.router.add_get("/embed/avatars/{file}", cdn_file)
+app.router.add_get("/emojis/{file}", cdn_file)
 app.router.add_post("/control/post", c_post)
 app.router.add_post("/control/dispatch", c_dispatch)
 app.router.add_post("/api/v9/channels/{ch}/call/ring", call_ring)

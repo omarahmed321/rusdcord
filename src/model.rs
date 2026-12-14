@@ -347,6 +347,14 @@ pub struct MemberRaw {
     pub user: Option<UserRaw>,
     #[serde(default, deserialize_with = "snowflakes")]
     pub roles: Vec<u64>,
+    #[serde(default)]
+    pub nick: Option<String>,
+}
+
+impl MemberRaw {
+    pub fn display_name(&self) -> Option<String> {
+        self.nick.clone().filter(|n| !n.is_empty()).or_else(|| self.user.as_ref().map(|u| u.display().to_owned()))
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -531,9 +539,93 @@ pub struct MessageRaw {
     pub nonce: Option<String>,
     #[serde(rename = "type", default)]
     pub kind: u8,
+    #[serde(default)]
+    pub reactions: Vec<ReactionRaw>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct EmojiRaw {
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ReactionRaw {
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub me: bool,
+    pub emoji: EmojiRaw,
 }
 
 // ---------- in-memory model ----------
+
+/// A unicode emoji, or a server's own emoji with its picture id.
+#[derive(Debug, Clone)]
+pub struct Emoji {
+    pub name: String,
+    pub id: Option<u64>,
+}
+
+/// Server emoji are the same emoji by id alone: their name can change.
+impl PartialEq for Emoji {
+    fn eq(&self, o: &Self) -> bool {
+        match (self.id, o.id) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => self.name == o.name,
+            _ => false,
+        }
+    }
+}
+
+impl Emoji {
+    pub fn from_raw(e: EmojiRaw) -> Self {
+        Emoji { name: e.name.unwrap_or_default(), id: e.id }
+    }
+
+    pub fn unicode(s: &str) -> Self {
+        Emoji { name: s.to_owned(), id: None }
+    }
+
+    /// How the reactions API names it.
+    pub fn api_key(&self) -> String {
+        match self.id {
+            Some(id) => format!("{}:{id}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    pub fn picture(&self) -> Option<String> {
+        self.id.map(emoji_url)
+    }
+}
+
+/// Always the still WebP, also for animated emoji: decoding every frame of
+/// every emoji on screen would cost far more memory than it's worth.
+pub fn emoji_url(id: u64) -> String {
+    format!("{}/emojis/{id}.webp?size=48", cdn())
+}
+
+/// Discord shows a message that is only custom emoji (27 at most) with big emoji.
+pub fn only_emoji(text: &str) -> Option<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    for word in text.split_whitespace() {
+        let inner = word.strip_prefix('<')?.strip_suffix('>')?;
+        let inner = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':'))?;
+        let (name, id) = inner.split_once(':')?;
+        out.push((name.to_owned(), id.parse().ok()?));
+    }
+    (!out.is_empty() && out.len() <= 27).then_some(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct Reaction {
+    pub emoji: Emoji,
+    pub count: u32,
+    pub me: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct Attachment {
@@ -605,6 +697,7 @@ pub struct Message {
     /// Handed to the store on arrival, then None.
     pub look: Option<Look>,
     pub member_roles: Option<Vec<u64>>,
+    pub reactions: Vec<Reaction>,
 }
 
 pub fn local_time(ts: &str) -> String {
@@ -670,7 +763,7 @@ impl Message {
             let a = r.author.unwrap_or_default();
             Reply {
                 author: a.display().to_owned().into(),
-                snippet: r.content.unwrap_or_default().chars().take(80).collect(),
+                snippet: crate::markdown::plain(&r.content.unwrap_or_default()).chars().take(80).collect(),
             }
         });
         Message {
@@ -693,6 +786,7 @@ impl Message {
             pending: None,
             look: Some(author.look()),
             member_roles,
+            reactions: m.reactions.into_iter().map(|r| Reaction { emoji: Emoji::from_raw(r.emoji), count: r.count, me: r.me }).collect(),
         }
     }
 }
@@ -1137,6 +1231,30 @@ impl Store {
             .is_some_and(|g| m.mention_roles.iter().any(|r| g.my_roles.contains(r)))
     }
 
+    /// Title and text of a desktop notification for a new message, the way
+    /// Discord words them: the sender, and where it was sent in a server.
+    pub fn notification(&self, m: &Message) -> (String, String) {
+        let place = self.channels.get(&m.channel_id).and_then(|c| Some((c, self.guilds.iter().find(|g| Some(g.id) == c.guild)?)));
+        let title = match place {
+            Some((c, g)) => format!("{} (#{}, {})", m.author, c.name, g.name),
+            None => m.author.to_string(),
+        };
+        let guild = place.map(|(_, g)| g.id);
+        let text: String = self
+            .resolve_mentions(&crate::markdown::plain(&m.content), guild)
+            .into_iter()
+            .map(|s| match s {
+                Seg::Text(t) | Seg::Mention(t) | Seg::Link(t) => t,
+            })
+            .collect();
+        let body = match (text.trim(), m.attachments.first()) {
+            ("", Some(a)) if a.voice.is_some() => "Sent a voice message".to_owned(),
+            ("", Some(a)) => format!("Sent {}", a.filename),
+            (t, _) => t.chars().take(200).collect(),
+        };
+        (title, body)
+    }
+
     pub fn is_unread(&self, c: &Channel) -> bool {
         if !c.is_text() || !c.visible || c.last_message_id == 0 {
             return false;
@@ -1287,6 +1405,40 @@ impl Store {
         }
     }
 
+    pub fn find_message(&mut self, channel: u64, id: u64) -> Option<&mut Message> {
+        self.messages.get_mut(&channel)?.iter_mut().find(|m| m.id == id)
+    }
+
+    /// Counts a reaction in or out. Our own reactions are shown the moment we
+    /// click, so the gateway's echo of them must not count twice.
+    pub fn reaction(&mut self, channel: u64, message: u64, emoji: &Emoji, user: u64, add: bool) {
+        let mine = user == self.me;
+        let Some(m) = self.find_message(channel, message) else { return };
+        match m.reactions.iter().position(|r| r.emoji == *emoji) {
+            Some(i) => {
+                let r = &mut m.reactions[i];
+                if mine {
+                    if r.me == add {
+                        return;
+                    }
+                    r.me = add;
+                }
+                r.count = if add { r.count + 1 } else { r.count.saturating_sub(1) };
+                if r.count == 0 {
+                    m.reactions.remove(i);
+                }
+            }
+            None if add => m.reactions.push(Reaction { emoji: emoji.clone(), count: 1, me: mine }),
+            None => {}
+        }
+    }
+
+    pub fn clear_reactions(&mut self, channel: u64, message: u64, emoji: Option<&Emoji>) {
+        if let Some(m) = self.find_message(channel, message) {
+            m.reactions.retain(|r| emoji.is_some_and(|e| r.emoji != *e));
+        }
+    }
+
     pub fn resolve_mentions(&self, text: &str, guild: Option<u64>) -> Vec<Seg> {
         segment(text, |kind, id| match kind {
             '@' => self.users.get(&id).map(|n| format!("@{n}")).unwrap_or_else(|| "@user".into()),
@@ -1384,6 +1536,13 @@ mod tests {
                 Seg::Text(" :wave:!".into()),
             ]
         );
+    }
+
+    #[test]
+    fn emoji_only_messages() {
+        assert_eq!(only_emoji("<:wave:1> <a:dance:2>"), Some(vec![("wave".into(), 1), ("dance".into(), 2)]));
+        assert_eq!(only_emoji("hi <:wave:1>"), None);
+        assert_eq!(only_emoji(""), None);
     }
 
     #[test]

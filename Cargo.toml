@@ -8,6 +8,7 @@ publish = false
 rust-version = "1.88"
 
 [dependencies]
+bytes = "1"
 # GUI: iced drawing on the CPU with tiny-skia only. No wgpu means no GPU driver
 # memory, no shader compile at start, and a much smaller binary.
 iced = { version = "0.14", default-features = false, features = ["advanced", "tiny-skia", "x11", "wayland", "tokio", "image-without-codecs", "crisp"] }
@@ -72,3 +73,10 @@ x11rb = { version = "0.13", features = ["randr"] }
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
 windows-capture = "2"
+# Notifications as Windows toasts.
+tauri-winrt-notification = "0.8"
+
+[dev-dependencies]
+# The end-to-end tests run the app's own update loop and click its real widgets.
+iced_runtime = "0.14"
+iced_test = "0.14"

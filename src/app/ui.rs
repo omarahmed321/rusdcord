@@ -70,6 +70,8 @@ pub struct Ui {
     pub quests_open: bool,
     quest_note: Option<String>,
     reveal_email: bool,
+    /// Desktop notifications for DMs and mentions.
+    pub notify: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +108,7 @@ pub enum UiMsg {
     Enrolled(Result<(), String>),
     Escape,
     RevealEmail,
+    Notify(bool),
 }
 
 /// The default microphone or speakers, as the first choice in the lists.
@@ -144,6 +147,7 @@ impl Ui {
             upload_error: None,
             recording: None,
             playing: None,
+            notify: setting("notify").as_deref() != Some("0"),
             quests: None,
             quests_open: false,
             quest_note: None,
@@ -426,28 +430,10 @@ impl App {
                     self.ui.upload_error = Some("Couldn't encode the voice message.".into());
                     return Task::none();
                 };
-                let nonce = self.next_nonce();
                 let note = VoiceNote { seconds: enc.seconds, waveform: enc.waveform.clone() };
-                let attachment = model::Attachment {
-                    filename: "voice-message.ogg".into(),
-                    url: String::new(),
-                    preview: None,
-                    width: 0,
-                    height: 0,
-                    size: enc.ogg.len() as u64,
-                    voice: Some((enc.seconds, Arc::from(crate::voicemsg::levels(&enc.waveform)))),
-                };
-                self.push_pending(channel, String::new(), vec![attachment], &nonce);
+                let levels: Arc<[f32]> = Arc::from(crate::voicemsg::levels(&enc.waveform));
                 let file = Upload { name: "voice-message.ogg".into(), mime: "audio/ogg".into(), bytes: enc.ogg.into() };
-                let n2 = nonce.clone();
-                return Task::batch([
-                    Task::perform(net::send_files(self.tok(), channel, String::new(), nonce, vec![file], Some(note)), move |r| Message::Sent {
-                        channel,
-                        nonce: n2.clone(),
-                        result: r,
-                    }),
-                    operation::snap_to_end(self.scroll.clone()),
-                ]);
+                return self.send_out(net::Outgoing { channel, files: vec![file], voice: Some(note), ..Default::default() }, Some((enc.seconds, levels)));
             }
             UiMsg::Play(url) => {
                 let same = self.ui.playing.as_ref().is_some_and(|p| p.url == url);
@@ -523,6 +509,9 @@ impl App {
                 return Task::perform(net::fetch_quests(self.tok()), |r| Message::Ui(UiMsg::QuestsLoaded(r)));
             }
             UiMsg::Escape => {
+                if self.chat.escape() {
+                    return Task::none();
+                }
                 if self.ui.status_menu || self.ui.plus_menu {
                     self.ui.status_menu = false;
                     self.ui.plus_menu = false;
@@ -533,6 +522,10 @@ impl App {
                 }
             }
             UiMsg::RevealEmail => self.ui.reveal_email = !self.ui.reveal_email,
+            UiMsg::Notify(on) => {
+                self.ui.notify = on;
+                save_setting("notify", if on { "1" } else { "0" });
+            }
         }
         Task::none()
     }
@@ -915,6 +908,12 @@ impl App {
                 ]
                 .spacing(6),
                 text("Profile pictures and decorations. On hover plays them like Discord and costs nothing when idle.").size(13).color(FAINT),
+            ]
+            .spacing(8),
+            column![
+                label("NOTIFICATIONS"),
+                iced::widget::checkbox(self.ui.notify).label("Desktop notifications").on_toggle(|on| Message::Ui(UiMsg::Notify(on))).size(18).text_size(15),
+                text("For direct messages and mentions, while you're looking at another chat or another window. Off while you're on Do Not Disturb.").size(13).color(FAINT),
             ]
             .spacing(8),
         ]

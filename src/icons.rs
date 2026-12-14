@@ -1,4 +1,4 @@
-//! The few icons the voice controls need, painted once at start from simple
+//! The app's icons, painted on first use from simple
 //! shapes (no icon font or SVG renderer to carry). Each is drawn at twice the
 //! size it's shown at, so it stays sharp on HiDPI screens too.
 
@@ -28,11 +28,16 @@ pub enum Icon {
     File,
     Play,
     Pause,
-    /// A filled square: stop recording.
     /// A compass: Discord's sign for Quests.
     Compass,
     /// Speech bubbles: direct messages.
     Chat,
+    /// A hooked arrow pointing back: reply.
+    Reply,
+    Pencil,
+    Trash,
+    /// A smiling face: add a reaction.
+    Smile,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -159,6 +164,29 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             let bubble = cover((((x - 20.0) / 14.0).powi(2) + ((y - 18.0) / 10.0).powi(2)).sqrt() * 10.0 - 10.0);
             bubble.max(line(p, (12.0, 24.0), (9.0, 31.0), 2.5))
         }
+        Icon::Reply => {
+            line(p, (10.0, 17.0), (16.0, 11.0), 1.6)
+                .max(line(p, (10.0, 17.0), (16.0, 23.0), 1.6))
+                .max(line(p, (11.0, 17.0), (23.0, 17.0), 1.6))
+                .max(ring(p, (23.0, 25.0), 8.0, 1.6, |dx, dy| dx >= 0.0 && dy <= 0.0))
+                .max(line(p, (31.0, 25.0), (31.0, 30.0), 1.6))
+        }
+        Icon::Pencil => line(p, (13.0, 27.0), (27.0, 13.0), 3.4).max(line(p, (9.5, 30.5), (12.0, 28.0), 1.6)),
+        Icon::Trash => {
+            let (x, y) = p;
+            let body = ((x - 20.0).abs() - 7.0).max((y - 23.0).abs() - 8.5);
+            cover(body.abs() - 1.3)
+                .max(line(p, (10.0, 12.5), (30.0, 12.5), 1.5))
+                .max(line(p, (16.5, 9.0), (23.5, 9.0), 1.4))
+                .max(line(p, (17.0, 18.0), (17.0, 27.5), 1.1))
+                .max(line(p, (23.0, 18.0), (23.0, 27.5), 1.1))
+        }
+        Icon::Smile => {
+            let (dx, dy) = (p.0 - 20.0, p.1 - 20.0);
+            let face = cover(((dx * dx + dy * dy).sqrt() - 12.5).abs() - 1.5);
+            let eye = |cx: f32| cover(((p.0 - cx).powi(2) + (p.1 - 16.5).powi(2)).sqrt() - 2.0);
+            face.max(eye(15.5)).max(eye(24.5)).max(ring(p, (20.0, 20.0), 7.0, 1.4, |_, dy| dy > 2.5))
+        }
         Icon::Speaker => {
             let body = line(p, (10.0, 17.0), (10.0, 23.0), 3.0);
             // The cone: a triangle from the body out to the right.
@@ -202,10 +230,10 @@ fn paint(icon: Icon, tint: Tint) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 16] = [
+    const ALL: [Icon; 20] = [
         Icon::Mic, Icon::MicOff, Icon::Headphones, Icon::HeadphonesOff, Icon::Phone, Icon::Speaker, Icon::Screen,
         Icon::Gear, Icon::Plus, Icon::Close, Icon::CameraOff, Icon::File, Icon::Play, Icon::Pause,
-        Icon::Compass, Icon::Chat,
+        Icon::Compass, Icon::Chat, Icon::Reply, Icon::Pencil, Icon::Trash, Icon::Smile,
     ];
 
     #[test]

@@ -120,55 +120,33 @@ fn err_text(status: reqwest::StatusCode, body: &str) -> String {
     format!("{} {}", status.as_u16(), msg)
 }
 
-pub async fn fetch_messages(
-    token: String,
-    channel: u64,
-    before: Option<u64>,
-) -> Result<Vec<Message>, String> {
-    let mut url = format!("{}/channels/{channel}/messages?limit=50", api_base());
-    if let Some(b) = before {
-        url.push_str(&format!("&before={b}"));
-    }
-    let resp = authed(client().get(url), &token).send().await.map_err(|e| e.to_string())?;
+/// A request to Discord's API as this account.
+fn api(method: reqwest::Method, path: &str, token: &str) -> reqwest::RequestBuilder {
+    authed(client().request(method, format!("{}{path}", api_base())), token)
+}
+
+/// Sends a request and gives back the body, or Discord's own error message.
+async fn call(req: reqwest::RequestBuilder) -> Result<bytes::Bytes, String> {
+    let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     let body = resp.bytes().await.map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(err_text(status, &String::from_utf8_lossy(&body)));
+    if status.is_success() { Ok(body) } else { Err(err_text(status, &String::from_utf8_lossy(&body))) }
+}
+
+/// For requests whose failure changes nothing we'd show, like read markers.
+async fn fire(req: reqwest::RequestBuilder) {
+    let _ = req.send().await;
+}
+
+pub async fn fetch_messages(token: String, channel: u64, before: Option<u64>) -> Result<Vec<Message>, String> {
+    let mut path = format!("/channels/{channel}/messages?limit=50");
+    if let Some(b) = before {
+        path.push_str(&format!("&before={b}"));
     }
+    let body = call(api(reqwest::Method::GET, &path, &token)).await?;
     let raw: Vec<MessageRaw> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    // API returns newest first; keep oldest first.
+    // The API gives newest first; the chat keeps oldest first.
     Ok(raw.into_iter().rev().map(Message::from_raw).collect())
-}
-
-pub async fn send_message(token: String, channel: u64, content: String, nonce: String) -> Result<(), String> {
-    let url = format!("{}/channels/{channel}/messages", api_base());
-    let body = json!({ "content": content, "nonce": nonce, "tts": false, "flags": 0 });
-    let resp = authed(client().post(url), &token).json(&body).send().await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(err_text(status, &resp.text().await.unwrap_or_default()))
-    }
-}
-
-/// Sends a long message as a `message.txt` attachment, the way Discord does.
-pub async fn send_text_file(token: String, channel: u64, content: String, nonce: String) -> Result<(), String> {
-    send_file(token, channel, String::new(), nonce, "message.txt", "text/plain; charset=utf-8", content.into_bytes()).await
-}
-
-/// Sends a message with one file attached.
-pub async fn send_file(
-    token: String,
-    channel: u64,
-    content: String,
-    nonce: String,
-    filename: &str,
-    mime: &str,
-    bytes: Vec<u8>,
-) -> Result<(), String> {
-    let file = Upload { name: filename.to_owned(), mime: mime.to_owned(), bytes: bytes.into() };
-    send_files(token, channel, content, nonce, vec![file], None).await
 }
 
 /// A file going out with a message.
@@ -176,7 +154,7 @@ pub async fn send_file(
 pub struct Upload {
     pub name: String,
     pub mime: String,
-    pub bytes: std::sync::Arc<[u8]>,
+    pub bytes: Arc<[u8]>,
 }
 
 /// A voice message's length in seconds and its waveform (base64, one byte of
@@ -187,99 +165,124 @@ pub struct VoiceNote {
     pub waveform: String,
 }
 
-/// Sends a message with files attached, the way Discord's client does for
-/// small uploads (multipart with payload_json). With `voice`, the one file is
-/// sent as a voice message.
-pub async fn send_files(token: String, channel: u64, content: String, nonce: String, files: Vec<Upload>, voice: Option<VoiceNote>) -> Result<(), String> {
-    let url = format!("{}/channels/{channel}/messages", api_base());
-    let attachments: Vec<Value> = files
+/// Everything that goes into one sent message.
+#[derive(Debug, Clone, Default)]
+pub struct Outgoing {
+    pub channel: u64,
+    pub content: String,
+    pub nonce: String,
+    pub files: Vec<Upload>,
+    /// With this the one file goes out as a voice message.
+    pub voice: Option<VoiceNote>,
+    pub reply: Option<u64>,
+}
+
+/// Sends a message. With files it's multipart with payload_json, the way
+/// Discord's own client uploads small files.
+pub async fn send(token: String, out: Outgoing) -> Result<(), String> {
+    let attachments: Vec<Value> = out
+        .files
         .iter()
         .enumerate()
-        .map(|(i, f)| match &voice {
+        .map(|(i, f)| match &out.voice {
             Some(v) => json!({ "id": i.to_string(), "filename": f.name, "duration_secs": v.seconds, "waveform": v.waveform }),
             None => json!({ "id": i.to_string(), "filename": f.name }),
         })
         .collect();
-    let payload = json!({
-        "content": content,
-        "nonce": nonce,
+    let mut payload = json!({
+        "content": out.content,
+        "nonce": out.nonce,
         "tts": false,
         // 8192: IS_VOICE_MESSAGE.
-        "flags": if voice.is_some() { 8192 } else { 0 },
-        "attachments": attachments,
+        "flags": if out.voice.is_some() { 8192 } else { 0 },
     });
-    let mut form = reqwest::multipart::Form::new().text("payload_json", payload.to_string());
-    for (i, f) in files.into_iter().enumerate() {
-        let part = reqwest::multipart::Part::bytes(f.bytes.to_vec()).file_name(f.name).mime_str(&f.mime).map_err(|e| e.to_string())?;
-        form = form.part(format!("files[{i}]"), part);
+    if let Some(id) = out.reply {
+        // Like Discord, a reply mentions its author; the author's client decides whether to ping.
+        payload["message_reference"] = json!({ "message_id": id.to_string(), "channel_id": out.channel.to_string() });
     }
-    let resp = authed(client().post(url), &token).multipart(form).send().await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if status.is_success() {
-        Ok(())
+    let req = api(reqwest::Method::POST, &format!("/channels/{}/messages", out.channel), &token);
+    let req = if out.files.is_empty() {
+        req.json(&payload)
     } else {
-        Err(err_text(status, &resp.text().await.unwrap_or_default()))
+        payload["attachments"] = Value::Array(attachments);
+        let mut form = reqwest::multipart::Form::new().text("payload_json", payload.to_string());
+        for (i, f) in out.files.into_iter().enumerate() {
+            let part = reqwest::multipart::Part::bytes(f.bytes.to_vec()).file_name(f.name).mime_str(&f.mime).map_err(|e| e.to_string())?;
+            form = form.part(format!("files[{i}]"), part);
+        }
+        req.multipart(form)
+    };
+    call(req).await.map(drop)
+}
+
+pub async fn edit_message(token: String, channel: u64, id: u64, content: String) -> Result<(), String> {
+    call(api(reqwest::Method::PATCH, &format!("/channels/{channel}/messages/{id}"), &token).json(&json!({ "content": content }))).await.map(drop)
+}
+
+pub async fn delete_message(token: String, channel: u64, id: u64) -> Result<(), String> {
+    call(api(reqwest::Method::DELETE, &format!("/channels/{channel}/messages/{id}"), &token)).await.map(drop)
+}
+
+/// Adds or takes back our reaction. `emoji` is the unicode emoji or `name:id`.
+pub async fn react(token: String, channel: u64, id: u64, emoji: String, add: bool) -> Result<(), String> {
+    let path = format!("/channels/{channel}/messages/{id}/reactions/{}/@me", percent_encode(&emoji));
+    let method = if add { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+    call(api(method, &path, &token)).await.map(drop)
+}
+
+/// Shows "is typing…" to others for about 10 seconds.
+pub async fn typing(token: String, channel: u64) {
+    fire(api(reqwest::Method::POST, &format!("/channels/{channel}/typing"), &token)).await
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
     }
+    out
 }
 
 /// Saves our status in Discord's settings, so it shows the same on every
 /// device. The live change goes over the gateway; this only makes it stick.
 pub async fn save_status(token: String, status: String) {
-    let url = format!("{}/users/@me/settings", api_base());
-    let _ = authed(client().patch(url), &token).json(&json!({ "status": status })).send().await;
+    fire(api(reqwest::Method::PATCH, "/users/@me/settings", &token).json(&json!({ "status": status }))).await
 }
 
 /// Downloads a file, for playing a voice message.
 pub async fn fetch_bytes(url: String) -> Result<Vec<u8>, String> {
-    let resp = client().get(&url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(resp.status().to_string());
-    }
-    Ok(resp.bytes().await.map_err(|e| e.to_string())?.to_vec())
+    call(client().get(&url)).await.map(|b| b.to_vec())
 }
 
 /// The Quests offered to this account.
 pub async fn fetch_quests(token: String) -> Result<Vec<crate::model::Quest>, String> {
-    let url = format!("{}/quests/@me", api_base());
-    let resp = authed(client().get(url), &token).send().await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let body = resp.text().await.map_err(|e| e.to_string())?;
-    if !status.is_success() {
-        return Err(err_text(status, &body));
-    }
-    let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let body = call(api(reqwest::Method::GET, "/quests/@me", &token)).await?;
+    let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     Ok(crate::model::Quest::list(&v))
 }
 
-/// Accepts a Quest, as the Accept Quest button in Discord does.
+/// Accepts a Quest, with the same body the Accept Quest button in Discord sends.
 pub async fn enroll_quest(token: String, id: String) -> Result<(), String> {
-    let url = format!("{}/quests/{id}/enroll", api_base());
-    let resp = authed(client().post(url), &token)
-        .json(&json!({ "location": 11, "is_targeted": false, "metadata_raw": null }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if status.is_success() { Ok(()) } else { Err(err_text(status, &resp.text().await.unwrap_or_default())) }
+    let body = json!({ "location": 11, "is_targeted": false, "metadata_raw": null });
+    call(api(reqwest::Method::POST, &format!("/quests/{id}/enroll"), &token).json(&body)).await.map(drop)
 }
 
 pub async fn ack(token: String, channel: u64, message: u64) {
-    let url = format!("{}/channels/{channel}/messages/{message}/ack", api_base());
-    let _ = authed(client().post(url), &token).json(&json!({ "token": null })).send().await;
+    fire(api(reqwest::Method::POST, &format!("/channels/{channel}/messages/{message}/ack"), &token).json(&json!({ "token": null }))).await
 }
 
 /// Rings the other people in a DM or group DM once we've joined its call.
 pub async fn ring(token: String, channel: u64) -> Result<(), String> {
-    let url = format!("{}/channels/{channel}/call/ring", api_base());
-    let resp = authed(client().post(url), &token).json(&json!({ "recipients": null })).send().await.map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if status.is_success() { Ok(()) } else { Err(err_text(status, &resp.text().await.unwrap_or_default())) }
+    call(api(reqwest::Method::POST, &format!("/channels/{channel}/call/ring"), &token).json(&json!({ "recipients": null }))).await.map(drop)
 }
 
 /// Stops our own phone ringing for an incoming DM call we're not taking.
 pub async fn stop_ringing(token: String, channel: u64, me: u64) {
-    let url = format!("{}/channels/{channel}/call/stop-ringing", api_base());
-    let _ = authed(client().post(url), &token).json(&json!({ "recipients": [me.to_string()] })).send().await;
+    fire(api(reqwest::Method::POST, &format!("/channels/{channel}/call/stop-ringing"), &token).json(&json!({ "recipients": [me.to_string()] }))).await
 }
 
 pub enum LoginResult {
@@ -287,11 +290,11 @@ pub enum LoginResult {
     Mfa(String),
 }
 
-pub async fn login(email: String, password: String) -> Result<LoginResult, String> {
-    let url = format!("{}/auth/login", api_base());
-    let body = json!({ "login": email, "password": password, "undelete": false });
+/// The sign-in endpoints answer with JSON both on success and on failure, so
+/// the status code alone doesn't tell what happened.
+async fn sign_in(path: &str, body: Value) -> Result<(reqwest::StatusCode, Value), String> {
     let resp = client()
-        .post(url)
+        .post(format!("{}{path}", api_base()))
         .header("X-Super-Properties", super_properties())
         .json(&body)
         .send()
@@ -299,31 +302,32 @@ pub async fn login(email: String, password: String) -> Result<LoginResult, Strin
         .map_err(|e| e.to_string())?;
     let status = resp.status();
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-    if let Some(t) = v["token"].as_str() {
-        return Ok(LoginResult::Token(t.to_owned()));
-    }
-    if v["mfa"].as_bool() == Some(true)
-        && let Some(ticket) = v["ticket"].as_str() {
-            return Ok(LoginResult::Mfa(ticket.to_owned()));
-        }
     if v.get("captcha_key").is_some() || v.get("captcha_sitekey").is_some() {
         return Err("Discord asked for a captcha. Log in with your token instead.".into());
     }
-    Err(err_text(status, &v.to_string()))
+    Ok((status, v))
+}
+
+pub async fn login(email: String, password: String) -> Result<LoginResult, String> {
+    let (status, v) = sign_in("/auth/login", json!({ "login": email, "password": password, "undelete": false })).await?;
+    if let Some(t) = v["token"].as_str() {
+        return Ok(LoginResult::Token(t.to_owned()));
+    }
+    match v["ticket"].as_str() {
+        Some(ticket) if v["mfa"].as_bool() == Some(true) => Ok(LoginResult::Mfa(ticket.to_owned())),
+        _ => Err(err_text(status, &v.to_string())),
+    }
 }
 
 pub async fn login_mfa(ticket: String, code: String) -> Result<String, String> {
-    let url = format!("{}/auth/mfa/totp", api_base());
-    let resp = client()
-        .post(url)
-        .header("X-Super-Properties", super_properties())
-        .json(&json!({ "code": code, "ticket": ticket }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let (status, v) = sign_in("/auth/mfa/totp", json!({ "code": code, "ticket": ticket })).await?;
     v["token"].as_str().map(str::to_owned).ok_or_else(|| err_text(status, &v.to_string()))
+}
+
+/// Trades the ticket from a scanned QR code for the token, still encrypted to our key.
+pub async fn remote_auth_login(ticket: String) -> Result<String, String> {
+    let (status, v) = sign_in("/users/@me/remote-auth/login", json!({ "ticket": ticket })).await?;
+    v["encrypted_token"].as_str().map(str::to_owned).ok_or_else(|| err_text(status, &v.to_string()))
 }
 
 /// At most four pictures download and decode at once.
@@ -332,91 +336,65 @@ fn image_slots() -> &'static Semaphore {
     &S
 }
 
-/// Downloads a picture (already shrunk by the media proxy) and decodes it to
-/// RGBA at no more than `max_w` x `max_h`.
-pub async fn fetch_image(url: String, max_w: u32, max_h: u32) -> Result<iced::widget::image::Handle, String> {
+/// Downloads a picture and decodes it on a blocking thread, so decoding never
+/// stalls the socket. At most four run at once to cap peak memory.
+async fn fetch_decoded<T: Send + 'static>(url: String, decode: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static) -> Result<T, String> {
     let _slot = image_slots().acquire().await.map_err(|e| e.to_string())?;
-    let resp = client().get(&url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(resp.status().to_string());
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    // Decoding is CPU work; keep it off the async reactor.
-    tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-        drop(bytes);
-        let img = if img.width() > max_w || img.height() > max_h {
-            img.resize(max_w, max_h, image::imageops::FilterType::Triangle)
-        } else {
-            img
-        };
-        let rgba = img.into_rgba8();
-        let (w, h) = rgba.dimensions();
-        Ok(iced::widget::image::Handle::from_rgba(w, h, rgba.into_raw()))
+    let bytes = call(client().get(&url)).await?;
+    tokio::task::spawn_blocking(move || decode(&bytes)).await.map_err(|e| e.to_string())?
+}
+
+fn rgba_handle(img: image::RgbaImage) -> iced::widget::image::Handle {
+    let (w, h) = img.dimensions();
+    iced::widget::image::Handle::from_rgba(w, h, img.into_raw())
+}
+
+/// A centered square of the picture at `side` pixels, for round and rounded cut-outs.
+fn square(bytes: &[u8], side: u32) -> Result<image::RgbaImage, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let (w, h) = (img.width(), img.height());
+    let s = w.min(h);
+    Ok(img.crop_imm((w - s) / 2, (h - s) / 2, s, s).resize_exact(side, side, image::imageops::FilterType::Triangle).into_rgba8())
+}
+
+/// A picture (already shrunk by the media proxy), at no more than `max_w` x `max_h`.
+pub async fn fetch_image(url: String, max_w: u32, max_h: u32) -> Result<iced::widget::image::Handle, String> {
+    fetch_decoded(url, move |bytes| {
+        let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+        let img = if img.width() > max_w || img.height() > max_h { img.resize(max_w, max_h, image::imageops::FilterType::Triangle) } else { img };
+        Ok(rgba_handle(img.into_rgba8()))
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 /// An animated profile picture or decoration, decoded into frames.
-pub async fn fetch_anim(url: String, shape: crate::anim::Shape) -> Result<std::sync::Arc<crate::anim::Anim>, String> {
-    let _slot = image_slots().acquire().await.map_err(|e| e.to_string())?;
-    let resp = client().get(&url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(resp.status().to_string());
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(move || crate::anim::decode(&bytes, shape).map(std::sync::Arc::new))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn fetch_anim(url: String, shape: crate::anim::Shape) -> Result<Arc<crate::anim::Anim>, String> {
+    fetch_decoded(url, move |bytes| crate::anim::decode(bytes, shape).map(Arc::new)).await
 }
 
-/// A profile picture: cropped to a centered square, scaled to `side`, and cut
-/// to a circle in the pixels themselves so no renderer clipping is needed.
+/// A profile picture, cut to a circle in the pixels themselves: tiny-skia
+/// can't clip images to a rounded shape.
 pub async fn fetch_face(url: String, side: u32) -> Result<iced::widget::image::Handle, String> {
-    let _slot = image_slots().acquire().await.map_err(|e| e.to_string())?;
-    let resp = client().get(&url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(resp.status().to_string());
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-        drop(bytes);
-        let (w, h) = (img.width(), img.height());
-        let s = w.min(h);
-        let img = img.crop_imm((w - s) / 2, (h - s) / 2, s, s).resize_exact(side, side, image::imageops::FilterType::Triangle);
-        let mut rgba = img.into_rgba8();
-        round_mask(&mut rgba);
-        Ok(iced::widget::image::Handle::from_rgba(side, side, rgba.into_raw()))
+    fetch_decoded(url, move |bytes| {
+        let mut img = square(bytes, side)?;
+        round_mask(&mut img);
+        Ok(rgba_handle(img))
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
-/// A server picture, cut two ways: a circle, and the rounded square it turns
-/// into when hovered or selected (the renderer can't round images itself).
+/// A server picture cut two ways: a circle, and the rounded square it turns
+/// into when hovered or selected.
 pub async fn fetch_guild_icon(url: String, side: u32) -> Result<(iced::widget::image::Handle, iced::widget::image::Handle), String> {
-    let _slot = image_slots().acquire().await.map_err(|e| e.to_string())?;
-    let resp = client().get(&url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(resp.status().to_string());
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-        drop(bytes);
-        let (w, h) = (img.width(), img.height());
-        let s = w.min(h);
-        let img = img.crop_imm((w - s) / 2, (h - s) / 2, s, s).resize_exact(side, side, image::imageops::FilterType::Triangle).into_rgba8();
+    fetch_decoded(url, move |bytes| {
+        let img = square(bytes, side)?;
         let mut round = img.clone();
         round_mask(&mut round);
-        let mut square = img;
-        rounded_square_mask(&mut square, side as f32 / 3.0);
-        Ok((iced::widget::image::Handle::from_rgba(side, side, round.into_raw()), iced::widget::image::Handle::from_rgba(side, side, square.into_raw())))
+        let mut rounded = img;
+        rounded_square_mask(&mut rounded, side as f32 / 3.0);
+        Ok((rgba_handle(round), rgba_handle(rounded)))
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 /// Multiplies alpha by an anti-aliased square with corners of radius `r`.
@@ -441,22 +419,4 @@ pub fn round_mask(img: &mut image::RgbaImage) {
         let cover = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
         p.0[3] = (p.0[3] as f32 * cover) as u8;
     }
-}
-
-/// Trades the ticket from a scanned QR code for the token, still encrypted to our key.
-pub async fn remote_auth_login(ticket: String) -> Result<String, String> {
-    let url = format!("{}/users/@me/remote-auth/login", api_base());
-    let resp = client()
-        .post(url)
-        .header("X-Super-Properties", super_properties())
-        .json(&json!({ "ticket": ticket }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-    if v.get("captcha_key").is_some() || v.get("captcha_sitekey").is_some() {
-        return Err("Discord asked for a captcha. Log in with your token instead.".into());
-    }
-    v["encrypted_token"].as_str().map(str::to_owned).ok_or_else(|| err_text(status, &v.to_string()))
 }

@@ -122,6 +122,10 @@ pub enum Event {
     MessageUpdate { id: u64, channel: u64, content: Option<String>, msg: Option<Box<Message>> },
     MessageDelete { id: u64, channel: u64 },
     MessageAck { channel: u64, message: u64, mentions: u32 },
+    Reaction { channel: u64, message: u64, user: u64, emoji: crate::model::Emoji, add: bool },
+    /// All reactions, or all of one emoji, taken off a message.
+    ReactionsCleared { channel: u64, message: u64, emoji: Option<crate::model::Emoji> },
+    Typing { channel: u64, user: u64, name: Option<String> },
     ChannelUpsert(std::sync::Arc<std::sync::Mutex<Option<ChannelRaw>>>),
     ChannelDelete(u64),
     GuildUpsert(std::sync::Arc<std::sync::Mutex<Option<GuildRaw>>>),
@@ -149,6 +153,9 @@ impl std::fmt::Debug for Event {
             Event::MessageUpdate { id, channel, .. } => write!(f, "MessageUpdate({channel}/{id})"),
             Event::MessageDelete { id, channel } => write!(f, "MessageDelete({channel}/{id})"),
             Event::MessageAck { channel, message, mentions } => write!(f, "MessageAck({channel}/{message}, {mentions})"),
+            Event::Reaction { message, emoji, add, .. } => write!(f, "Reaction({message}, {}, {add})", emoji.name),
+            Event::ReactionsCleared { message, .. } => write!(f, "ReactionsCleared({message})"),
+            Event::Typing { channel, user, .. } => write!(f, "Typing({channel}, {user})"),
             Event::ChannelUpsert(_) => f.write_str("ChannelUpsert"),
             Event::ChannelDelete(id) => write!(f, "ChannelDelete({id})"),
             Event::GuildUpsert(_) => f.write_str("GuildUpsert"),
@@ -521,6 +528,41 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
         "MESSAGE_ACK" => {
             let a: AckRaw = serde_json::from_str(d).ok()?;
             Event::MessageAck { channel: a.channel_id, message: a.message_id?, mentions: a.mention_count.unwrap_or(0) }
+        }
+        "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => {
+            #[derive(Deserialize)]
+            struct R {
+                #[serde(deserialize_with = "snowflake")]
+                channel_id: u64,
+                #[serde(deserialize_with = "snowflake")]
+                message_id: u64,
+                #[serde(default, deserialize_with = "opt_snowflake")]
+                user_id: Option<u64>,
+                #[serde(default)]
+                emoji: Option<crate::model::EmojiRaw>,
+            }
+            let r: R = serde_json::from_str(d).ok()?;
+            let emoji = r.emoji.map(crate::model::Emoji::from_raw);
+            match (t, r.user_id, emoji) {
+                ("MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE", Some(user), Some(emoji)) => {
+                    Event::Reaction { channel: r.channel_id, message: r.message_id, user, emoji, add: t == "MESSAGE_REACTION_ADD" }
+                }
+                (_, _, emoji) => Event::ReactionsCleared { channel: r.channel_id, message: r.message_id, emoji },
+            }
+        }
+        "TYPING_START" => {
+            #[derive(Deserialize)]
+            struct T {
+                #[serde(deserialize_with = "snowflake")]
+                channel_id: u64,
+                #[serde(deserialize_with = "snowflake")]
+                user_id: u64,
+                #[serde(default)]
+                member: Option<crate::model::MemberRaw>,
+            }
+            let t: T = serde_json::from_str(d).ok()?;
+            let name = t.member.and_then(|m| m.display_name());
+            Event::Typing { channel: t.channel_id, user: t.user_id, name }
         }
         "CHANNEL_CREATE" | "CHANNEL_UPDATE" => Event::ChannelUpsert(wrap(serde_json::from_str::<ChannelRaw>(d).ok()?)),
         "CHANNEL_DELETE" => Event::ChannelDelete(serde_json::from_str::<IdOnly>(d).ok()?.id),

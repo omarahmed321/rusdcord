@@ -1,0 +1,342 @@
+//! End-to-end tests: the whole app against `tools/fake_discord.py`.
+//!
+//! Everything real runs: the gateway (zlib stream, resume), the REST calls,
+//! the update loop and the views. Clicks and typing go through the real
+//! widgets with iced_test's simulator, so a button that's drawn but wired to
+//! the wrong message fails here. Only the window itself is missing.
+//!
+//! Needs `python3` with `aiohttp`, like the fake server itself.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+use iced::futures::StreamExt;
+use iced_runtime::Action;
+use iced_test::Simulator;
+use serde_json::Value;
+
+use super::*;
+
+const SERVER: u64 = 100;
+const CHAT: u64 = 112;
+const DM: u64 = 200;
+/// Long enough for a slow CI machine, short enough to fail fast when stuck.
+const WAIT: Duration = Duration::from_secs(15);
+
+struct Harness {
+    app: App,
+    rt: tokio::runtime::Runtime,
+    tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    server: Child,
+    port: u16,
+    log: PathBuf,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+    }
+}
+
+impl Harness {
+    fn start() -> Self {
+        let dir = std::env::temp_dir().join(format!("rusdcord-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let log = dir.join("server.jsonl");
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let server = Command::new("python3")
+            .arg("-I")
+            .arg(root.join("tools/fake_discord.py"))
+            .arg(port.to_string())
+            .arg(&log)
+            .arg(root.join("tools/guild_icon.png"))
+            .spawn()
+            .expect("python3 must be installed to run the fake Discord server");
+        let base = format!("http://127.0.0.1:{port}");
+        // SAFETY: this is the only test that touches the environment, and it
+        // sets everything before the app starts any thread that reads it.
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &dir);
+            std::env::set_var("RUSDCORD_TOKEN", "fake-token-123");
+            std::env::set_var("RUSDCORD_API", format!("{base}/api/v9"));
+            std::env::set_var("RUSDCORD_GATEWAY", format!("ws://127.0.0.1:{port}"));
+            std::env::set_var("RUSDCORD_CDN", &base);
+            std::env::set_var("RUSDCORD_SEE_THROUGH", "0");
+            std::env::set_var("RUSDCORD_ANIMATE", "off");
+        }
+        let started = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(started.elapsed() < WAIT, "the fake server didn't start (is aiohttp installed?)");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (app, task) = App::new();
+        let mut h = Harness { app, rt, tx, rx, server, port, log };
+        h.run(task);
+        // What the gateway subscription does in the real app.
+        let (events, mut stream) = iced::futures::channel::mpsc::channel(64);
+        h.rt.spawn(gateway::run("fake-token-123".into(), events));
+        let tx = h.tx.clone();
+        h.rt.spawn(async move {
+            while let Some(ev) = stream.next().await {
+                let _ = tx.send(Message::Gateway(ev));
+            }
+        });
+        h
+    }
+
+    /// Runs a task the way iced would; its messages come back through the loop.
+    /// Widget operations (focus, scrolling) need a window, so they're skipped.
+    fn run(&mut self, task: Task<Message>) {
+        let Some(mut stream) = iced_runtime::task::into_stream(task) else { return };
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            while let Some(action) = stream.next().await {
+                if let Action::Output(m) = action {
+                    let _ = tx.send(m);
+                }
+            }
+        });
+    }
+
+    fn send(&mut self, m: Message) {
+        let task = self.app.update(m);
+        self.run(task);
+    }
+
+    /// Handles messages as they come until `done` holds.
+    fn until(&mut self, what: &str, done: impl Fn(&Harness) -> bool) {
+        let end = Instant::now() + WAIT;
+        while !done(self) {
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for: {what}");
+            let got = self.rt.block_on(async { tokio::time::timeout(left.min(Duration::from_millis(100)), self.rx.recv()).await });
+            if let Ok(Some(m)) = got {
+                self.send(m);
+            }
+        }
+        // Views are rebuilt after every change in the app; make sure they build.
+        drop(self.app.view());
+    }
+
+    /// Lets in-flight messages land, for checks that something did NOT happen.
+    fn settle(&mut self) {
+        let end = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < end {
+            if let Ok(Some(m)) = self.rt.block_on(async { tokio::time::timeout(Duration::from_millis(50), self.rx.recv()).await }) {
+                self.send(m);
+            }
+        }
+    }
+
+    /// Does something in the real view, then feeds what it produced back in.
+    fn ui(&mut self, act: impl FnOnce(&mut Simulator<'_, Message>)) {
+        let settings = iced::Settings {
+            fonts: crate::FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect(),
+            default_font: iced::Font::with_name("Noto Sans"),
+            ..Default::default()
+        };
+        let mut sim = Simulator::with_size(settings, (1280.0, 800.0), self.app.view());
+        // Every simulator starts from a fresh widget tree, so the message list
+        // starts at the top. The app snaps it to the newest message with a
+        // widget operation, which needs a window; a scroll does the same here.
+        sim.point_at((800.0, 400.0));
+        let wheel = iced::mouse::ScrollDelta::Lines { x: 0.0, y: -100_000.0 };
+        sim.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta: wheel })]);
+        act(&mut sim);
+        let out: Vec<Message> = sim.into_messages().collect();
+        for m in out {
+            self.send(m);
+        }
+    }
+
+    fn click(&mut self, text: &'static str) {
+        self.ui(|s| {
+            s.click(text).unwrap_or_else(|e| panic!("couldn't click {text:?}: {e}"));
+        });
+    }
+
+    fn click_id(&mut self, id: &'static str) {
+        self.ui(|s| {
+            s.click(Id::new(id)).unwrap_or_else(|e| panic!("couldn't click #{id}: {e}"));
+        });
+    }
+
+    fn shows(&mut self, text: &'static str) -> bool {
+        let mut found = false;
+        self.ui(|s| found = s.find(text).is_ok());
+        found
+    }
+
+    /// Clicks the message box, types and presses Enter.
+    fn say(&mut self, words: &str) {
+        let input = self.app.input.clone();
+        self.ui(|s| {
+            s.click(input).expect("the message box");
+            s.typewrite(words);
+            s.tap_key(iced::keyboard::key::Named::Enter);
+        });
+    }
+
+    fn store(&self) -> &Store {
+        self.app.store.as_ref().expect("signed in")
+    }
+
+    fn messages(&self, channel: u64) -> Vec<&Msg> {
+        self.store().messages.get(&channel).map(|l| l.iter().collect()).unwrap_or_default()
+    }
+
+    fn mine(&self, content: &str) -> Option<&Msg> {
+        self.messages(CHAT).into_iter().find(|m| m.id != 0 && m.author_id == self.store().me && m.content == content)
+    }
+
+    /// Everything the fake server received, as logged lines.
+    fn server_log(&self) -> Vec<Value> {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    fn logged(&self, kind: &str) -> Vec<Value> {
+        self.server_log().into_iter().filter(|e| e["kind"] == kind).collect()
+    }
+
+    /// A call to the fake server's test controls.
+    fn control(&self, path: &str, body: &str) {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        write!(s, "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 200"), "control call {path} failed: {out}");
+    }
+
+    /// Points at a message, as the mouse would, so its tool bar shows.
+    fn hover(&mut self, id: u64) {
+        let me = self.store().me;
+        self.send(Message::Chat(ChatMsg::Hover(id, me, true)));
+    }
+}
+
+#[test]
+fn whole_app_against_fake_discord() {
+    let mut h = Harness::start();
+    h.until("READY", |h| h.app.store.is_some());
+    assert_eq!(h.store().my_name, "عمر");
+
+    // Open the server and a channel by clicking its name.
+    h.send(Message::SelectGuild(Some(SERVER)));
+    h.click("general-english");
+    h.until("history of #general-english", |h| h.messages(CHAT).iter().any(|m| m.content.contains("fn main() {}")));
+
+    // Formatting, reactions and code blocks show.
+    assert!(h.shows("fn main() {}"), "code block");
+    assert!(h.shows("2"), "reaction count");
+
+    // Someone types: the line under the box says so, then it expires.
+    h.control("/control/dispatch", r#"{"t":"TYPING_START","d":{"channel_id":"112","user_id":"4","timestamp":1}}"#);
+    h.until("typing note", |h| h.app.chat.ticking());
+    assert!(h.shows("Sara is typing…"));
+
+    // Send a message through the box.
+    h.say("hello **there**");
+    h.until("our message echoed back", |h| h.mine("hello **there**").is_some());
+    assert_eq!(h.logged("rest_typing").len(), 1, "typing is sent once, not per key");
+    let sent = h.logged("rest").into_iter().filter(|e| e["path"] == "/api/v9/channels/112/messages" && e["body"]["content"] == "hello **there**").count();
+    assert_eq!(sent, 1);
+
+    // Edit it from its tool bar.
+    let id = h.mine("hello **there**").unwrap().id;
+    h.hover(id);
+    h.click_id("tool-edit");
+    h.ui(|s| {
+        s.click(Id::new("rusdcord-edit")).expect("edit box");
+        s.typewrite(" again");
+        s.tap_key(iced::keyboard::key::Named::Enter);
+    });
+    h.until("edit saved", |h| !h.logged("rest_edit").is_empty());
+    assert_eq!(h.logged("rest_edit")[0]["body"]["content"], "hello **there** again");
+    h.until("edit shown", |h| h.mine("hello **there** again").is_some_and(|m| m.edited));
+
+    // React from the picker; the gateway's echo doesn't count it twice.
+    h.hover(id);
+    h.click_id("tool-react");
+    h.click("🔥");
+    h.until("reaction sent", |h| !h.logged("rest_reaction").is_empty());
+    h.settle();
+    let r = &h.mine("hello **there** again").unwrap().reactions;
+    assert_eq!((r.len(), r[0].count, r[0].me), (1, 1, true));
+    // A second click takes it back.
+    let fire = r[0].emoji.clone();
+    h.send(Message::Chat(ChatMsg::React(id, fire)));
+    h.until("reaction removed", |h| h.mine("hello **there** again").is_some_and(|m| m.reactions.is_empty()));
+
+    // Reply to it.
+    h.hover(id);
+    h.click_id("tool-reply");
+    assert!(h.app.chat.replying.is_some());
+    h.say("a reply");
+    h.until("reply echoed", |h| h.mine("a reply").is_some_and(|m| m.reply.is_some()));
+    let posted = h.logged("rest").into_iter().find(|e| e["body"]["content"] == "a reply").unwrap();
+    assert_eq!(posted["body"]["message_reference"]["message_id"], id.to_string());
+    assert!(h.app.chat.replying.is_none(), "the reply bar closed after sending");
+
+    // Delete the reply, after confirming.
+    let reply = h.mine("a reply").unwrap().id;
+    h.hover(reply);
+    h.click_id("tool-delete");
+    h.click("Delete");
+    h.until("delete sent", |h| !h.logged("rest_delete").is_empty());
+    h.settle();
+    assert!(h.mine("a reply").is_none());
+
+    // Escape backs out of a reply without sending it.
+    h.hover(id);
+    h.click_id("tool-reply");
+    h.send(Message::Ui(UiMsg::Escape));
+    assert!(h.app.chat.replying.is_none());
+
+    // Spoilers open on click.
+    h.say("look ||hidden|| here");
+    h.until("spoiler echoed", |h| h.mine("look ||hidden|| here").is_some());
+    let sp = h.mine("look ||hidden|| here").unwrap().id;
+    h.send(Message::Chat(ChatMsg::Tap(chat::Tap::Spoiler(sp, 1))));
+    assert!(h.app.chat.revealed.contains(&(sp, 1)));
+
+    // A message over 2000 characters goes up as message.txt.
+    let long = "ك".repeat(2100);
+    h.say(&long);
+    assert!(h.shows("Upload as message.txt"));
+    h.click("Upload as message.txt");
+    h.until("message.txt uploaded", |h| !h.logged("rest_upload").is_empty());
+    let up = &h.logged("rest_upload")[0];
+    assert_eq!(up["files"][0]["filename"], "message.txt");
+    assert_eq!(up["text_len"], 2100);
+
+    // A DM that mentions us while we're elsewhere counts as unread.
+    h.control("/control/post", r#"{"channel_id":"200","content":"<@2> شوف ده","author":"3"}"#);
+    h.until("DM unread", |h| h.store().read.get(&DM).is_some_and(|r| r.mentions > 0));
+    // Opening it loads it and clears the count.
+    h.send(Message::SelectGuild(None));
+    h.send(Message::SelectChannel(DM));
+    h.until("DM opened", |h| h.messages(DM).iter().any(|m| m.content == "<@2> شوف ده"));
+    assert_eq!(h.store().read[&DM].mentions, 0);
+    let (title, body) = h.store().notification(h.messages(DM).last().unwrap());
+    assert_eq!((title.as_str(), body.as_str()), ("أحمد", "@عمر شوف ده"));
+    h.send(Message::SelectGuild(Some(SERVER)));
+    h.send(Message::SelectChannel(CHAT));
+
+    // The gateway drops; the app resumes and keeps getting messages.
+    h.control("/control/close?code=4000", "");
+    h.control("/control/post", r#"{"channel_id":"112","content":"after the drop","author":"4"}"#);
+    h.until("message after reconnect", |h| h.messages(CHAT).iter().any(|m| m.content == "after the drop"));
+    assert!(h.logged("op").iter().any(|e| e["op"] == 6), "it resumed instead of starting over");
+
+    // Someone else's message clears their typing note.
+    assert!(!h.app.chat.typing.contains_key(&CHAT));
+}

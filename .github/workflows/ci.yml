@@ -16,7 +16,8 @@ jobs:
       # ALSA headers for the voice-call audio (cpal); libopus is built from source with cmake.
       # Screen share: PipeWire headers (clang generates the bindings) and nasm
       # for OpenH264's assembly, which makes video encoding several times faster.
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev cmake libpipewire-0.3-dev clang nasm
+      # python3-aiohttp runs tools/fake_discord.py for the end-to-end test.
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev cmake libpipewire-0.3-dev clang nasm python3-aiohttp
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

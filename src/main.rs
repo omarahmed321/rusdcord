@@ -6,7 +6,9 @@ mod backdrop;
 mod files;
 mod icons;
 mod gateway;
+mod markdown;
 mod model;
+mod notify;
 mod net;
 mod paste;
 mod qr_login;
@@ -33,10 +35,13 @@ fn tune_malloc() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn tune_malloc() {}
 
-static NOTO_SANS: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
-static NOTO_SANS_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSans-Bold.ttf");
-static NOTO_ARABIC: &[u8] = include_bytes!("../assets/fonts/NotoSansArabic-Regular.ttf");
-static NOTO_ARABIC_BOLD: &[u8] = include_bytes!("../assets/fonts/NotoSansArabic-Bold.ttf");
+/// Bundled so Arabic shapes the same everywhere, whatever fonts the system has.
+pub(crate) static FONTS: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/NotoSans-Bold.ttf"),
+    include_bytes!("../assets/fonts/NotoSansArabic-Regular.ttf"),
+    include_bytes!("../assets/fonts/NotoSansArabic-Bold.ttf"),
+];
 
 fn main() -> iced::Result {
     tune_malloc();
@@ -50,14 +55,13 @@ fn main() -> iced::Result {
         unsafe { std::env::set_var("TOKIO_WORKER_THREADS", "2") };
     }
     // Draw on the CPU: tiny-skia is the only renderer compiled in.
-    iced::application(app::App::new, app::App::update, app::App::view)
+    let app = iced::application(app::App::new, app::App::update, app::App::view)
         .title(app::App::title)
         .subscription(app::App::subscription)
-        .theme(app::theme)
-        .font(NOTO_SANS)
-        .font(NOTO_SANS_BOLD)
-        .font(NOTO_ARABIC)
-        .font(NOTO_ARABIC_BOLD)
+        .theme(app::theme);
+    FONTS
+        .iter()
+        .fold(app, |app, f| app.font(*f))
         .default_font(iced::Font::with_name("Noto Sans"))
         .window(window_settings())
         .antialiasing(false)

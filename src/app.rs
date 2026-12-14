@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use iced::widget::{
-    Space, button, column, container, image, mouse_area, rich_text, row, scrollable, span, text, text_input,
+    Space, button, column, container, image, mouse_area, row, scrollable, text, text_input,
 };
 use iced::widget::{Id, operation};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Subscription, Task, Theme, font};
@@ -13,7 +13,11 @@ use crate::model::{self, Message as Msg, Seg, Store};
 use crate::net;
 use crate::qr_login;
 
+mod chat;
+#[cfg(all(test, target_os = "linux"))]
+mod e2e;
 mod ui;
+use chat::{Chat, ChatMsg};
 use ui::{Ui, UiMsg};
 
 // ---------- colours ----------
@@ -282,6 +286,7 @@ pub struct App {
     stream_note: Option<String>,
     /// The Discord-like parts: status, settings pages, call screen, uploads, Quests.
     ui: Ui,
+    chat: Chat,
 }
 
 #[derive(Debug, Clone)]
@@ -347,6 +352,7 @@ pub enum Message {
     /// A server picture: (round, rounded square).
     GuildIconLoaded(String, Result<(image::Handle, image::Handle), String>),
     Ui(UiMsg),
+    Chat(ChatMsg),
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -499,6 +505,7 @@ impl App {
             picking: false,
             stream_note: None,
             ui: Ui::load(),
+            chat: Chat::default(),
         };
         let task = if app.token.is_none() { paint_backdrop() } else { Task::none() };
         (app, task)
@@ -527,6 +534,12 @@ impl App {
                 // The recording timer and a playing voice message's progress.
                 if self.ui.ticking() {
                     iced::time::every(std::time::Duration::from_millis(100)).map(|_| Message::Ui(UiMsg::Tick))
+                } else {
+                    Subscription::none()
+                },
+                // Typing notes expire after a few seconds.
+                if self.chat.ticking() {
+                    iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::Chat(ChatMsg::TypingTick))
                 } else {
                     Subscription::none()
                 },
@@ -760,6 +773,7 @@ impl App {
                 if self.too_long && self.composer.chars().count() <= MAX_MESSAGE {
                     self.too_long = false;
                 }
+                return self.typed();
             }
             Message::CancelLong => {
                 self.too_long = false;
@@ -792,33 +806,18 @@ impl App {
             Message::UploadLong => {
                 // Like Discord: a message over the limit goes up as message.txt.
                 let content = self.composer.trim().to_owned();
-                let Some(id) = self.channel else { return Task::none() };
+                let Some(channel) = self.channel else { return Task::none() };
                 if content.is_empty() {
                     return Task::none();
                 }
                 self.too_long = false;
                 self.composer.clear();
-                let nonce = self.next_nonce();
-                let attachment = model::Attachment {
-                    filename: "message.txt".into(),
-                    url: String::new(),
-                    preview: None,
-                    width: 0,
-                    height: 0,
-                    size: content.len() as u64,
-                    voice: None,
-                };
-                self.push_pending(id, String::new(), vec![attachment], &nonce);
-                let n2 = nonce.clone();
-                return Task::batch([
-                    Task::perform(net::send_text_file(self.tok(), id, content, nonce), move |r| Message::Sent { channel: id, nonce: n2.clone(), result: r }),
-                    operation::snap_to_end(self.scroll.clone()),
-                    operation::focus(self.input.clone()),
-                ]);
+                let file = net::Upload { name: "message.txt".into(), mime: "text/plain; charset=utf-8".into(), bytes: content.into_bytes().into() };
+                return self.send_out(net::Outgoing { channel, files: vec![file], ..Default::default() }, None);
             }
             Message::Send => {
                 let content = self.composer.trim().to_owned();
-                let Some(id) = self.channel else { return Task::none() };
+                let Some(channel) = self.channel else { return Task::none() };
                 if content.chars().count() > MAX_MESSAGE {
                     self.too_long = true;
                     return Task::none();
@@ -829,46 +828,12 @@ impl App {
                     files.push(net::Upload { name: p.filename.into(), mime: p.mime.into(), bytes });
                     self.paste_error = None;
                 }
-                if !files.is_empty() {
-                    self.composer.clear();
-                    self.ui.upload_error = None;
-                    let nonce = self.next_nonce();
-                    let attachments = files
-                        .iter()
-                        .map(|f| model::Attachment {
-                            filename: f.name.clone(),
-                            url: String::new(),
-                            preview: None,
-                            width: 0,
-                            height: 0,
-                            size: f.bytes.len() as u64,
-                            voice: None,
-                        })
-                        .collect();
-                    self.push_pending(id, content.clone(), attachments, &nonce);
-                    let n2 = nonce.clone();
-                    return Task::batch([
-                        Task::perform(net::send_files(self.tok(), id, content, nonce, files, None), move |r| Message::Sent {
-                            channel: id,
-                            nonce: n2.clone(),
-                            result: r,
-                        }),
-                        operation::snap_to_end(self.scroll.clone()),
-                        // The previews above the box went away, which rebuilds the box.
-                        operation::focus(self.input.clone()),
-                    ]);
-                }
-                if content.is_empty() {
+                if content.is_empty() && files.is_empty() {
                     return Task::none();
                 }
                 self.composer.clear();
-                let nonce = self.next_nonce();
-                self.push_pending(id, content.clone(), Vec::new(), &nonce);
-                let n2 = nonce.clone();
-                return Task::batch([
-                    Task::perform(net::send_message(self.tok(), id, content, nonce), move |r| Message::Sent { channel: id, nonce: n2.clone(), result: r }),
-                    operation::snap_to_end(self.scroll.clone()),
-                ]);
+                self.ui.upload_error = None;
+                return self.send_out(net::Outgoing { channel, content, files, ..Default::default() }, None);
             }
             Message::Sent { channel, nonce, result } => {
                 if let Err(e) = result
@@ -971,6 +936,7 @@ impl App {
             }
             Message::Done => {}
             Message::Ui(m) => return self.update_ui(m),
+            Message::Chat(m) => return self.update_chat(m),
             Message::GuildIconLoaded(url, r) => match r {
                 Ok((round, square)) => {
                     self.faces.insert(format!("{url}#sq"), Img::Ready(square, 96 * 96 * 4));
@@ -1420,7 +1386,13 @@ impl App {
                 if is_dm {
                     store.sort_dms_bump(cid);
                 }
+                let author = m.author_id;
+                let muted = store.channels.get(&cid).is_some_and(|c| c.muted);
+                let looking = self.focused && self.channel == Some(cid);
+                let alert = (!mine && self.ui.notify && self.ui.status != "dnd" && !looking && (mentions_me || (is_dm && !muted))).then(|| store.notification(&m));
                 store.push_message(*m);
+                self.chat.stopped_typing(cid, author);
+                let alert = alert.map_or_else(Task::none, |(title, body)| Task::perform(crate::notify::show(title, body), |_| Message::Done));
                 if self.channel == Some(cid) {
                     let r = store.read.entry(cid).or_default();
                     r.last_read = id;
@@ -1429,21 +1401,29 @@ impl App {
                     return Task::batch([
                         if mine { Task::none() } else { Task::perform(net::ack(tok, cid, id), |_| Message::Done) },
                         self.load_images(),
+                        alert,
                     ]);
                 }
                 let r = store.read.entry(cid).or_default();
                 if mine {
                     r.last_read = id;
                     r.mentions = 0;
-                } else if mentions_me || (is_dm && !store.channels.get(&cid).is_some_and(|c| c.muted)) {
+                } else if mentions_me || (is_dm && !muted) {
                     r.mentions += 1;
                 }
+                return alert;
             }
             Event::MessageUpdate { id, channel, content, msg } => {
                 if let Some(list) = self.store.as_mut().and_then(|s| s.messages.get_mut(&channel))
                     && let Some(m) = list.iter_mut().find(|m| m.id == id) {
                         match msg {
-                            Some(full) => *m = *full,
+                            Some(mut full) => {
+                                // Updates that aren't about reactions can leave them out.
+                                if full.reactions.is_empty() {
+                                    full.reactions = std::mem::take(&mut m.reactions);
+                                }
+                                *m = *full;
+                            }
                             None => {
                                 if let Some(c) = content {
                                     m.content = c;
@@ -1457,7 +1437,22 @@ impl App {
                 if let Some(list) = self.store.as_mut().and_then(|s| s.messages.get_mut(&channel)) {
                     list.retain(|m| m.id != id);
                 }
+                self.chat.forget(id);
             }
+            Event::Reaction { channel, message, user, emoji, add } => {
+                if let Some(store) = &mut self.store {
+                    store.reaction(channel, message, &emoji, user, add);
+                }
+                if self.channel == Some(channel) {
+                    return self.load_images();
+                }
+            }
+            Event::ReactionsCleared { channel, message, emoji } => {
+                if let Some(store) = &mut self.store {
+                    store.clear_reactions(channel, message, emoji.as_ref());
+                }
+            }
+            Event::Typing { channel, user, name } => self.on_typing(channel, user, name),
             Event::MessageAck { channel, message, mentions } => {
                 if let Some(store) = &mut self.store {
                     let r = store.read.entry(channel).or_default();
@@ -1518,34 +1513,56 @@ impl App {
         (((now.saturating_sub(1_420_070_400_000)) << 22) + self.nonce).to_string()
     }
 
+    /// Every way of sending (typed text, files, message.txt, a voice message)
+    /// ends here, so replies and the dimmed preview work the same for all.
+    fn send_out(&mut self, mut out: net::Outgoing, voice: Option<(f32, std::sync::Arc<[f32]>)>) -> Task<Message> {
+        out.nonce = self.next_nonce();
+        out.reply = self.chat.take_reply();
+        let attachments = out
+            .files
+            .iter()
+            .map(|f| model::Attachment { filename: f.name.clone(), url: String::new(), preview: None, width: 0, height: 0, size: f.bytes.len() as u64, voice: voice.clone() })
+            .collect();
+        self.push_pending(&out, attachments);
+        let (channel, nonce) = (out.channel, out.nonce.clone());
+        Task::batch([
+            Task::perform(net::send(self.tok(), out), move |result| Message::Sent { channel, nonce: nonce.clone(), result }),
+            operation::snap_to_end(self.scroll.clone()),
+            // Previews above the box may have gone away, which rebuilds the box.
+            operation::focus(self.input.clone()),
+        ])
+    }
+
     /// Shows our message at once (dimmed) until the gateway echoes it back with the same nonce.
-    fn push_pending(&mut self, channel: u64, content: String, attachments: Vec<model::Attachment>, nonce: &str) {
+    fn push_pending(&mut self, out: &net::Outgoing, attachments: Vec<model::Attachment>) {
         let Some(store) = &mut self.store else { return };
         let me = store.me;
         let name: std::sync::Arc<str> = store.my_name.clone().into();
-        if let Some(list) = store.messages.get_mut(&channel) {
-            list.push_back(Msg {
-                id: 0,
-                channel_id: channel,
-                author_id: me,
-                avatar: store.avatars.get(&me).cloned(),
-                author: name,
-                content,
-                time: chrono::Local::now().format("%H:%M").to_string(),
-                edited: false,
-                attachments,
-                embeds: Vec::new(),
-                mention_ids: Vec::new(),
-                mention_roles: Vec::new(),
-                mention_everyone: false,
-                reply: None,
-                nonce: Some(nonce.to_owned()),
-                kind: 0,
-                look: None,
-                member_roles: None,
-                pending: Some(false),
-            });
-        }
+        let avatar = store.avatars.get(&me).cloned();
+        let Some(list) = store.messages.get_mut(&out.channel) else { return };
+        let reply = out.reply.and_then(|id| list.iter().find(|m| m.id == id)).map(|m| model::Reply { author: m.author.clone(), snippet: crate::markdown::plain(&m.content).chars().take(80).collect() });
+        list.push_back(Msg {
+            id: 0,
+            channel_id: out.channel,
+            author_id: me,
+            avatar,
+            author: name,
+            content: out.content.clone(),
+            time: chrono::Local::now().format("%H:%M").to_string(),
+            edited: false,
+            attachments,
+            embeds: Vec::new(),
+            mention_ids: Vec::new(),
+            mention_roles: Vec::new(),
+            mention_everyone: false,
+            reply,
+            nonce: Some(out.nonce.clone()),
+            kind: 0,
+            look: None,
+            member_roles: None,
+            pending: Some(false),
+            reactions: Vec::new(),
+        });
     }
 
     /// Profile pictures for the people in the open channel and the top of the DM list.
@@ -1724,6 +1741,14 @@ impl App {
                         tasks.push((u.clone(), Task::perform(net::fetch_image(u.clone(), w, h), move |r| Message::ImageLoaded(u.clone(), r))));
                     }
                 }
+            }
+        }
+        let emoji = self.emoji_pictures(list, self.img_window);
+        for u in &emoji {
+            keep.insert(u.as_str());
+            if self.images.get(u).is_none() && !tasks.iter().any(|(x, _)| x == u) {
+                let u = u.clone();
+                tasks.push((u.clone(), Task::perform(net::fetch_image(u.clone(), 48, 48), move |r| Message::ImageLoaded(u.clone(), r))));
             }
         }
         let keep_owned: HashSet<String> = keep.iter().map(|s| s.to_string()).collect();
@@ -2219,8 +2244,11 @@ impl App {
             border: Border { radius: 8.0.into(), ..Border::default() },
             ..Default::default()
         });
-        bottom = bottom.push(composer);
-        container(column![header, messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 16.0, left: 16.0 })]).width(Length::Fill).height(Length::Fill).style(|_| bg(surface(BG))).into()
+        if let Some(r) = self.reply_bar() {
+            bottom = bottom.push(r);
+        }
+        bottom = bottom.push(column![composer, self.under_composer(cid)]);
+        container(column![header, messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 4.0, left: 16.0 })]).width(Length::Fill).height(Length::Fill).style(|_| bg(surface(BG))).into()
     }
 
     fn view_message<'a>(&'a self, store: &'a Store, m: &'a Msg, guild: Option<u64>, grouped: bool) -> Element<'a, Message> {
@@ -2228,7 +2256,15 @@ impl App {
         let mut body = column![].spacing(4);
         if !grouped {
             if let Some(r) = &m.reply {
-                body = body.push(text(format!("↱ {}: {}", r.author, r.snippet)).size(12).color(FAINT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None));
+                // Separate pieces, so an Arabic name doesn't turn the whole line right to left.
+                body = body.push(
+                    row![
+                        text("↱").size(12).color(FAINT),
+                        text(r.author.to_string()).size(12).font(BOLD).color(MUTED).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
+                        text(r.snippet.clone()).size(12).color(FAINT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
+                    ]
+                    .spacing(6),
+                );
             }
             let name_color = store.name_color(guild, m.author_id).map(rgb).unwrap_or(Color::WHITE);
             let mut head = row![text(m.author.to_string()).font(BOLD).color(name_color).shaping(text::Shaping::Advanced)].spacing(8).align_y(Alignment::Center);
@@ -2244,37 +2280,8 @@ impl App {
         } else {
             m.content.clone()
         };
-        if !content.is_empty() {
-            let segs = store.resolve_mentions(&content, guild);
-            let color = match m.pending {
-                Some(false) => MUTED,
-                Some(true) => RED,
-                None => TEXT,
-            };
-            // iced 0.14 draws span backgrounds and underlines in the wrong place on
-            // right-to-left lines, so messages with Arabic/Hebrew text get colour only.
-            let rtl = has_rtl(&content);
-            let starts_rtl = starts_rtl(segs.iter().filter_map(|s| match s {
-                Seg::Text(t) | Seg::Mention(t) => Some(t.as_str()),
-                Seg::Link(_) => None,
-            }));
-            let mut spans = Vec::with_capacity(segs.len() + 1);
-            for s in segs {
-                spans.push(match s {
-                    Seg::Text(t) => span(t).color(color),
-                    Seg::Mention(t) if rtl => span(t).color(MENTION_FG).font(BOLD),
-                    Seg::Mention(t) => span(t).color(MENTION_FG).background(MENTION_BG),
-                    Seg::Link(u) => span(u.clone()).color(LINK).underline(!rtl).link(u),
-                });
-            }
-            if m.edited {
-                spans.push(span(" (edited)").color(FAINT).size(11));
-            }
-            // Fill the width so a right-to-left paragraph lines up on the right.
-            // A message that starts in Arabic reads right to left, so line it up on the right.
-            // (Done with a container: rich_text's own right alignment draws past the edge in iced 0.14.)
-            let rich = rich_text(spans).size(15).on_link_click(Message::Open);
-            body = body.push(if starts_rtl { Element::from(container(rich).align_right(Length::Fill)) } else { rich.into() });
+        if let Some(t) = self.message_text(store, m, guild, content) {
+            body = body.push(t);
         }
         for a in &m.attachments {
             if let Some((secs, levels)) = &a.voice {
@@ -2324,6 +2331,9 @@ impl App {
                 }),
             );
         }
+        if let Some(r) = self.reactions(m) {
+            body = body.push(r);
+        }
         let pad_top = if grouped { 2 } else { 12 };
         let left: Element<'_, Message> = if grouped {
             Space::new().width(48).into()
@@ -2334,7 +2344,7 @@ impl App {
             .padding(Padding { top: pad_top as f32, right: 0.0, bottom: 2.0, left: 0.0 })
             .width(Length::Fill)
             .style(move |_| if mentions_me { bg(MENTION_ROW) } else { container::Style::default() });
-        self.hover_zone(m.author_id, row)
+        self.with_tools(store, m, row.into())
     }
 }
 
