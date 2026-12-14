@@ -200,6 +200,15 @@ fn trim_memory() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn trim_memory() {}
 
+/// The arguments both test modes share: ENDPOINT SERVER_ID CHANNEL_ID USER_ID
+/// SECONDS, made into a join with the session and token tools/fake_voice expects.
+fn test_join(args: &[String]) -> (JoinInfo, u64) {
+    let get = |i: usize| args.get(i).cloned().unwrap_or_default();
+    let num = |i: usize| get(i).parse::<u64>().unwrap_or(0);
+    let info = JoinInfo { server_id: num(3), channel_id: num(4), user_id: num(5), session_id: "test-session".into(), token: "voice-token".into(), endpoint: get(2) };
+    (info, num(6).max(1))
+}
+
 /// `rusdcord --voice-test ENDPOINT SERVER_ID CHANNEL_ID USER_ID SECONDS [mute-after-secs]`:
 /// joins a call without the UI and prints voice events. Used to test against
 /// tools/fake_voice; the voice token is "voice-token".
@@ -207,10 +216,7 @@ pub fn test_cli(args: &[String]) -> bool {
     if args.get(1).map(String::as_str) != Some("--voice-test") {
         return false;
     }
-    let get = |i: usize| args.get(i).cloned().unwrap_or_default();
-    let num = |i: usize| get(i).parse::<u64>().unwrap_or(0);
-    let info = JoinInfo { server_id: num(3), channel_id: num(4), user_id: num(5), session_id: "test-session".into(), token: "voice-token".into(), endpoint: get(2) };
-    let secs = num(6).max(1);
+    let (info, secs) = test_join(args);
     let mute_after = args.get(7).and_then(|a| a.parse::<u64>().ok());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
     rt.block_on(async move {
@@ -249,11 +255,8 @@ pub fn stream_test_cli(args: &[String]) -> bool {
     if args.get(1).map(String::as_str) != Some("--stream-test") {
         return false;
     }
-    let get = |i: usize| args.get(i).cloned().unwrap_or_default();
-    let num = |i: usize| get(i).parse::<u64>().unwrap_or(0);
-    let info = JoinInfo { server_id: num(3), channel_id: num(4), user_id: num(5), session_id: "test-session".into(), token: "voice-token".into(), endpoint: get(2) };
-    let secs = num(6).max(1);
-    let share = get(7) == "share";
+    let (info, secs) = test_join(args);
+    let share = args.get(7).is_some_and(|a| a == "share");
     let save = args.get(8).cloned();
     let media = if share {
         match crate::video::capture::start() {

@@ -184,27 +184,15 @@ fn status_label(s: &str) -> &'static str {
 fn status_dot<'a>(s: &str, size: f32, ring: Color) -> Element<'a, Message> {
     let c = status_color(s);
     let inner: Element<'a, Message> = match s {
-        "dnd" => container(container(Space::new()).width(size * 0.5).height(size * 0.16).style(move |_| container::Style {
-            background: Some(Background::Color(ring)),
-            border: Border { radius: 2.0.into(), ..Border::default() },
-            ..Default::default()
-        }))
+        "dnd" => container(container(Space::new()).width(size * 0.5).height(size * 0.16).style(move |_| rounded(ring, 2.0)))
         .center(size)
         .into(),
-        "invisible" | "offline" => container(container(Space::new()).width(size * 0.4).height(size * 0.4).style(move |_| container::Style {
-            background: Some(Background::Color(ring)),
-            border: Border { radius: (size * 0.2).into(), ..Border::default() },
-            ..Default::default()
-        }))
+        "invisible" | "offline" => container(container(Space::new()).width(size * 0.4).height(size * 0.4).style(move |_| rounded(ring, size * 0.2)))
         .center(size)
         .into(),
         "idle" => container(
             // The moon: a smaller ring-coloured circle bites into the top left.
-            container(Space::new()).width(size * 0.5).height(size * 0.5).style(move |_| container::Style {
-                background: Some(Background::Color(ring)),
-                border: Border { radius: (size * 0.25).into(), ..Border::default() },
-                ..Default::default()
-            }),
+            container(Space::new()).width(size * 0.5).height(size * 0.5).style(move |_| rounded(ring, size * 0.25)),
         )
         .width(size)
         .height(size)
@@ -215,7 +203,7 @@ fn status_dot<'a>(s: &str, size: f32, ring: Color) -> Element<'a, Message> {
     container(inner)
         .width(size)
         .height(size)
-        .style(move |_| container::Style { background: Some(Background::Color(c)), border: Border { radius: (size / 2.0).into(), ..Border::default() }, ..Default::default() })
+        .style(move |_| rounded(c, size / 2.0))
         .padding(0)
         .into()
 }
@@ -224,7 +212,7 @@ fn status_dot<'a>(s: &str, size: f32, ring: Color) -> Element<'a, Message> {
 fn call_button<'a>(icon: Icon, tint: Tint, on: bool, tip: &'static str, msg: Option<Message>) -> Element<'a, Message> {
     let b = button(container(image(crate::icons::get(icon, tint)).width(24).height(24)).center(56)).padding(0).style(move |_, s| {
         let base = if on { Color::from_rgb8(0xfb, 0xfb, 0xfb) } else { Color::from_rgb8(0x2b, 0x2d, 0x31) };
-        let base = if matches!(s, button::Status::Hovered | button::Status::Pressed) && !on { Color::from_rgb8(0x3a, 0x3c, 0x42) } else { base };
+        let base = if hot(s) && !on { Color::from_rgb8(0x3a, 0x3c, 0x42) } else { base };
         let base = if matches!(s, button::Status::Disabled) { Color::from_rgb8(0x1e, 0x1f, 0x22) } else { base };
         button::Style { background: Some(Background::Color(base)), border: Border { radius: 28.0.into(), ..Border::default() }, ..Default::default() }
     });
@@ -232,7 +220,7 @@ fn call_button<'a>(icon: Icon, tint: Tint, on: bool, tip: &'static str, msg: Opt
         Some(m) => b.on_press(m),
         None => b,
     };
-    tooltip(b, container(text(tip).size(13)).padding([6, 10]).style(tip_style), tooltip::Position::Top).into()
+    with_tip(b, tip)
 }
 
 fn tip_style(_: &Theme) -> container::Style {
@@ -245,18 +233,11 @@ fn tip_style(_: &Theme) -> container::Style {
 }
 
 fn panel_button<'a>(icon: Icon, tint: Tint, on: bool, tip: &'static str, msg: Message) -> Element<'a, Message> {
-    let b = button(container(image(crate::icons::get(icon, tint)).width(20).height(20)).center(32)).padding(0).on_press(msg).style(move |_, s| button::Style {
-        background: if on {
-            Some(Background::Color(Color::from_rgba8(0xf2, 0x3f, 0x43, 0.15)))
-        } else if matches!(s, button::Status::Hovered | button::Status::Pressed) {
-            Some(Background::Color(Color::from_rgb8(0x3d, 0x3e, 0x45)))
-        } else {
-            None
-        },
-        border: Border { radius: 6.0.into(), ..Border::default() },
-        ..Default::default()
-    });
-    tooltip(b, container(text(tip).size(13)).padding([6, 10]).style(tip_style), tooltip::Position::Top).into()
+    with_tip(icon_button(icon, tint, on, msg), tip)
+}
+
+fn with_tip<'a>(e: impl Into<Element<'a, Message>>, tip: &'static str) -> Element<'a, Message> {
+    tooltip(e, container(text(tip).size(13)).padding([6, 10]).style(tip_style), tooltip::Position::Top).into()
 }
 
 fn pick_menu_style(_: &Theme) -> iced::overlay::menu::Style {
@@ -280,13 +261,18 @@ fn menu_style(_: &Theme) -> container::Style {
 }
 
 fn menu_item(s: button::Status, danger: bool) -> button::Style {
-    let hot = matches!(s, button::Status::Hovered | button::Status::Pressed);
+    let hot = hot(s);
     button::Style {
         background: hot.then_some(Background::Color(if danger { RED } else { ACCENT })),
         text_color: if danger && !hot { RED } else if hot { Color::WHITE } else { TEXT },
         border: Border { radius: 4.0.into(), ..Border::default() },
         ..Default::default()
     }
+}
+
+/// A faint line between groups in menus and settings.
+fn divider<'a>() -> Element<'a, Message> {
+    container(Space::new().height(1)).width(Length::Fill).style(|_| bg(Color::from_rgba8(255, 255, 255, 0.06))).into()
 }
 
 fn mmss(secs: f32) -> String {
@@ -572,7 +558,7 @@ impl App {
             0
         };
         let pill = container(Space::new().width(4).height(pill_h))
-            .style(|_| container::Style { background: Some(Background::Color(Color::WHITE)), border: Border { radius: 2.0.into(), ..Border::default() }, ..Default::default() });
+            .style(|_| rounded(Color::WHITE, 2.0));
         let mut stack = iced::widget::Stack::new().push(b);
         if mentions > 0 {
             stack = stack.push(container(badge(mentions)).align_right(48).align_bottom(48));
@@ -597,11 +583,7 @@ impl App {
         };
         let avatar = iced::widget::Stack::new()
             .push(container(face).center(36))
-            .push(container(container(status_dot(shown, 10.0, PANEL)).padding(3).style(|_| container::Style {
-                background: Some(Background::Color(PANEL)),
-                border: Border { radius: 8.0.into(), ..Border::default() },
-                ..Default::default()
-            }))
+            .push(container(container(status_dot(shown, 10.0, PANEL)).padding(3).style(|_| rounded(PANEL, 8.0)))
             .align_right(38)
             .align_bottom(38));
         let sub = match self.status {
@@ -626,7 +608,7 @@ impl App {
         .width(Length::Fill)
         .on_press(Message::Ui(UiMsg::StatusMenu))
         .style(|_, s| button::Style {
-            background: matches!(s, button::Status::Hovered | button::Status::Pressed).then(|| Background::Color(Color::from_rgb8(0x3d, 0x3e, 0x45))),
+            background: hot(s).then(|| Background::Color(Color::from_rgb8(0x3d, 0x3e, 0x45))),
             border: Border { radius: 6.0.into(), ..Border::default() },
             ..Default::default()
         });
@@ -672,7 +654,7 @@ impl App {
             container(
                 column![
                     item("online", ""),
-                    container(Space::new().height(1)).width(Length::Fill).style(|_| bg(Color::from_rgba8(255, 255, 255, 0.06))),
+                    divider(),
                     item("idle", ""),
                     item("dnd", "You will not receive desktop notifications"),
                     item("invisible", "You will appear offline"),
@@ -707,7 +689,7 @@ impl App {
             item("Appearance", Page::Appearance),
             item("Voice & Audio", Page::Voice),
             Space::new().height(8),
-            container(Space::new().height(1)).width(Length::Fill).style(|_| bg(Color::from_rgba8(255, 255, 255, 0.06))),
+            divider(),
             button(text("Log Out").size(15)).width(Length::Fill).padding([6, 10]).on_press(Message::Logout).style(|_, s| menu_item(s, true)),
             Space::new().height(8),
             text(format!("rusdcord {}", env!("CARGO_PKG_VERSION"))).size(12).color(FAINT),
@@ -754,11 +736,7 @@ impl App {
             border: Border { radius: iced::border::Radius::default().top(8.0), ..Border::default() },
             ..Default::default()
         });
-        let ring = container(face).padding(6).style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgb8(0x1e, 0x1f, 0x22))),
-            border: Border { radius: 60.0.into(), ..Border::default() },
-            ..Default::default()
-        });
+        let ring = container(face).padding(6).style(|_| rounded(Color::from_rgb8(0x1e, 0x1f, 0x22), 60.0));
         let field = |label: &'static str, value: String, extra: Option<Element<'a, Message>>| {
             let mut r = row![column![text(label).size(12).font(BOLD).color(MUTED), text(value).size(15).color(TEXT).shaping(text::Shaping::Advanced)].spacing(2).width(Length::Fill)];
             if let Some(e) = extra {
@@ -793,7 +771,7 @@ impl App {
         )
         .padding(16)
         .width(Length::Fill)
-        .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() });
+        .style(|_| rounded(BG_SIDE, 8.0));
         let card = container(
             column![
                 banner,
@@ -815,7 +793,7 @@ impl App {
             .spacing(0),
         )
         .width(Length::Fill)
-        .style(|_| container::Style { background: Some(Background::Color(Color::from_rgb8(0x1e, 0x1f, 0x22))), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() });
+        .style(|_| rounded(Color::from_rgb8(0x1e, 0x1f, 0x22), 8.0));
         column![
             text("My Account").size(20).font(BOLD).color(Color::WHITE),
             card,
@@ -974,7 +952,7 @@ impl App {
                     .padding(0)
                     .on_press(Message::LeaveVoice)
                     .style(|_, s| {
-                        let c = if matches!(s, button::Status::Hovered | button::Status::Pressed) { Color::from_rgb8(0xa1, 0x28, 0x29) } else { Color::from_rgb8(0xda, 0x37, 0x3c) };
+                        let c = if hot(s) { Color::from_rgb8(0xa1, 0x28, 0x29) } else { Color::from_rgb8(0xda, 0x37, 0x3c) };
                         button::Style { background: Some(Background::Color(c)), border: Border { radius: 28.0.into(), ..Border::default() }, ..Default::default() }
                     }),
                 container(text("Disconnect").size(13)).padding([6, 10]).style(tip_style),
@@ -1012,7 +990,7 @@ impl App {
     }
 
     fn call_tile<'a>(&'a self, store: &'a Store, user: u64, st: model::VoiceState, face_size: f32) -> Element<'a, Message> {
-        let name = store.users.get(&user).map(|n| n.to_string()).unwrap_or_else(|| "Someone".into());
+        let name = store.name(user).to_string();
         let talking = self.speaking.contains(&user);
         let face = self.dressed_face(store, user, store.avatars.get(&user).map(|a| &**a), &name, face_size);
         let mut tag = row![text(name).size(13).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)].spacing(6).align_y(Alignment::Center);
@@ -1021,11 +999,7 @@ impl App {
         } else if st.muted {
             tag = tag.push(image(crate::icons::get(Icon::MicOff, Tint::Red)).width(14).height(14));
         }
-        let tag = container(tag).padding([3, 8]).style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba8(0, 0, 0, 0.55))),
-            border: Border { radius: 6.0.into(), ..Border::default() },
-            ..Default::default()
-        });
+        let tag = container(tag).padding([3, 8]).style(|_| rounded(Color::from_rgba8(0, 0, 0, 0.55), 6.0));
         let mut stack = iced::widget::Stack::new()
             .push(container(face).center(Length::Fill))
             .push(container(tag).align_left(Length::Fill).align_bottom(Length::Fill).padding(10));
@@ -1114,7 +1088,7 @@ impl App {
                     .width(150)
                     .padding(8)
                     .clip(true)
-                    .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() }),
+                    .style(|_| rounded(BG_SIDE, 8.0)),
                 );
             }
             out.push(scrollable(r).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4))).into());
@@ -1122,18 +1096,10 @@ impl App {
         if let Some(rec) = &self.ui.recording {
             let secs = rec.started.elapsed().as_secs_f32();
             let level = f32::from_bits(rec.level.load(Ordering::Relaxed));
-            let dot = container(Space::new().width(10).height(10)).style(|_| container::Style {
-                background: Some(Background::Color(RED)),
-                border: Border { radius: 5.0.into(), ..Border::default() },
-                ..Default::default()
-            });
-            let meter = container(container(Space::new()).width(160.0 * level.clamp(0.02, 1.0)).height(6).style(|_| container::Style {
-                background: Some(Background::Color(GREEN)),
-                border: Border { radius: 3.0.into(), ..Border::default() },
-                ..Default::default()
-            }))
+            let dot = container(Space::new().width(10).height(10)).style(|_| rounded(RED, 5.0));
+            let meter = container(container(Space::new()).width(160.0 * level.clamp(0.02, 1.0)).height(6).style(|_| rounded(GREEN, 3.0)))
             .width(160)
-            .style(|_| container::Style { background: Some(Background::Color(BG_RAIL)), border: Border { radius: 3.0.into(), ..Border::default() }, ..Default::default() });
+            .style(|_| rounded(BG_RAIL, 3.0));
             out.push(
                 container(
                     row![
@@ -1148,7 +1114,7 @@ impl App {
                     .align_y(Alignment::Center),
                 )
                 .padding([8, 12])
-                .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() })
+                .style(|_| rounded(BG_SIDE, 8.0))
                 .into(),
             );
         }
@@ -1171,7 +1137,7 @@ impl App {
                 border: Border { radius: 16.0.into(), ..Border::default() },
                 ..Default::default()
             });
-        // Squeeze the waveform into 40 bars.
+        // Discord sends far more loudness steps than fit; 40 bars is what its own player shows.
         const BARS: usize = 40;
         let mut wave = row![].spacing(2).align_y(Alignment::Center).height(28);
         for i in 0..BARS {
@@ -1183,16 +1149,12 @@ impl App {
                 levels[a0..a1].iter().cloned().fold(0.0, f32::max)
             };
             let done = (i as f32 + 0.5) / BARS as f32 <= frac;
-            wave = wave.push(container(Space::new()).width(3).height((v * 24.0).max(3.0)).style(move |_| container::Style {
-                background: Some(Background::Color(if done { Color::WHITE } else { Color::from_rgb8(0x8a, 0x8f, 0xc9) })),
-                border: Border { radius: 1.5.into(), ..Border::default() },
-                ..Default::default()
-            }));
+            wave = wave.push(container(Space::new()).width(3).height((v * 24.0).max(3.0)).style(move |_| rounded(if done { Color::WHITE } else { Color::from_rgb8(0x8a, 0x8f, 0xc9) }, 1.5)));
         }
         let time = if playing.is_some() { mmss(seconds * frac) } else { mmss(seconds) };
         container(row![play, wave, text(time).size(13).color(TEXT)].spacing(10).align_y(Alignment::Center))
             .padding([8, 12])
-            .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 22.0.into(), ..Border::default() }, ..Default::default() })
+            .style(|_| rounded(BG_SIDE, 22.0))
             .into()
     }
 
@@ -1260,15 +1222,11 @@ impl App {
             info = info.push(
                 row![
                     container(row![
-                        container(Space::new()).width(Length::FillPortion((frac * 1000.0).max(1.0) as u16)).height(8).style(|_| container::Style {
-                            background: Some(Background::Color(ACCENT)),
-                            border: Border { radius: 4.0.into(), ..Border::default() },
-                            ..Default::default()
-                        }),
+                        container(Space::new()).width(Length::FillPortion((frac * 1000.0).max(1.0) as u16)).height(8).style(|_| rounded(ACCENT, 4.0)),
                         Space::new().width(Length::FillPortion(((1.0 - frac) * 1000.0) as u16)),
                     ])
                     .width(Length::Fill)
-                    .style(|_| container::Style { background: Some(Background::Color(BG_RAIL)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() }),
+                    .style(|_| rounded(BG_RAIL, 4.0)),
                     text(format!("{}%", (frac * 100.0).round())).size(12).color(MUTED),
                 ]
                 .spacing(8)

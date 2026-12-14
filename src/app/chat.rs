@@ -215,10 +215,8 @@ impl App {
         if user == store.me {
             return;
         }
-        let name: Arc<str> = match name.or_else(|| store.users.get(&user).map(|n| n.to_string())) {
-            Some(n) => n.into(),
-            None => "Someone".into(),
-        };
+        // The event carries the server nickname; in DMs it has none.
+        let name: Arc<str> = name.map_or_else(|| store.name(user), Into::into);
         let list = self.chat.typing.entry(channel).or_default();
         list.retain(|(u, ..)| *u != user);
         list.push((user, name, Instant::now()));
@@ -287,7 +285,7 @@ impl App {
                     let code = container(text(code).font(Font::MONOSPACE).size(13).color(TEXT).shaping(text::Shaping::Advanced))
                         .padding(8)
                         .width(Length::Fill)
-                        .style(|_| container::Style { background: Some(Background::Color(CODE_BG)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() });
+                        .style(|_| rounded(CODE_BG, 4.0));
                     if edited { column![code, edited_note()].into() } else { code.into() }
                 }
                 Block::Text(line, runs) => self.text_line(store, m.id, guild, line, runs, base, rtl, edited),
@@ -336,11 +334,7 @@ impl App {
         // A container, not rich_text's own alignment: that draws past the edge in iced 0.14.
         let el: Element<'a, Message> = if right { container(rich).align_right(Length::Fill).into() } else { rich.into() };
         if line == Line::Quote {
-            let bar = container(Space::new()).width(4).height(Length::Fill).style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb8(0x4e, 0x50, 0x58))),
-                border: Border { radius: 2.0.into(), ..Border::default() },
-                ..Default::default()
-            });
+            let bar = container(Space::new()).width(4).height(Length::Fill).style(|_| rounded(Color::from_rgb8(0x4e, 0x50, 0x58), 2.0));
             return row![bar, el].spacing(10).height(Length::Shrink).into();
         }
         el
@@ -472,7 +466,7 @@ impl App {
                 .align_y(Alignment::Center),
             )
             .padding([6, 12])
-            .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() })
+            .style(|_| rounded(BG_SIDE, 8.0))
             .into(),
         )
     }

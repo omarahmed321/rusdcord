@@ -50,9 +50,9 @@ pub fn theme(_: &App) -> Theme {
 
 // ---------- image cache ----------
 
-/// Decoded pictures are kept under this many bytes of RGBA, oldest out first.
-/// Decoded pictures kept in memory. Past this the oldest are dropped (they come
-/// back from the media proxy, already shrunk, if you scroll to them again).
+/// Bytes of decoded RGBA kept in memory. Past this the oldest go: they come back
+/// from the media proxy, already shrunk, if you scroll to them again, which is
+/// cheaper than holding a long chat's pictures in RAM.
 const IMAGE_BUDGET: usize = 16 * 1024 * 1024;
 /// Pictures load for this many of the newest messages, plus what you scroll to.
 const IMAGE_WINDOW: usize = 20;
@@ -70,7 +70,19 @@ enum Img {
 }
 
 impl Img {
-    /// Bytes of pixels held.
+    fn loaded(r: Result<image::Handle, String>) -> Img {
+        match r {
+            // net decodes every picture to RGBA, so the size is known exactly.
+            Ok(h @ image::Handle::Rgba { width, height, .. }) => {
+                let n = width as usize * height as usize * 4;
+                Img::Ready(h, n)
+            }
+            Ok(h) => Img::Ready(h, 0),
+            Err(_) => Img::Failed,
+        }
+    }
+
+    /// Bytes of pixels held, for the memory budget.
     fn weight(&self) -> usize {
         match self {
             Img::Ready(_, n) => *n,
@@ -111,14 +123,17 @@ impl Images {
         let mut freed = false;
         while self.bytes > IMAGE_BUDGET {
             let Some(old) = self.order.pop_front() else { break };
-            if let Some(img) = self.map.remove(&old) {
-                self.bytes -= img.weight();
-                freed = true;
-            }
+            freed |= self.evict(&old);
         }
         if freed {
             trim_heap();
         }
+    }
+
+    fn evict(&mut self, url: &str) -> bool {
+        let Some(img) = self.map.remove(url) else { return false };
+        self.bytes -= img.weight();
+        true
     }
 
     /// Forgets pictures not in `keep` once over half the budget.
@@ -126,15 +141,12 @@ impl Images {
         if self.bytes < IMAGE_BUDGET / 2 {
             return;
         }
-        let drop: Vec<String> = self.order.iter().filter(|u| !keep.contains(u.as_str())).cloned().collect();
-        let freed = !drop.is_empty();
-        for u in drop {
-            if let Some(img) = self.map.remove(&u) {
-                self.bytes -= img.weight();
-            }
-            self.order.retain(|x| *x != u);
+        let gone: Vec<String> = self.order.iter().filter(|u| !keep.contains(u.as_str())).cloned().collect();
+        for u in &gone {
+            self.evict(u);
         }
-        if freed {
+        self.order.retain(|u| keep.contains(u.as_str()));
+        if !gone.is_empty() {
             trim_heap();
         }
     }
@@ -154,7 +166,6 @@ pub fn trim_heap() {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn trim_heap() {}
-
 
 // ---------- state ----------
 
@@ -183,7 +194,6 @@ enum Qr {
     Ended(String),
 }
 
-/// The call we're in or joining.
 /// A screen share connection: our own (Go Live) or one we watch.
 struct StreamSession {
     key: String,
@@ -214,6 +224,7 @@ impl std::fmt::Debug for Picked {
     }
 }
 
+/// The call we're in or joining.
 struct VoiceSession {
     guild: Option<u64>,
     channel: u64,
@@ -397,14 +408,9 @@ fn save_setting(key: &str, value: &str) {
 }
 
 fn load_anim_mode() -> AnimMode {
-    if let Some(v) = std::env::var_os("RUSDCORD_ANIMATE") {
-        return match v.to_str() {
-            Some("always") => AnimMode::Always,
-            Some("off") => AnimMode::Off,
-            _ => AnimMode::Hover,
-        };
-    }
-    match setting("animate").as_deref() {
+    // The variable wins over the saved choice so tests and screenshots don't
+    // depend on what someone picked in settings.
+    match std::env::var("RUSDCORD_ANIMATE").ok().or_else(|| setting("animate")).as_deref() {
         Some("always") => AnimMode::Always,
         Some("off") => AnimMode::Off,
         _ => AnimMode::Hover,
@@ -843,32 +849,8 @@ impl App {
                             m.embeds.push((Some("Not sent".into()), Some(e), None));
                         }
             }
-            Message::ImageLoaded(url, r) => {
-                let img = match r {
-                    Ok(h) => {
-                        let n = match &h {
-                            image::Handle::Rgba { width, height, .. } => (*width as usize) * (*height as usize) * 4,
-                            _ => 0,
-                        };
-                        Img::Ready(h, n)
-                    }
-                    Err(_) => Img::Failed,
-                };
-                self.images.insert(url, img);
-            }
-            Message::FaceLoaded(url, r) | Message::ExtraLoaded(url, r) => {
-                let img = match r {
-                    Ok(h) => {
-                        let n = match &h {
-                            image::Handle::Rgba { width, height, .. } => (*width as usize) * (*height as usize) * 4,
-                            _ => 64 * 64 * 4,
-                        };
-                        Img::Ready(h, n)
-                    }
-                    Err(_) => Img::Failed,
-                };
-                self.faces.insert(url, img);
-            }
+            Message::ImageLoaded(url, r) => self.images.insert(url, Img::loaded(r)),
+            Message::FaceLoaded(url, r) | Message::ExtraLoaded(url, r) => self.faces.insert(url, Img::loaded(r)),
             Message::Open(url) => {
                 if url.starts_with("https://") || url.starts_with("http://") {
                     let _ = open::that_detached(url);
@@ -1137,6 +1119,14 @@ impl App {
         v.call = Some(crate::voice::start(info, v.controls.clone()));
     }
 
+    /// The screen share a stream event is about: ours (true) or the one we watch.
+    fn stream_mut(&mut self, key: &str) -> Option<(bool, &mut StreamSession)> {
+        if let Some(st) = self.sharing.as_mut().filter(|s| s.key == key) {
+            return Some((true, st));
+        }
+        self.watching.as_mut().filter(|s| s.key == key).map(|st| (false, st))
+    }
+
     /// Starts a screen share connection once its server, token and our session are known.
     fn connect_stream(&mut self, share: bool) {
         let Some(store) = &self.store else { return };
@@ -1321,34 +1311,20 @@ impl App {
                 return self.load_faces();
             }
             Event::StreamCreate { key, rtc_server } => {
-                let mut connect = None;
-                for (share, slot) in [(true, &mut self.sharing), (false, &mut self.watching)] {
-                    if let Some(st) = slot
-                        && st.key == key
-                    {
-                        st.rtc_server = Some(rtc_server);
-                        connect = Some(share);
-                    }
-                }
-                if let Some(share) = connect {
+                if let Some((share, st)) = self.stream_mut(&key) {
+                    st.rtc_server = Some(rtc_server);
                     if share {
+                        // Discord creates a Go Live paused; we start sending right away.
                         gateway::stream_set_paused(&key, false);
                     }
                     self.connect_stream(share);
                 }
             }
             Event::StreamServer { key, token, endpoint } => {
-                let mut connect = None;
-                for (share, slot) in [(true, &mut self.sharing), (false, &mut self.watching)] {
-                    if let Some(st) = slot
-                        && st.key == key
-                    {
-                        st.call = None;
-                        st.server = Some((token.clone(), endpoint.clone()));
-                        connect = Some(share);
-                    }
-                }
-                if let Some(share) = connect {
+                if let Some((share, st)) = self.stream_mut(&key) {
+                    // A new server means the old connection is dead; drop it before reconnecting.
+                    st.call = None;
+                    st.server = Some((token, endpoint));
                     self.connect_stream(share);
                 }
             }
@@ -1505,8 +1481,8 @@ impl App {
         if needs { Task::perform(net::ack(self.tok(), id, last), |_| Message::Done) } else { Task::none() }
     }
 
-    /// Starts downloads for pictures in the open channel; forgets others when over budget.
-    /// A nonce in Discord's own shape: a snowflake for "now".
+    /// A nonce in Discord's own shape, a snowflake for "now": the echo of a sent
+    /// message carries it back, which is how the dimmed preview finds its real copy.
     fn next_nonce(&mut self) -> String {
         self.nonce += 1;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -1724,6 +1700,7 @@ impl App {
         }
     }
 
+    /// Starts downloads for pictures in the open channel; forgets others when over budget.
     fn load_images(&mut self) -> Task<Message> {
         let faces = self.load_faces();
         let Some(id) = self.channel else { return faces };
@@ -1811,7 +1788,7 @@ impl App {
 
         // Left: email + password (or the 2-step code), like Discord's main form.
         let mut left = column![
-            container(logo_placeholder()).center_x(Length::Fill),
+            container(logo(56.0)).center_x(Length::Fill),
             Space::new().height(4),
             container(text("Welcome back!").size(24).font(BOLD).color(Color::WHITE)).center_x(Length::Fill),
             container(text("Log in to rusdcord").size(15).color(Color::from_rgb8(0xb5, 0xba, 0xc1))).center_x(Length::Fill),
@@ -1843,11 +1820,7 @@ impl App {
         // Right: the QR code, like Discord's, with token login under it.
         let sub = Color::from_rgb8(0xb5, 0xba, 0xc1);
         let qr_box = |inner: Element<'static, Message>| {
-            container(inner).width(QR_SIDE).height(QR_SIDE).center(QR_SIDE).style(|_| container::Style {
-                background: Some(Background::Color(Color::WHITE)),
-                border: Border { radius: 8.0.into(), ..Border::default() },
-                ..Default::default()
-            })
+            container(inner).width(QR_SIDE).height(QR_SIDE).center(QR_SIDE).style(|_| rounded(Color::WHITE, 8.0))
         };
         let small = |t: String| text(t).size(13).color(Color::from_rgb8(0x5c, 0x5e, 0x66)).center();
         let (qr_inner, qr_title, qr_sub): (Element<'_, Message>, &str, String) = match &l.qr {
@@ -1900,7 +1873,7 @@ impl App {
                 ..Default::default()
             });
         let wordmark = container(
-            row![logo_mark(), text("rusdcord").size(18).font(BOLD).color(Color::WHITE)].spacing(10).align_y(Alignment::Center),
+            row![logo(30.0), text("rusdcord").size(18).font(BOLD).color(Color::WHITE)].spacing(10).align_y(Alignment::Center),
         )
         .padding([20, 28]);
         if let Some(h) = &l.backdrop {
@@ -2055,7 +2028,7 @@ impl App {
     /// Someone's screen share, filling the main area.
     fn view_stream<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
         let Some(w) = &self.watching else { return Space::new().into() };
-        let name = store.users.get(&w.user).map(|n| n.to_string()).unwrap_or_else(|| "Someone".into());
+        let name = store.name(w.user).to_string();
         let mut head = row![live_pill(), text(format!("Watching {name}")).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -2098,7 +2071,7 @@ impl App {
         let Some(cid) = self.channel else {
             return container(
                 column![
-                    logo_placeholder(),
+                    logo(56.0),
                     Space::new().height(6),
                     text("Pick a conversation").size(20).font(BOLD).color(Color::WHITE),
                     text("Choose a direct message or a server on the left to start chatting.").size(14).color(MUTED),
@@ -2215,7 +2188,7 @@ impl App {
                     .align_y(Alignment::Center),
                 )
                 .padding(10)
-                .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() }),
+                .style(|_| rounded(BG_SIDE, 8.0)),
             );
         }
         if let Some(e) = &self.paste_error {
@@ -2233,17 +2206,13 @@ impl App {
                     .align_y(Alignment::Center),
                 )
                 .padding([8, 12])
-                .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() }),
+                .style(|_| rounded(BG_SIDE, 8.0)),
             );
         }
         for extra in self.composer_extras() {
             bottom = bottom.push(extra);
         }
-        let composer = container(composer).padding(Padding { top: 0.0, right: 4.0, bottom: 0.0, left: 14.0 }).style(|_| container::Style {
-            background: Some(Background::Color(BG_INPUT)),
-            border: Border { radius: 8.0.into(), ..Border::default() },
-            ..Default::default()
-        });
+        let composer = container(composer).padding(Padding { top: 0.0, right: 4.0, bottom: 0.0, left: 14.0 }).style(|_| rounded(BG_INPUT, 8.0));
         if let Some(r) = self.reply_bar() {
             bottom = bottom.push(r);
         }
@@ -2368,10 +2337,31 @@ fn bg(c: Color) -> container::Style {
     container::Style { background: Some(Background::Color(c)), ..Default::default() }
 }
 
+fn rounded(c: Color, radius: f32) -> container::Style {
+    container::Style { background: Some(Background::Color(c)), border: Border { radius: radius.into(), ..Border::default() }, ..Default::default() }
+}
+
+/// Hover and press look the same, like Discord's buttons.
+fn hot(s: button::Status) -> bool {
+    matches!(s, button::Status::Hovered | button::Status::Pressed)
+}
+
 fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
+    field_style(status, BG_INPUT, ACCENT, 8.0)
+}
+
+/// The sign-in fields follow Discord's login page: darker, squarer, blue when focused.
+fn login_input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
+    field_style(status, BG_RAIL, LINK, 3.0)
+}
+
+/// A text field that shows focus as a coloured edge; unfocused, the edge
+/// matches the fill so the size doesn't change.
+fn field_style(status: text_input::Status, fill: Color, focus: Color, radius: f32) -> text_input::Style {
+    let edge = if matches!(status, text_input::Status::Focused { .. }) { focus } else { fill };
     text_input::Style {
-        background: Background::Color(BG_INPUT),
-        border: Border { color: if matches!(status, text_input::Status::Focused { .. }) { ACCENT } else { BG_INPUT }, width: 1.0, radius: 8.0.into() },
+        background: Background::Color(fill),
+        border: Border { color: edge, width: 1.0, radius: radius.into() },
         icon: MUTED,
         placeholder: FAINT,
         value: TEXT,
@@ -2382,7 +2372,7 @@ fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
 fn item_style(selected: bool, s: button::Status) -> button::Style {
     let background = if selected {
         Some(Background::Color(SELECTED))
-    } else if matches!(s, button::Status::Hovered | button::Status::Pressed) {
+    } else if hot(s) {
         Some(Background::Color(HOVER))
     } else {
         None
@@ -2390,43 +2380,14 @@ fn item_style(selected: bool, s: button::Status) -> button::Style {
     button::Style { background, text_color: TEXT, border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() }
 }
 
-/// Placeholder for the rusdcord logo (to be designed). Swap this for an image later.
-fn logo_placeholder<'a>() -> Element<'a, Message> {
-    container(text("rd").size(22).font(BOLD).color(Color::WHITE))
-        .center(56)
-        .style(|_| container::Style {
-            background: Some(Background::Color(ACCENT)),
-            border: Border { radius: 16.0.into(), ..Border::default() },
-            ..Default::default()
-        })
-        .into()
-}
-
-/// The small logo for the corner of the sign-in screen (a placeholder until the real logo).
-fn logo_mark<'a>() -> Element<'a, Message> {
-    container(text("rd").size(13).font(BOLD).color(Color::WHITE))
-        .center(30)
-        .style(|_| container::Style {
-            background: Some(Background::Color(ACCENT)),
-            border: Border { radius: 9.0.into(), ..Border::default() },
-            ..Default::default()
-        })
-        .into()
-}
-
-fn login_input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
-    text_input::Style {
-        background: Background::Color(BG_RAIL),
-        border: Border { color: if matches!(status, text_input::Status::Focused { .. }) { LINK } else { BG_RAIL }, width: 1.0, radius: 3.0.into() },
-        icon: MUTED,
-        placeholder: FAINT,
-        value: TEXT,
-        selection: Color::from_rgba8(0x58, 0x65, 0xf2, 0.5),
-    }
+/// Stand-in for the rusdcord logo, which is still being designed; the one
+/// place to swap for the picture later. `side` is the square's size in pixels.
+fn logo<'a>(side: f32) -> Element<'a, Message> {
+    container(text("rd").size(side * 0.4).font(BOLD).color(Color::WHITE)).center(side).style(move |_| rounded(ACCENT, side * 0.3)).into()
 }
 
 fn primary_style(s: button::Status) -> button::Style {
-    let c = if matches!(s, button::Status::Hovered | button::Status::Pressed) { Color::from_rgb8(0x47, 0x52, 0xc4) } else { ACCENT };
+    let c = if hot(s) { Color::from_rgb8(0x47, 0x52, 0xc4) } else { ACCENT };
     button::Style { background: Some(Background::Color(c)), text_color: Color::WHITE, border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() }
 }
 
@@ -2437,12 +2398,10 @@ fn thin_scroll() -> scrollable::Direction {
 fn badge<'a>(n: u32) -> Element<'a, Message> {
     container(text(if n > 99 { "99+".into() } else { n.to_string() }).size(11).font(BOLD).color(Color::WHITE))
         .padding([1, 6])
-        .style(|_| container::Style { background: Some(Background::Color(RED)), border: Border { radius: 8.0.into(), ..Border::default() }, ..Default::default() })
+        .style(|_| rounded(RED, 8.0))
         .into()
 }
 
-/// A round profile picture, or a coloured circle with the first letter while
-/// it loads or when the person has none.
 impl App {
     /// A profile picture with its avatar decoration around it, in a square
     /// 1.2 times the picture's size, the way Discord draws it.
@@ -2465,7 +2424,7 @@ impl App {
         r = r.push(text(tag.to_owned()).size(12).font(BOLD).color(TEXT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None));
         container(r)
             .padding([1, 5])
-            .style(|_| container::Style { background: Some(Background::Color(BG_SIDE)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() })
+            .style(|_| rounded(BG_SIDE, 4.0))
             .into()
     }
 
@@ -2477,14 +2436,15 @@ impl App {
     }
 }
 
-/// A small square button holding one icon, for the voice controls.
-fn icon_button<'a>(icon: crate::icons::Icon, tint: crate::icons::Tint, on: bool, msg: Message) -> Element<'a, Message> {
+/// A small square button holding one icon, for the voice controls. `on`
+/// tints it red because the toggles it's used for (mute, deafen) are warnings.
+fn icon_button<'a>(icon: crate::icons::Icon, tint: crate::icons::Tint, on: bool, msg: Message) -> iced::widget::Button<'a, Message> {
     button(container(image(crate::icons::get(icon, tint)).width(20).height(20)).center(32))
         .padding(0)
         .style(move |_, s| button::Style {
             background: if on {
                 Some(Background::Color(Color::from_rgba8(0xf2, 0x3f, 0x43, 0.15)))
-            } else if matches!(s, button::Status::Hovered | button::Status::Pressed) {
+            } else if hot(s) {
                 Some(Background::Color(HOVER))
             } else {
                 None
@@ -2493,7 +2453,6 @@ fn icon_button<'a>(icon: crate::icons::Icon, tint: crate::icons::Tint, on: bool,
             ..Default::default()
         })
         .on_press(msg)
-        .into()
 }
 
 impl App {
@@ -2501,7 +2460,7 @@ impl App {
     /// talk), name, and whether they're muted, deafened or streaming.
     fn voice_member<'a>(&'a self, store: &'a Store, user: u64, st: model::VoiceState) -> Element<'a, Message> {
         use crate::icons::{Icon, Tint};
-        let name = store.users.get(&user).map(|n| n.to_string()).unwrap_or_else(|| "Someone".into());
+        let name = store.name(user).to_string();
         let talking = self.speaking.contains(&user) && self.voice.as_ref().is_some_and(|v| v.channel == st.channel);
         let face = container(self.face(user, store.avatars.get(&user).map(|a| &**a), &name, 22.0)).center(26).style(move |_| container::Style {
             border: Border { color: if talking { GREEN } else { Color::TRANSPARENT }, width: 2.0, radius: 13.0.into() },
@@ -2517,7 +2476,7 @@ impl App {
         if st.streaming {
             let pill = container(text("LIVE").size(10).font(BOLD).color(Color::WHITE))
                 .padding([1, 5])
-                .style(|_| container::Style { background: Some(Background::Color(RED)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() });
+                .style(|_| rounded(RED, 4.0));
             // Someone else's share: a click watches it.
             if user == store.me {
                 r = r.push(pill);
@@ -2633,7 +2592,7 @@ impl App {
 fn live_pill<'a>() -> Element<'a, Message> {
     container(text("LIVE").size(10).font(BOLD).color(Color::WHITE))
         .padding([1, 5])
-        .style(|_| container::Style { background: Some(Background::Color(RED)), border: Border { radius: 4.0.into(), ..Border::default() }, ..Default::default() })
+        .style(|_| rounded(RED, 4.0))
         .into()
 }
 
@@ -2648,7 +2607,7 @@ fn stream_end_reason(reason: Option<&str>, mine: bool) -> String {
 }
 
 fn call_style(c: Color, s: button::Status) -> button::Style {
-    let c = if matches!(s, button::Status::Hovered | button::Status::Pressed) { Color { r: c.r * 0.85, g: c.g * 0.85, b: c.b * 0.85, a: 1.0 } } else { c };
+    let c = if hot(s) { Color { r: c.r * 0.85, g: c.g * 0.85, b: c.b * 0.85, a: 1.0 } } else { c };
     button::Style { background: Some(Background::Color(c)), text_color: Color::WHITE, border: Border { radius: 6.0.into(), ..Border::default() }, ..Default::default() }
 }
 
@@ -2656,6 +2615,8 @@ fn rgb(c: u32) -> Color {
     Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
+/// A coloured circle with the first letter, while a profile picture loads or
+/// when the person has none. The colour comes from the id so it never changes.
 fn face_placeholder<'a>(id: u64, name: &str, size: f32) -> Element<'a, Message> {
     const COLORS: [Color; 6] = [
         Color::from_rgb8(0x58, 0x65, 0xf2),
@@ -2669,7 +2630,7 @@ fn face_placeholder<'a>(id: u64, name: &str, size: f32) -> Element<'a, Message> 
     let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
     container(text(letter).size(size * 0.42).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced))
         .center(size)
-        .style(move |_| container::Style { background: Some(Background::Color(c)), border: Border { radius: (size / 2.0).into(), ..Border::default() }, ..Default::default() })
+        .style(move |_| rounded(c, size / 2.0))
         .into()
 }
 
@@ -2728,16 +2689,6 @@ fn system_text(kind: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn initials_work_with_arabic() {
-        assert_eq!(initials("Rust Egypt"), "RE");
-        assert_eq!(initials("مجتمع الرست"), "ما");
-    }
-}
-
-#[cfg(test)]
-mod ui_tests {
-    use super::*;
 
     #[test]
     fn paragraph_direction() {
@@ -2752,6 +2703,7 @@ mod ui_tests {
     #[test]
     fn arabic_initials() {
         assert_eq!(initials("سيرفر الأصحاب"), "سا");
+        assert_eq!(initials("مجتمع الرست"), "ما");
         assert_eq!(initials("Rust Egypt"), "RE");
     }
 }

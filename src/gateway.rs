@@ -365,11 +365,11 @@ async fn connect_once(
             _ = tokio::time::sleep_until(next_beat) => {
                 if !acked {
                     // Zombie connection: no ack since the last beat.
-                    let _ = ws.close(Some(CloseFrame { code: 4000u16.into(), reason: "".into() })).await;
+                    let _ = ws.close(keep_session()).await;
                     return Outcome::Resume;
                 }
                 acked = false;
-                let _ = ws.send(WsMsg::text(json!({"op": 1, "d": *seq}).to_string())).await;
+                let _ = ws.send(heartbeat(*seq)).await;
                 next_beat = Instant::now() + interval;
                 continue;
             }
@@ -440,11 +440,10 @@ async fn connect_once(
             }
             11 => acked = true,
             1 => {
-                let _ = ws.send(WsMsg::text(json!({"op": 1, "d": *seq}).to_string())).await;
+                let _ = ws.send(heartbeat(*seq)).await;
             }
             7 => {
-                // Close with a non-1000 code so Discord keeps the session for RESUME.
-                let _ = ws.close(Some(CloseFrame { code: 4000u16.into(), reason: "".into() })).await;
+                let _ = ws.close(keep_session()).await;
                 return Outcome::Resume;
             }
             9 => {
@@ -508,6 +507,15 @@ fn identify(token: &str) -> Value {
         "compress": false,
         "client_state": {"guild_versions": {}},
     }})
+}
+
+fn heartbeat(seq: Option<u64>) -> WsMsg {
+    WsMsg::text(json!({"op": 1, "d": seq}).to_string())
+}
+
+/// A close that lets us RESUME: Discord ends the session on a 1000 close.
+fn keep_session() -> Option<CloseFrame> {
+    Some(CloseFrame { code: 4000u16.into(), reason: "".into() })
 }
 
 /// Turns one dispatch into an event, or nothing if it's one we ignore.

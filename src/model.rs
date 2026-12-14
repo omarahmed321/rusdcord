@@ -1217,6 +1217,11 @@ impl Store {
         }
     }
 
+    /// A person's shown name, or "Someone" for a user the gateway hasn't told us about.
+    pub fn name(&self, user: u64) -> Arc<str> {
+        self.users.get(&user).cloned().unwrap_or_else(|| "Someone".into())
+    }
+
     pub fn mentions_me(&self, m: &Message) -> bool {
         if m.author_id == self.me {
             return false;

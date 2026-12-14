@@ -330,16 +330,12 @@ pub async fn remote_auth_login(ticket: String) -> Result<String, String> {
     v["encrypted_token"].as_str().map(str::to_owned).ok_or_else(|| err_text(status, &v.to_string()))
 }
 
-/// At most four pictures download and decode at once.
-fn image_slots() -> &'static Semaphore {
-    static S: Semaphore = Semaphore::const_new(4);
-    &S
-}
-
 /// Downloads a picture and decodes it on a blocking thread, so decoding never
-/// stalls the socket. At most four run at once to cap peak memory.
+/// stalls the socket. At most four run at once: opening a busy channel would
+/// otherwise hold every picture's encoded and decoded bytes at the same moment.
 async fn fetch_decoded<T: Send + 'static>(url: String, decode: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static) -> Result<T, String> {
-    let _slot = image_slots().acquire().await.map_err(|e| e.to_string())?;
+    static SLOTS: Semaphore = Semaphore::const_new(4);
+    let _slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
     let bytes = call(client().get(&url)).await?;
     tokio::task::spawn_blocking(move || decode(&bytes)).await.map_err(|e| e.to_string())?
 }

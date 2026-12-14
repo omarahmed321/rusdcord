@@ -482,6 +482,14 @@ impl Gateway {
         }
     }
 
+    /// We're in the end-to-end group, by a commit or a welcome. The keys just
+    /// changed, so a screen share sends a key frame that everyone can decode.
+    async fn joined_group(&mut self, ws: &mut Ws, tid: u16) {
+        self.shared.want_key.store(true, Ordering::Relaxed);
+        self.prepare(tid, self.dave_version);
+        self.transition_ready(ws, tid).await;
+    }
+
     async fn invalid(&mut self, ws: &mut Ws, transition_id: u16) {
         send(ws, 31, json!({"transition_id": transition_id})).await;
         self.new_dave_session(ws).await;
@@ -576,11 +584,7 @@ impl Gateway {
                 let tid = u16::from_be_bytes([p[0], p[1]]);
                 let r = self.shared.dave.lock().unwrap().as_mut().map(|s| s.process_commit(&p[2..]));
                 match r {
-                    Some(Ok(true)) => {
-                        self.shared.want_key.store(true, Ordering::Relaxed);
-                        self.prepare(tid, self.dave_version);
-                        self.transition_ready(ws, tid).await;
-                    }
+                    Some(Ok(true)) => self.joined_group(ws, tid).await,
                     Some(Err(_)) => self.invalid(ws, tid).await,
                     _ => {}
                 }
@@ -590,11 +594,7 @@ impl Gateway {
                 let expected = self.expected();
                 let r = self.shared.dave.lock().unwrap().as_mut().map(|s| s.process_welcome(&p[2..], Some(&expected)));
                 match r {
-                    Some(Ok(())) => {
-                        self.shared.want_key.store(true, Ordering::Relaxed);
-                        self.prepare(tid, self.dave_version);
-                        self.transition_ready(ws, tid).await;
-                    }
+                    Some(Ok(())) => self.joined_group(ws, tid).await,
                     Some(Err(_)) => self.invalid(ws, tid).await,
                     None => {}
                 }
