@@ -18,6 +18,8 @@ pub struct Run {
     /// Which spoiler of the message this run belongs to, so one click reveals the
     /// whole spoiler even when it spans several styled runs.
     pub spoiler: u16,
+    /// A masked link, `[words](https://…)`: the run's text opens this address.
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,7 +40,7 @@ pub enum Block {
 
 /// True when the text can't contain any formatting, so the caller can skip parsing.
 pub fn is_plain(s: &str) -> bool {
-    !s.contains(['*', '_', '~', '`', '|', '>', '#', '-', '\\'])
+    !s.contains(['*', '_', '~', '`', '|', '>', '#', '-', '\\', '['])
 }
 
 pub fn parse(src: &str) -> Vec<Block> {
@@ -127,12 +129,31 @@ fn line_kind(l: &str) -> (Line, &str) {
 
 const MARKS: [(&str, u8); 6] = [("**", BOLD), ("__", UNDERLINE), ("~~", STRIKE), ("||", SPOILER), ("*", ITALIC), ("_", ITALIC)];
 
+/// `[words](https://address)` at the start of `s`: the words, the address
+/// and how many bytes it took. Like Discord, only web addresses count, and
+/// the words can't be empty or span lines.
+fn masked_link(s: &str) -> Option<(&str, &str, usize)> {
+    let rest = s.strip_prefix('[')?;
+    let close = rest.find("](")?;
+    let label = &rest[..close];
+    if label.trim().is_empty() || label.contains(['\n', '[', ']']) {
+        return None;
+    }
+    let after = &rest[close + 2..];
+    let end = after.find(')')?;
+    let url = &after[..end];
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((label, url, 1 + close + 2 + end + 1))
+}
+
 fn inline(s: &str, style: u8, spoilers: &mut u16, spoiler: u16, out: &mut Vec<Run>) {
     let mut buf = String::new();
     let mut i = 0;
     let flush = |buf: &mut String, out: &mut Vec<Run>| {
         if !buf.is_empty() {
-            out.push(Run { text: std::mem::take(buf), style, spoiler });
+            out.push(Run { text: std::mem::take(buf), style, spoiler, link: None });
         }
     };
     'outer: while i < s.len() {
@@ -152,6 +173,12 @@ fn inline(s: &str, style: u8, spoilers: &mut u16, spoiler: u16, out: &mut Vec<Ru
             i += end + 1;
             continue;
         }
+        if let Some((label, url, used)) = masked_link(rest) {
+            flush(&mut buf, out);
+            out.push(Run { text: label.to_owned(), style, spoiler, link: Some(url.to_owned()) });
+            i += used;
+            continue;
+        }
         if let Some(c) = rest.strip_prefix('\\').and_then(|r| r.chars().next())
             && c.is_ascii_punctuation()
         {
@@ -164,7 +191,7 @@ fn inline(s: &str, style: u8, spoilers: &mut u16, spoiler: u16, out: &mut Vec<Ru
             let fence = &rest[..ticks];
             if let Some(end) = rest[ticks..].find(fence).filter(|e| *e > 0) {
                 flush(&mut buf, out);
-                out.push(Run { text: rest[ticks..ticks + end].to_owned(), style: style | CODE, spoiler });
+                out.push(Run { text: rest[ticks..ticks + end].to_owned(), style: style | CODE, spoiler, link: None });
                 i += ticks * 2 + end;
                 continue;
             }
@@ -279,16 +306,32 @@ mod tests {
         assert_eq!(
             b,
             vec![
-                Block::Text(Line::Heading(1), vec![Run { text: "Title".into(), style: 0, spoiler: 0 }]),
-                Block::Text(Line::Quote, vec![Run { text: "quoted".into(), style: 0, spoiler: 0 }]),
-                Block::Text(Line::Bullet, vec![Run { text: "item".into(), style: 0, spoiler: 0 }]),
-                Block::Text(Line::Sub, vec![Run { text: "small".into(), style: 0, spoiler: 0 }]),
+                Block::Text(Line::Heading(1), vec![Run { text: "Title".into(), style: 0, spoiler: 0, link: None }]),
+                Block::Text(Line::Quote, vec![Run { text: "quoted".into(), style: 0, spoiler: 0, link: None }]),
+                Block::Text(Line::Bullet, vec![Run { text: "item".into(), style: 0, spoiler: 0, link: None }]),
+                Block::Text(Line::Sub, vec![Run { text: "small".into(), style: 0, spoiler: 0, link: None }]),
                 Block::Code("fn main() {}".into()),
-                Block::Text(Line::Normal, vec![Run { text: "after".into(), style: 0, spoiler: 0 }]),
+                Block::Text(Line::Normal, vec![Run { text: "after".into(), style: 0, spoiler: 0, link: None }]),
             ]
         );
         assert_eq!(parse("```one line```"), vec![Block::Code("one line".into())]);
         // An unclosed fence is just text.
-        assert_eq!(parse("```oops"), vec![Block::Text(Line::Normal, vec![Run { text: "```oops".into(), style: 0, spoiler: 0 }])]);
+        let link = parse("see [the docs](https://docs.rs/iced) now");
+        assert_eq!(
+            link,
+            vec![Block::Text(
+                Line::Normal,
+                vec![
+                    Run { text: "see ".into(), style: 0, spoiler: 0, link: None },
+                    Run { text: "the docs".into(), style: 0, spoiler: 0, link: Some("https://docs.rs/iced".into()) },
+                    Run { text: " now".into(), style: 0, spoiler: 0, link: None },
+                ]
+            )]
+        );
+        assert!(parse("[x](javascript:alert)").iter().all(|b| matches!(b, Block::Text(_, r) if r.iter().all(|r| r.link.is_none()))));
+        assert_eq!(
+            parse("```oops"),
+            vec![Block::Text(Line::Normal, vec![Run { text: "```oops".into(), style: 0, spoiler: 0, link: None }])]
+        );
     }
 }

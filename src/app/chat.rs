@@ -355,7 +355,7 @@ impl App {
         // right-to-left text, so a message with Arabic in it gets colour only.
         let rtl = has_rtl(&content);
         let blocks = if markdown::is_plain(&content) {
-            vec![Block::Text(Line::Normal, vec![Run { text: content, style: 0, spoiler: 0 }])]
+            vec![Block::Text(Line::Normal, vec![Run { text: content, style: 0, spoiler: 0, link: None }])]
         } else {
             markdown::parse(&content)
         };
@@ -409,6 +409,10 @@ impl App {
             }
             if style & markdown::CODE != 0 {
                 spans.push(styled(span(run.text).color(color), style, rtl));
+                continue;
+            }
+            if let Some(url) = run.link {
+                spans.push(styled(span(run.text).color(LINK).underline(!rtl), style, rtl).link(Tap::Url(url)));
                 continue;
             }
             for seg in store.resolve_mentions(&run.text, guild) {
