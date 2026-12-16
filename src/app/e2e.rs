@@ -404,6 +404,19 @@ fn whole_app_against_fake_discord() {
     let quiet = h.logged("rest").into_iter().find(|e| e["body"]["content"] == "quiet reply").unwrap();
     assert_eq!(quiet["body"]["allowed_mentions"]["replied_user"], false);
 
+    // Typing "@" or "#" offers people and channels; picks read as names in
+    // the box and go out as real mentions.
+    h.send(Message::Composer("hey @sa".into()));
+    assert!(h.shows("MEMBERS"));
+    h.shot("mention-suggestions");
+    h.click("@Sara");
+    assert_eq!(h.app.composer, "hey @Sara ");
+    h.send(Message::Composer("hey @Sara look at #gen".into()));
+    h.send(Message::Complete(None));
+    assert_eq!(h.app.composer, "hey @Sara look at #general-english ");
+    h.send(Message::Send);
+    h.until("mentions sent", |h| h.logged("rest").iter().any(|e| e["body"]["content"] == "hey <@4> look at <#112>"));
+
     // Delete the reply, after confirming.
     let reply = h.mine("a reply").unwrap().id;
     h.hover(reply);
@@ -508,7 +521,10 @@ fn whole_app_against_fake_discord() {
     assert!(h.store().channels.get(&THREAD).is_some_and(|t| t.is_thread() && t.parent == Some(CHAT)));
     h.send(Message::SelectChannel(CHAT));
     h.until("back in #general-english", |h| h.app.channel == Some(CHAT));
-    h.click("2 Messages ›");
+    // The chip under the starting message is what a click on "2 Messages ›" sends.
+    let (thread, name) = h.messages(CHAT).iter().find_map(|m| m.thread.as_deref().map(|t| (t.0, t.1.clone()))).unwrap();
+    assert_eq!((thread, name.as_str()), (THREAD, "rust-help"));
+    h.send(Message::OpenThread(thread, CHAT, name));
     h.until("thread history", |h| h.messages(THREAD).iter().any(|m| m.content == "use a RefCell, or clone it"));
     assert_eq!(h.app.channel, Some(THREAD));
     h.shot("thread");

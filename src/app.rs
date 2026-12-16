@@ -13,6 +13,7 @@ use crate::qr_login;
 
 mod background;
 mod chat;
+mod complete;
 #[cfg(all(test, target_os = "linux"))]
 mod e2e;
 mod forum;
@@ -288,6 +289,8 @@ pub struct App {
     gifs: Option<gifs::Gifs>,
     viewer: Option<viewer::Viewer>,
     forum: Option<forum::Forum>,
+    /// Suggestions picked while writing the message in the box.
+    picked: Vec<complete::Suggestion>,
     /// A jump to a message waiting for its page to load.
     jump: Option<jump::Jump>,
     /// The message just jumped to and when, so it can light up and fade.
@@ -381,6 +384,8 @@ pub enum Message {
     Gifs(gifs::GifMsg),
     View(viewer::ViewMsg),
     Forum(forum::ForumMsg),
+    /// Take a suggestion while typing; None is Tab, which takes the first.
+    Complete(Option<complete::Suggestion>),
     /// Swallows a press so it doesn't reach what lies under it.
     Ignore,
     /// Go to a message: (channel, message).
@@ -439,6 +444,11 @@ fn listen(ev: iced::Event) -> Option<Message> {
             modifiers,
             ..
         }) if modifiers.is_empty() => Some(Message::EditLast),
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+            modifiers,
+            ..
+        }) if modifiers.is_empty() => Some(Message::Complete(None)),
         iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
         iced::Event::Window(iced::window::Event::Unfocused) => {
             // A key held when the window lost focus never sends its release here.
@@ -587,6 +597,7 @@ impl App {
             gifs: None,
             viewer: None,
             forum: None,
+            picked: Vec::new(),
             jump: None,
             flash: None,
             ringtone: None,
@@ -821,6 +832,7 @@ impl App {
                 }
                 self.img_window = IMAGE_WINDOW;
                 self.composer.clear();
+                self.picked.clear();
                 let mut tasks = vec![operation::focus(self.input.clone())];
                 if let Some(store) = &mut self.store {
                     store.touch(id);
@@ -928,6 +940,9 @@ impl App {
                 }
             }
             Message::Composer(s) => {
+                if s.is_empty() {
+                    self.picked.clear();
+                }
                 self.composer = s;
                 self.paste_error = None;
                 if self.too_long && self.composer.chars().count() <= MAX_MESSAGE {
@@ -1002,6 +1017,7 @@ impl App {
                 }
                 self.composer.clear();
                 self.ui.upload_error = None;
+                let content = complete::with_mentions(&content, &std::mem::take(&mut self.picked));
                 return self.send_out(net::Outgoing { channel, content, files, ..Default::default() }, None);
             }
             Message::Sent { channel, nonce, result } => {
@@ -1090,6 +1106,15 @@ impl App {
             Message::Gifs(m) => return self.update_gifs(m),
             Message::View(m) => return self.update_viewer(m),
             Message::Forum(m) => return self.update_forum(m),
+            Message::Complete(pick) => {
+                let pick = pick.or_else(|| {
+                    let (store, channel) = (self.store.as_ref()?, self.channel?);
+                    complete::suggestions(store, channel, &self.composer).into_iter().next()
+                });
+                if let Some(pick) = pick {
+                    return self.complete(pick);
+                }
+            }
             Message::Ignore => {}
             Message::EditLast => {
                 // Only from an empty box with nothing else open, so arrows
@@ -2724,6 +2749,9 @@ impl App {
             container(composer).padding(Padding { top: 0.0, right: 4.0, bottom: 0.0, left: 14.0 }).style(|_| rounded(BG_INPUT, 8.0));
         if let Some(r) = self.reply_bar() {
             bottom = bottom.push(r);
+        }
+        if let Some(list) = self.suggestion_list(store, cid) {
+            bottom = bottom.push(list);
         }
         if let Some(picker) = self.emoji_picker().or_else(|| self.gif_picker()) {
             bottom = bottom.push(container(picker).align_right(Length::Fill));
