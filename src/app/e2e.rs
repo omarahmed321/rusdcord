@@ -497,6 +497,49 @@ fn whole_app_against_fake_discord() {
     assert!(h.shows("في محاضرة") && !h.shows("Set Custom Status"));
     h.shot("custom-status");
 
+    // Push to Talk: choosing it asks for a key; then only holding that key
+    // opens the mic, whatever the level.
+    h.send(Message::ToggleSettings);
+    h.send(Message::Ui(UiMsg::Page(ui::Page::Voice)));
+    assert!(h.shows("INPUT MODE"));
+    // A radio's label isn't a text widget the simulator can find, so pick it by message.
+    h.send(Message::Ui(UiMsg::PushToTalk(true)));
+    assert!(h.shows("Press a key…") && !h.shows("INPUT SENSITIVITY"));
+    let key = |pressed: bool| {
+        use iced::keyboard::{Event, Key, Location, Modifiers, key::Code, key::Physical};
+        let (key, physical_key) = (Key::Character("v".into()), Physical::Code(Code::KeyV));
+        if pressed {
+            Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key,
+                location: Location::Standard,
+                modifiers: Modifiers::default(),
+                text: None,
+                repeat: false,
+            }
+        } else {
+            Event::KeyReleased {
+                key: key.clone(),
+                modified_key: key,
+                physical_key,
+                location: Location::Standard,
+                modifiers: Modifiers::default(),
+            }
+        }
+    };
+    h.send(ptt::on_key(&key(true)).expect("the key gets bound"));
+    assert!(h.shows("Edit Keybind") && !h.shows("Press a key…"));
+    assert!(!crate::voice::gate::open(0.5), "silent until the key is held");
+    assert!(ptt::on_key(&key(true)).is_none());
+    assert!(crate::voice::gate::open(0.0), "open while held");
+    ptt::on_key(&key(false));
+    assert!(!crate::voice::gate::open(0.5));
+    h.shot("push-to-talk");
+    h.send(Message::Ui(UiMsg::PushToTalk(false)));
+    assert!(crate::voice::gate::open(0.5) && h.shows("INPUT SENSITIVITY"));
+    h.send(Message::ToggleSettings);
+
     // The gateway drops; the app resumes and keeps getting messages.
     h.control("/control/close?code=4000", "");
     h.control("/control/post", r#"{"channel_id":"112","content":"after the drop","author":"4"}"#);

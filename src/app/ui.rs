@@ -62,6 +62,12 @@ pub struct Ui {
     out_vol: f32,
     /// Input sensitivity in dBFS; `None` is automatic.
     gate: Option<f32>,
+    /// Input mode: push-to-talk (true) or voice activity.
+    ptt: bool,
+    /// The push-to-talk key's physical code, as `ptt` stores it.
+    ptt_key: Option<String>,
+    /// Waiting for a key press to bind.
+    ptt_recording: bool,
     opacity: f32,
     pub call_open: bool,
     pub uploads: Vec<Upload>,
@@ -84,6 +90,10 @@ pub enum UiMsg {
     RailHover(Option<u64>),
     StatusMenu,
     SetStatus(&'static str),
+    PushToTalk(bool),
+    RecordPtt,
+    /// A key was pressed to bind (None: Escape, keep the old one).
+    PttBound(Option<String>),
     /// Typing a custom status (the first one opens the field).
     EditCustom(String),
     SaveCustom,
@@ -145,6 +155,9 @@ impl Ui {
         crate::voice::denoise::set_enabled(setting("noise").as_deref() != Some("0"));
         let gate = setting("gate").and_then(|v| v.parse().ok()).filter(|v: &f32| (-100.0..=0.0).contains(v));
         crate::voice::gate::set_sensitivity(gate);
+        let ptt = setting("input_mode").as_deref() == Some("ptt");
+        let ptt_key = setting("ptt_key").filter(|k| !k.is_empty());
+        apply_ptt(ptt, ptt_key.as_deref());
         let status =
             setting("status").filter(|s| ["online", "idle", "dnd", "invisible"].contains(&s.as_str())).unwrap_or_else(|| "online".into());
         gateway::set_status(&status);
@@ -162,6 +175,9 @@ impl Ui {
             in_vol,
             out_vol,
             gate,
+            ptt,
+            ptt_key,
+            ptt_recording: false,
             opacity: opacity(),
             call_open: false,
             uploads: Vec::new(),
@@ -305,6 +321,14 @@ pub(super) fn divider<'a>() -> Element<'a, Message> {
 }
 
 const CUSTOM_FIELD: &str = "custom-status";
+
+/// Turns push-to-talk on only once a key is bound; with no key the mic
+/// stays on voice activity, so choosing the mode never silences a call.
+fn apply_ptt(on: bool, key: Option<&str>) {
+    super::ptt::bind(key.unwrap_or(""));
+    crate::voice::gate::set_push_to_talk(on && key.is_some());
+    crate::voice::gate::set_held(false);
+}
 
 fn mmss(secs: f32) -> String {
     let s = secs.max(0.0).round() as u64;
@@ -608,6 +632,28 @@ impl App {
             UiMsg::Gate(db) => {
                 self.ui.gate = Some(db);
                 crate::voice::gate::set_sensitivity(self.ui.gate);
+            }
+            UiMsg::PushToTalk(on) => {
+                self.ui.ptt = on;
+                save_setting("input_mode", if on { "ptt" } else { "voice" });
+                apply_ptt(on, self.ui.ptt_key.as_deref());
+                // Discord asks for a key straight away the first time.
+                if on && self.ui.ptt_key.is_none() {
+                    self.ui.ptt_recording = true;
+                    super::ptt::start_recording();
+                }
+            }
+            UiMsg::RecordPtt => {
+                self.ui.ptt_recording = true;
+                super::ptt::start_recording();
+            }
+            UiMsg::PttBound(code) => {
+                self.ui.ptt_recording = false;
+                if let Some(code) = code {
+                    save_setting("ptt_key", &code);
+                    self.ui.ptt_key = Some(code);
+                }
+                apply_ptt(self.ui.ptt, self.ui.ptt_key.as_deref());
             }
             UiMsg::SaveGate => save_setting("gate", &self.ui.gate.map(|d| d.to_string()).unwrap_or_default()),
             UiMsg::Sounds(on) => {
@@ -1056,7 +1102,8 @@ impl App {
                 text("A sound when someone joins or leaves your call, and when a message reaches you.").size(13).color(FAINT),
             ]
             .spacing(8),
-            self.input_sensitivity(),
+            self.input_mode(),
+            if self.ui.ptt { Space::new().into() } else { self.input_sensitivity() },
         ]
         .spacing(20)
         .into()
@@ -1086,6 +1133,46 @@ impl App {
         ]
         .spacing(8)
         .into()
+    }
+
+    /// Discord's "Input Mode": voice activity, or push-to-talk with the key
+    /// to hold.
+    fn input_mode<'a>(&'a self) -> Element<'a, Message> {
+        let mut col = column![
+            text("INPUT MODE").size(12).font(BOLD).color(MUTED),
+            iced::widget::radio("Voice Activity", false, Some(self.ui.ptt), |p| Message::Ui(UiMsg::PushToTalk(p))).size(18).text_size(15),
+            iced::widget::radio("Push to Talk", true, Some(self.ui.ptt), |p| Message::Ui(UiMsg::PushToTalk(p))).size(18).text_size(15),
+        ]
+        .spacing(8);
+        if self.ui.ptt {
+            let key = match (&self.ui.ptt_key, self.ui.ptt_recording) {
+                (_, true) => "Press a key…".to_owned(),
+                (Some(k), false) => super::ptt::label(k),
+                (None, false) => "No key yet".to_owned(),
+            };
+            let record = if self.ui.ptt_recording { "Recording" } else { "Edit Keybind" };
+            col = col.push(text("SHORTCUT").size(12).font(BOLD).color(MUTED));
+            col = col.push(
+                row![
+                    container(text(key).size(15).color(if self.ui.ptt_recording { RED } else { TEXT }))
+                        .padding([8, 12])
+                        .width(Length::Fill)
+                        .style(|_| rounded(BG_RAIL, 4.0)),
+                    button(text(record).size(14))
+                        .padding([8, 14])
+                        .on_press_maybe((!self.ui.ptt_recording).then_some(Message::Ui(UiMsg::RecordPtt)))
+                        .style(|_, s| primary_style(s)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+            col = col.push(
+                text("Hold the key while rusdcord's window is in front to talk. It goes by the key's place on the keyboard, so it works in any layout.")
+                    .size(12)
+                    .color(FAINT),
+            );
+        }
+        col.into()
     }
 
     /// Discord's "Input Sensitivity": automatic, or a slider in dB with the

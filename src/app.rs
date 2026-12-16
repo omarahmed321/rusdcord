@@ -18,6 +18,7 @@ mod e2e;
 mod home;
 mod jump;
 mod menu;
+mod ptt;
 mod switcher;
 mod theme;
 mod ui;
@@ -395,6 +396,48 @@ fn save_see_through(on: bool) {
 }
 
 /// One `key=value` line of the settings file.
+/// The window and keyboard events the app reacts to wherever focus is. It
+/// runs for every event, so the frequent ones (pointer moves) are handled
+/// here without sending a message.
+fn listen(ev: iced::Event) -> Option<Message> {
+    match ev {
+        iced::Event::Window(iced::window::Event::Rescaled(f)) => {
+            crate::voice::set_scale_factor(f);
+            None
+        }
+        iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::Ui(UiMsg::Dropped(path))),
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            menu::track_cursor(position);
+            None
+        }
+        iced::Event::Window(iced::window::Event::Resized(size)) => {
+            menu::track_window(size);
+            None
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::Ui(UiMsg::Escape)),
+        iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
+        iced::Event::Window(iced::window::Event::Unfocused) => {
+            // A key held when the window lost focus never sends its release here.
+            crate::voice::gate::set_held(false);
+            Some(Message::Focus(false))
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Character(c), modifiers, .. })
+            if modifiers.command() && !modifiers.shift() && c.eq_ignore_ascii_case("v") =>
+        {
+            Some(Message::PasteKey)
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key: iced::keyboard::Key::Character(c), modifiers, .. })
+            if modifiers.command() && c.eq_ignore_ascii_case("k") =>
+        {
+            Some(Message::Switch(switcher::SwitchMsg::Toggle))
+        }
+        _ => None,
+    }
+}
+
 fn setting(key: &str) -> Option<String> {
     let text = std::fs::read_to_string(settings_path()?).ok()?;
     text.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('=').map(str::to_owned))
@@ -591,33 +634,13 @@ impl App {
                 } else {
                     Subscription::none()
                 },
-                iced::event::listen_with(|ev, _, _| match ev {
-                    iced::Event::Window(iced::window::Event::Rescaled(f)) => {
-                        crate::voice::set_scale_factor(f);
-                        None
+                iced::event::listen_with(|ev, _, _| {
+                    if let iced::Event::Keyboard(k) = &ev
+                        && let Some(m) = ptt::on_key(k)
+                    {
+                        return Some(m);
                     }
-                    iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::Ui(UiMsg::Dropped(path))),
-                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-                        menu::track_cursor(position);
-                        None
-                    }
-                    iced::Event::Window(iced::window::Event::Resized(size)) => {
-                        menu::track_window(size);
-                        None
-                    }
-                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                        ..
-                    }) => Some(Message::Ui(UiMsg::Escape)),
-                    iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
-                    iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::Focus(false)),
-                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                        key: iced::keyboard::Key::Character(c), modifiers, ..
-                    }) if modifiers.command() && !modifiers.shift() && c.eq_ignore_ascii_case("v") => Some(Message::PasteKey),
-                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                        key: iced::keyboard::Key::Character(c), modifiers, ..
-                    }) if modifiers.command() && c.eq_ignore_ascii_case("k") => Some(Message::Switch(switcher::SwitchMsg::Toggle)),
-                    _ => None,
+                    listen(ev)
                 }),
             ]),
             // The QR code lives only while the login screen is up and no code has ended.
