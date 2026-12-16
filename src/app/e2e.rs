@@ -498,6 +498,14 @@ fn whole_app_against_fake_discord() {
     h.until("reply in the thread", |h| {
         h.logged("rest").iter().any(|e| e["path"] == "/api/v9/channels/115/messages" && e["body"]["content"] == "thanks!")
     });
+
+    // Stickers show as pictures; a Lottie one, which we can't play, says
+    // which sticker it was instead.
+    h.send(Message::SelectChannel(111));
+    h.until("sticker messages", |h| h.messages(111).iter().any(|m| m.attachments.iter().any(|a| a.filename == "Wave")));
+    h.until("sticker picture fetched", |h| h.logged("cdn").iter().any(|e| e["path"] == "/stickers/888.png"));
+    assert!(h.messages(111).iter().any(|m| m.embeds.iter().any(|e| e.0.as_deref() == Some("Dancing"))));
+    h.shot("sticker");
     h.send(Message::SelectChannel(CHAT));
 
     // A custom status from the status menu: it shows under our name, goes

@@ -85,6 +85,8 @@ history["111"] += [
     msg("111", S, "Picture test", attachments=[{"id": "9", "filename": "cat.png", "url": f"{BASE}/img/cat.png",
         "proxy_url": f"{BASE}/img/cat.png", "width": 800, "height": 600, "size": len(IMG), "content_type": "image/png"}]),
     msg("111", A, "مختلط: Rust هو أسرع language جربتها 100%", embeds=[{"title": "عنوان الـ embed", "description": "وصف بالعربي and English", "url": "https://example.com"}]),
+    msg("111", S, "", sticker_items=[{"id": "888", "name": "Wave", "format_type": 1}]),
+    msg("111", S, "", sticker_items=[{"id": "889", "name": "Dancing", "format_type": 3}]),
 ]
 for i in range(60):
     history["112"].append(msg("112", S, f"older english message number {i}"))
@@ -759,6 +761,7 @@ app.router.add_get("/assets/collectibles/{tail:.*}", cdn_file)
 app.router.add_get("/guild-tag-badges/{g}/{file}", cdn_file)
 app.router.add_get("/embed/avatars/{file}", cdn_file)
 app.router.add_get("/emojis/{file}", cdn_file)
+app.router.add_get("/stickers/{file}", cdn_file)
 app.router.add_post("/control/post", c_post)
 app.router.add_post("/control/dispatch", c_dispatch)
 app.router.add_post("/api/v9/channels/{ch}/call/ring", call_ring)

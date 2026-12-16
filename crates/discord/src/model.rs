@@ -755,6 +755,45 @@ pub struct MessageRaw {
     /// The thread started from this message, if any.
     #[serde(default)]
     pub thread: Option<Box<ChannelRaw>>,
+    #[serde(default)]
+    pub sticker_items: Vec<StickerRaw>,
+}
+
+/// A sticker as a message carries it: just enough to fetch its picture.
+#[derive(Deserialize, Clone)]
+pub struct StickerRaw {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+    #[serde(default)]
+    pub name: String,
+    /// 1 PNG, 2 APNG, 3 Lottie, 4 GIF.
+    #[serde(default)]
+    pub format_type: u8,
+}
+
+/// Discord draws stickers at this size, without a frame.
+pub const STICKER_SIZE: u32 = 160;
+
+impl StickerRaw {
+    /// The sticker as a picture to show, or None for Lottie ones, which are
+    /// vector animations that would need a whole renderer of their own.
+    fn picture(self) -> Option<Attachment> {
+        let ext = match self.format_type {
+            1 | 2 => "png",
+            4 => "gif",
+            _ => return None,
+        };
+        let url = format!("{}/stickers/{}.{ext}?size={STICKER_SIZE}", cdn(), self.id);
+        Some(Attachment {
+            filename: self.name,
+            preview: Some(url.clone()),
+            url,
+            width: STICKER_SIZE,
+            height: STICKER_SIZE,
+            size: 0,
+            voice: None,
+        })
+    }
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1101,6 +1140,14 @@ impl Message {
             if e.title.is_some() || e.description.is_some() {
                 let desc = e.description.map(|d| d.chars().take(300).collect());
                 embeds.push((e.title, desc, e.url));
+            }
+        }
+        for st in m.sticker_items {
+            let name = st.name.clone();
+            match st.picture() {
+                Some(pic) => attachments.push(pic),
+                // What the official app shows when it can't play one.
+                None => embeds.push((Some(name), Some("Sticker".to_owned()), None)),
             }
         }
         let reply = m.referenced_message.map(|r| {
