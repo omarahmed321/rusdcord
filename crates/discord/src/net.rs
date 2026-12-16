@@ -141,6 +141,9 @@ pub async fn fetch_messages(token: String, channel: u64, before: Option<u64>) ->
     }
     let body = call(api(reqwest::Method::GET, &path, &token)).await?;
     let raw: Vec<MessageRaw> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    if before.is_none() {
+        crate::cache::save_messages(channel, body);
+    }
     // The API gives newest first; the chat keeps oldest first.
     Ok(raw.into_iter().rev().map(Message::from_raw).collect())
 }

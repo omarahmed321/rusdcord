@@ -436,6 +436,7 @@ fn load_token() -> Option<String> {
 }
 
 fn save_token(t: &str) {
+    rusdcord_discord::cache::set_account(Some(t));
     let Some(p) = token_path() else { return };
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
@@ -448,7 +449,10 @@ fn save_token(t: &str) {
     }
 }
 
+/// Forgets the account: its token and the messages cached for it.
 fn delete_token() {
+    rusdcord_discord::cache::clear();
+    rusdcord_discord::cache::set_account(None);
     if let Some(p) = token_path() {
         let _ = std::fs::remove_file(p);
     }
@@ -502,8 +506,16 @@ impl App {
             ringtone: None,
             bg: Running::load(),
         };
+        let mut app = app;
         let backdrop = if app.token.is_none() { paint_backdrop() } else { Task::none() };
-        (app, Task::batch([background::open_window(), backdrop]))
+        // Show the servers and DMs from last time at once; the gateway's
+        // READY replaces them a moment later.
+        rusdcord_discord::cache::set_account(app.token.as_deref());
+        let cached = match app.token.is_some().then(rusdcord_discord::cache::load_ready).flatten() {
+            Some(store) => app.update(Message::Gateway(Event::Ready(std::sync::Arc::new(std::sync::Mutex::new(Some(store)))))),
+            None => Task::none(),
+        };
+        (app, Task::batch([background::open_window(), backdrop, cached]))
     }
 
     pub fn title(&self) -> String {
@@ -733,6 +745,13 @@ impl App {
                     if !store.messages.contains_key(&id) && !self.loading.contains(&id) {
                         self.loading.insert(id);
                         self.errors.remove(&id);
+                        // Last time's messages while the fresh ones load.
+                        if let Some(mut cached) = rusdcord_discord::cache::load_messages(id) {
+                            for m in &mut cached {
+                                store.absorb(m);
+                            }
+                            store.messages.insert(id, cached.into());
+                        }
                         tasks.push(Task::perform(net::fetch_messages(self.token.clone().unwrap_or_default(), id, None), move |r| {
                             Message::Loaded { channel: id, older: false, result: r }
                         }));
@@ -1334,6 +1353,13 @@ impl App {
                 // The status picked here wins over the one Discord kept.
                 if setting("status").is_some() {
                     store.my_status = Some(self.ui.status.clone());
+                }
+                // Keep the open chat on screen (it may be from the cache)
+                // until its refetch below replaces it.
+                if let (Some(old), Some(c)) = (&mut self.store, self.channel)
+                    && let Some(list) = old.messages.remove(&c)
+                {
+                    store.messages.insert(c, list);
                 }
                 // Keep nothing stale: refetch the open channel.
                 self.loading.clear();

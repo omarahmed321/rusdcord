@@ -6,6 +6,7 @@
 //! the app can show them without copying the pixels again.
 
 pub mod anim;
+pub mod cache;
 pub mod gateway;
 pub mod markdown;
 pub mod mem;

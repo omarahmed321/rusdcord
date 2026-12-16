@@ -65,6 +65,7 @@ impl Harness {
         // sets everything before the app starts any thread that reads it.
         unsafe {
             std::env::set_var("XDG_CONFIG_HOME", &dir);
+            std::env::set_var("XDG_CACHE_HOME", &dir);
             std::env::set_var("RUSDCORD_TOKEN", "fake-token-123");
             std::env::set_var("RUSDCORD_API", format!("{base}/api/v9"));
             std::env::set_var("RUSDCORD_GATEWAY", format!("ws://127.0.0.1:{port}"));
@@ -241,6 +242,12 @@ fn whole_app_against_fake_discord() {
     h.send(Message::SelectGuild(Some(SERVER)));
     h.click("general-english");
     h.until("history of #general-english", |h| h.messages(CHAT).iter().any(|m| m.content.contains("fn main() {}")));
+
+    // What came in is saved, so the next start shows it before the gateway answers.
+    h.until("cache written", |_| rusdcord_discord::cache::load_messages(CHAT).is_some());
+    let (next, _) = App::new();
+    assert!(next.store.as_ref().is_some_and(|s| s.channels.contains_key(&CHAT)), "servers from the cache");
+    drop(next);
 
     // Formatting, reactions and code blocks show.
     assert!(h.shows("fn main() {}"), "code block");

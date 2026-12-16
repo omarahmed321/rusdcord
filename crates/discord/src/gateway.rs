@@ -532,6 +532,7 @@ async fn connect_once(
                 }
                 if t == "READY" {
                     if let Ok(r) = serde_json::from_str::<ReadyRaw>(d.get()) {
+                        crate::cache::save_ready(d.get().to_owned());
                         *session = Some(Session {
                             id: r.session_id.clone(),
                             resume_url: r.resume_gateway_url.clone().unwrap_or_else(net::gateway_base),

@@ -4973,6 +4973,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "dirs",
  "flate2",
  "futures",
  "futures-util",
