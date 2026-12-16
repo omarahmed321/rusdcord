@@ -345,6 +345,18 @@ fn whole_app_against_fake_discord() {
     h.send(Message::Home(HomeMsg::CloseSearch));
     assert!(!h.shows("1 Result"));
 
+    // Jumping to a message beyond the first page loads older ones until
+    // it's there, then lights it up.
+    assert!(!h.messages(CHAT).iter().any(|m| m.content.ends_with("number 0")), "not on the first page");
+    h.send(Message::Home(HomeMsg::SearchText("number 0".into())));
+    h.send(Message::Home(HomeMsg::Search));
+    h.until("found the old one", |h| h.app.home.results.as_ref().is_some_and(|s| s.found.is_some()));
+    h.click("older english message number 0");
+    h.until("jumped", |h| h.app.flash.is_some());
+    let target = h.messages(CHAT).iter().find(|m| m.content.ends_with("number 0")).map(|m| m.id);
+    assert_eq!(h.app.flash.map(|(m, _)| m), target);
+    h.send(Message::Home(HomeMsg::CloseSearch));
+
     // Reply to it.
     h.hover(id);
     h.click_id("tool-reply");
@@ -403,8 +415,10 @@ fn whole_app_against_fake_discord() {
     h.until("inbox loaded", |h| h.app.home.inbox.as_ref().is_some_and(|i| i.is_some()));
     assert!(h.shows("Mentions") && h.shows("@عمر شوف ده"), "the mention is in the inbox");
     h.shot("inbox");
-    h.send(Message::Switch(switcher::SwitchMsg::Open(DM)));
+    h.click("@عمر شوف ده");
+    let mention = h.messages(DM).iter().find(|m| m.content == "<@2> شوف ده").unwrap().id;
     assert!(h.app.home.inbox.is_none() && h.app.channel == Some(DM));
+    assert_eq!(h.app.flash.map(|(m, _)| m), Some(mention), "the mention is lit up");
 
     // A poll in the group: vote, see the shares, then move the vote.
     const GROUP: u64 = 201;

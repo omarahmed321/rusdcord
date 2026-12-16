@@ -92,8 +92,6 @@ pub enum HomeMsg {
     CloseSearch,
     ToggleInbox,
     Inbox(Result<Vec<Msg>, String>),
-    /// Open the channel a search result is in.
-    OpenResult(u64),
     ToggleEmoji,
     Emoji(&'static str),
     AddName(String),
@@ -182,11 +180,6 @@ impl App {
             HomeMsg::Inbox(r) => {
                 if let Some(slot) = self.home.inbox.as_mut() {
                     *slot = Some(r);
-                }
-            }
-            HomeMsg::OpenResult(c) => {
-                if self.channel != Some(c) {
-                    return self.update(Message::SelectChannel(c));
                 }
             }
             HomeMsg::Pins(cid, r) => {
@@ -784,7 +777,7 @@ impl App {
             }
             Ok(list) => {
                 for m in list {
-                    col = col.push(message_card(store, m, None, None));
+                    col = col.push(message_card(store, m, None, Some(Message::Jump(m.channel_id, m.id))));
                 }
             }
         }
@@ -820,7 +813,7 @@ impl App {
                 let in_server = matches!(s.scope, net::SearchIn::Guild(_));
                 for m in hits {
                     let place = in_server.then(|| store.channels.get(&m.channel_id).map(|c| format!("#{}", c.name))).flatten();
-                    col = col.push(message_card(store, m, place, Some(Message::Home(HomeMsg::OpenResult(m.channel_id)))));
+                    col = col.push(message_card(store, m, place, Some(Message::Jump(m.channel_id, m.id))));
                 }
             }
         }
@@ -971,7 +964,7 @@ fn inbox_popup<'a>(store: &'a Store, inbox: Option<&'a Result<Vec<Msg>, String>>
                         None => c.name.to_string(),
                     }
                 });
-                col = col.push(message_card(store, m, place, Some(Message::Switch(super::switcher::SwitchMsg::Open(m.channel_id)))));
+                col = col.push(message_card(store, m, place, Some(Message::Jump(m.channel_id, m.id))));
             }
         }
     }

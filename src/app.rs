@@ -16,6 +16,7 @@ mod chat;
 #[cfg(all(test, target_os = "linux"))]
 mod e2e;
 mod home;
+mod jump;
 mod switcher;
 mod theme;
 mod ui;
@@ -276,6 +277,10 @@ pub struct App {
     home: Home,
     /// What's typed in the Quick Switcher (Ctrl+K), while it's open.
     switcher: Option<String>,
+    /// A jump to a message waiting for its page to load.
+    jump: Option<jump::Jump>,
+    /// The message just jumped to and when, so it can light up and fade.
+    flash: Option<(u64, std::time::Instant)>,
     /// The ringtone's stop flag and when it started, while a call rings.
     ringtone: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::time::Instant)>,
     /// The window and the tray icon.
@@ -357,6 +362,8 @@ pub enum Message {
     Chat(ChatMsg),
     Home(HomeMsg),
     Switch(switcher::SwitchMsg),
+    /// Go to a message: (channel, message).
+    Jump(u64, u64),
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -508,6 +515,8 @@ impl App {
             chat: Chat::default(),
             home: Home::default(),
             switcher: None,
+            jump: None,
+            flash: None,
             ringtone: None,
             bg: Running::load(),
         };
@@ -553,7 +562,7 @@ impl App {
                 .map(Message::Gateway),
                 Subscription::run(|| iced::stream::channel(64, crate::voice::events)).map(Message::Voice),
                 // Animated pictures: a 30 fps clock, only while one plays.
-                if self.animating() {
+                if self.animating() || self.flash.is_some_and(|(_, at)| at.elapsed() < jump::FLASH) {
                     iced::time::every(std::time::Duration::from_millis(33)).map(|_| Message::AnimTick)
                 } else {
                     Subscription::none()
@@ -815,7 +824,9 @@ impl App {
                 }
                 self.ask_members(channel);
                 let mut tasks = vec![self.ack_open(), self.load_images()];
-                if !older {
+                if self.jumping_in(channel) {
+                    tasks.push(self.try_jump());
+                } else if !older {
                     tasks.push(operation::snap_to_end(self.scroll.clone()));
                 }
                 return Task::batch(tasks);
@@ -1014,6 +1025,13 @@ impl App {
             Message::Chat(m) => return self.update_chat(m),
             Message::Home(m) => return self.update_home(m),
             Message::Switch(m) => return self.update_switcher(m),
+            Message::Jump(channel, message) => {
+                // The inbox and pins are lists to leave; search stays open
+                // so the next result is a click away, as in Discord.
+                self.home.inbox = None;
+                self.home.pins = None;
+                return self.jump_to(channel, message);
+            }
             Message::GuildIconLoaded(url, r) => match r {
                 Ok((round, square)) => {
                     self.faces.insert(format!("{url}#sq"), Img::Ready(square, 96 * 96 * 4));
@@ -2572,10 +2590,13 @@ impl App {
         bottom = bottom.push(column![composer, self.under_composer(cid)]);
         let chat = column![messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 4.0, left: 16.0 })];
         // Search results and pinned messages float over the top right of the chat.
-        let chat: Element<'a, Message> = match self.chat_popup(store, cid) {
-            Some(p) => iced::widget::Stack::new().push(chat).push(container(p).align_right(Length::Fill).padding([8, 16])).into(),
-            None => chat.into(),
+        // Always a stack, even with nothing over the chat: the widget tree
+        // keeps its shape, so opening a popup doesn't reset the scroll.
+        let popup: Element<'a, Message> = match self.chat_popup(store, cid) {
+            Some(p) => container(p).align_right(Length::Fill).padding([8, 16]).into(),
+            None => Space::new().into(),
         };
+        let chat: Element<'a, Message> = iced::widget::Stack::new().push(chat).push(popup).into();
         let mut body = row![container(chat).width(Length::Fill).height(Length::Fill).style(|_| bg(surface(BG)))];
         if let Some(panel) = self.side_panel(store, cid) {
             body = body.push(panel);
@@ -2727,10 +2748,23 @@ impl App {
         } else {
             self.dressed_face(store, m.author_id, m.avatar.as_deref(), &m.author, 40.0)
         };
-        let row = container(row![Space::new().width(12), left, Space::new().width(10), body.width(Length::Fill), Space::new().width(16)])
-            .padding(Padding { top: pad_top as f32, right: 0.0, bottom: 2.0, left: 0.0 })
-            .width(Length::Fill)
-            .style(move |_| if mentions_me { bg(MENTION_ROW) } else { container::Style::default() });
+        let flash = self.flash_of(m.id);
+        let mut row =
+            container(row![Space::new().width(12), left, Space::new().width(10), body.width(Length::Fill), Space::new().width(16)])
+                .padding(Padding { top: pad_top as f32, right: 0.0, bottom: 2.0, left: 0.0 })
+                .width(Length::Fill)
+                .style(move |_| {
+                    if flash > 0.0 {
+                        bg(Color { a: 0.25 * flash, ..MENTION_FG })
+                    } else if mentions_me {
+                        bg(MENTION_ROW)
+                    } else {
+                        container::Style::default()
+                    }
+                });
+        if self.flash.is_some_and(|(f, _)| f == m.id) {
+            row = row.id(jump::TARGET);
+        }
         self.with_tools(store, m, row.into())
     }
 }

@@ -18,7 +18,6 @@ pub enum SwitchMsg {
     Text(String),
     /// Enter: go to the best match.
     Go,
-    /// Go to a channel anywhere: from here, or from a mention in the inbox.
     Open(u64),
 }
 
@@ -46,9 +45,7 @@ impl App {
                 }
             }
             SwitchMsg::Open(c) => {
-                // Also how the inbox opens a mention, so close that too.
                 self.switcher = None;
-                self.home.inbox = None;
                 // Picking a channel in another server moves the rail there too.
                 self.guild = self.store.as_ref().and_then(|s| s.channels.get(&c)).and_then(|ch| ch.guild);
                 return self.update(Message::SelectChannel(c));
