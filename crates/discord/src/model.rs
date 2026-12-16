@@ -241,6 +241,9 @@ pub struct ChannelRaw {
     pub recipient_ids: Vec<u64>,
     #[serde(default)]
     pub topic: Option<String>,
+    /// Slowmode: seconds each person waits between messages.
+    #[serde(default, deserialize_with = "null_default")]
+    pub rate_limit_per_user: u32,
     /// For threads: how many messages it has.
     #[serde(default)]
     pub message_count: Option<u32>,
@@ -1445,6 +1448,14 @@ impl Message {
 pub const VIEW_CHANNEL: u64 = 1 << 10;
 pub const SEND_MESSAGES: u64 = 1 << 11;
 pub const ADMINISTRATOR: u64 = 1 << 3;
+pub const MANAGE_CHANNELS: u64 = 1 << 4;
+pub const MANAGE_MESSAGES: u64 = 1 << 13;
+
+/// The slowmode that applies to me: people who manage the channel or its
+/// messages aren't held back by it, as in Discord.
+pub fn slowmode(seconds: u32, perms: u64) -> u32 {
+    if perms & (MANAGE_CHANNELS | MANAGE_MESSAGES) != 0 { 0 } else { seconds }
+}
 
 #[derive(Debug, Clone)]
 pub struct Channel {
@@ -1459,6 +1470,8 @@ pub struct Channel {
     /// A server channel I may read but not write in: the composer gives way
     /// to Discord's "no permission" line.
     pub read_only: bool,
+    /// Slowmode seconds that apply to me; 0 when it's off or I may skip it.
+    pub slowmode: u32,
     pub muted: bool,
     /// The other person in a one-to-one DM, for their picture.
     pub dm_user: Option<u64>,
@@ -1485,6 +1498,7 @@ impl Channel {
             last_message_id: t.last_message_id.unwrap_or(0),
             visible,
             read_only: false,
+            slowmode: t.rate_limit_per_user,
             muted,
             dm_user: None,
             recipients: Vec::new(),
@@ -1841,6 +1855,7 @@ impl Store {
                     last_message_id: c.last_message_id.unwrap_or(0),
                     visible,
                     read_only: perms & SEND_MESSAGES == 0,
+                    slowmode: slowmode(c.rate_limit_per_user, perms),
                     muted: self.muted_channels.contains(&c.id),
                     dm_user: None,
                     recipients: Vec::new(),
@@ -1961,6 +1976,7 @@ impl Store {
                 last_message_id: c.last_message_id.unwrap_or(0),
                 visible: true,
                 read_only: false,
+                slowmode: 0,
                 muted: self.muted_channels.contains(&c.id),
                 dm_user,
                 recipients,
@@ -2015,6 +2031,7 @@ impl Store {
                         last_message_id: c.last_message_id.unwrap_or(last),
                         visible,
                         read_only: !thread && perms & SEND_MESSAGES == 0,
+                        slowmode: slowmode(c.rate_limit_per_user, perms),
                         muted: self.muted_channels.contains(&c.id),
                         dm_user: None,
                         recipients: Vec::new(),

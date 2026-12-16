@@ -50,6 +50,8 @@ pub struct Chat {
     /// Who reacted, by (message, emoji, count): a new count asks again.
     /// `None` while the names are on their way.
     pub(super) reactors: HashMap<(u64, String, u32), Option<Vec<String>>>,
+    /// Per slowmode channel, when I may send again.
+    pub(super) slow_until: HashMap<u64, Instant>,
 }
 
 /// What a click on a piece of message text does.
@@ -96,7 +98,13 @@ pub enum ChatMsg {
 impl Chat {
     /// Whether anyone's typing note may need to expire.
     pub fn ticking(&self) -> bool {
-        !self.typing.is_empty()
+        !self.typing.is_empty() || !self.slow_until.is_empty()
+    }
+
+    /// Seconds left before I may send in `channel` again, under slowmode.
+    pub fn slow_left(&self, channel: u64) -> Option<u64> {
+        let left = self.slow_until.get(&channel)?.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then(|| left.as_secs_f32().ceil() as u64)
     }
 
     /// Escape closes the innermost open thing; false when nothing was open.
@@ -313,6 +321,7 @@ impl App {
                     list.retain(|(_, _, at)| now.duration_since(*at) < TYPING_SHOWN);
                     !list.is_empty()
                 });
+                self.chat.slow_until.retain(|_, until| *until > now);
             }
         }
         Task::none()
@@ -756,6 +765,24 @@ impl App {
     /// The small line under the composer: who is typing, or why an action failed.
     /// It always takes its height so the messages don't jump when it fills.
     pub(super) fn under_composer<'a>(&self, channel: u64) -> Element<'a, Message> {
+        let line = self.typing_or_error(channel);
+        // Discord's slowmode note sits at the right of the same line, with
+        // the time left once I've sent.
+        let slowmode = self.store.as_ref().and_then(|s| s.channels.get(&channel)).map_or(0, |c| c.slowmode);
+        let line: Element<'a, Message> = if slowmode == 0 {
+            line
+        } else {
+            let note = match self.chat.slow_left(channel) {
+                Some(left) => format!("⏱ {}:{:02}", left / 60, left % 60),
+                None => "⏱ Slowmode is enabled".into(),
+            };
+            let note = text(note).size(12).color(MUTED).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None);
+            row![container(line).width(Length::Fill), note].into()
+        };
+        container(line).height(18).padding(Padding { top: 2.0, right: 4.0, bottom: 0.0, left: 4.0 }).into()
+    }
+
+    fn typing_or_error<'a>(&self, channel: u64) -> Element<'a, Message> {
         let line = if let Some(e) = &self.chat.error {
             text(format!("Couldn't do that: {e}")).color(RED)
         } else {
@@ -769,10 +796,7 @@ impl App {
             })
             .color(MUTED)
         };
-        container(line.size(12).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None))
-            .height(18)
-            .padding(Padding { top: 2.0, right: 0.0, bottom: 0.0, left: 4.0 })
-            .into()
+        line.size(12).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None).into()
     }
 }
 

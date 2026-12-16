@@ -714,6 +714,22 @@ fn whole_app_against_fake_discord() {
     h.send(Message::SelectChannel(111));
     assert!(!h.shows("You do not have permission to send messages in this channel."));
 
+    // Slowmode: Discord's note under the box, then a countdown once I've
+    // sent, and the next message waits in the box until it's over.
+    assert_eq!(h.store().channels[&118].slowmode, 30);
+    h.send(Message::SelectChannel(118));
+    h.until("slow channel loaded", |h| h.store().messages.contains_key(&118));
+    assert!(h.shows("⏱ Slowmode is enabled"));
+    h.say("first");
+    h.until("first sent", |h| h.logged("rest").iter().any(|e| e["body"]["content"] == "first"));
+    assert!(h.app.chat.slow_left(118).is_some_and(|s| s > 25));
+    assert!(h.shows("⏱ 0:30") || h.shows("⏱ 0:29"));
+    h.say("second");
+    assert_eq!(h.app.composer, "second");
+    assert!(!h.logged("rest").iter().any(|e| e["body"]["content"] == "second"));
+    h.send(Message::Composer(String::new()));
+    h.send(Message::SelectChannel(111));
+
     // Right-click a message, Mark Unread: the line moves back to it and stays
     // there while the channel is open, and Discord is told by hand.
     let guess = h.messages(111).iter().find(|m| m.content == "guess").map(|m| m.id).unwrap();
@@ -752,6 +768,10 @@ fn whole_app_against_fake_discord() {
 
     // A discord.com link to a message we can see opens it here and lights
     // it up, rather than going to the browser; so does a reply's quote.
+    // (Only the last few channels keep their messages, so load it again.)
+    h.send(Message::SelectChannel(CHAT));
+    h.until("chat loaded", |h| h.messages(CHAT).iter().any(|m| m.reply.is_some()));
+    h.send(Message::SelectChannel(111));
     let answered = h.messages(CHAT).iter().find_map(|m| m.reply.as_ref().map(|r| r.id)).expect("a reply in the chat");
     h.send(Message::Open(format!("https://discord.com/channels/{SERVER}/{CHAT}/{answered}")));
     h.until("jumped to the linked message", |h| h.app.channel == Some(CHAT) && h.app.flash.is_some_and(|(id, _)| id == answered));

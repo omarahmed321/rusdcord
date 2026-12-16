@@ -1091,6 +1091,11 @@ impl App {
                 let Some(channel) = self.channel else {
                     return Task::none();
                 };
+                // Discord refuses a message before slowmode is over; keep
+                // the words in the box until the timer runs out.
+                if self.chat.slow_left(channel).is_some() {
+                    return Task::none();
+                }
                 if content.chars().count() > MAX_MESSAGE {
                     self.too_long = true;
                     return Task::none();
@@ -1969,6 +1974,10 @@ impl App {
     /// ends here, so replies and the dimmed preview work the same for all.
     fn send_out(&mut self, mut out: net::Outgoing, voice: Option<(f32, std::sync::Arc<[f32]>)>) -> Task<Message> {
         out.nonce = self.next_nonce();
+        let slowmode = self.store.as_ref().and_then(|s| s.channels.get(&out.channel)).map_or(0, |c| c.slowmode);
+        if slowmode > 0 {
+            self.chat.slow_until.insert(out.channel, std::time::Instant::now() + std::time::Duration::from_secs(slowmode.into()));
+        }
         (out.reply, out.ping) = self.chat.take_reply();
         let attachments = out
             .files

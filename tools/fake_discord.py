@@ -58,6 +58,9 @@ GUILD = {
         # Everyone may read #rules but not write in it.
         {"id": "119", "type": 0, "name": "rules", "position": 4, "parent_id": "110", "last_message_id": "0",
          "permission_overwrites": [{"id": "100", "type": 0, "allow": "0", "deny": str(2048)}]},
+        # Slowmode: one message every 30 seconds.
+        {"id": "118", "type": 0, "name": "slow-chat", "position": 5, "parent_id": "110", "last_message_id": "0",
+         "rate_limit_per_user": 30},
     ],
     "voice_states": [{"user_id": "3", "channel_id": "113", "session_id": "other", "self_mute": False, "self_deaf": False, "mute": False, "deaf": False}],
 }
