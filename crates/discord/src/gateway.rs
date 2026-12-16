@@ -192,6 +192,8 @@ pub enum Event {
     ChannelDelete(u64),
     GuildUpsert(std::sync::Arc<std::sync::Mutex<Option<GuildRaw>>>),
     GuildDelete(u64),
+    /// The server list was reordered or its folders changed.
+    Folders(Vec<crate::model::Folder>),
     Members(Shared<(u64, Vec<crate::model::MemberRaw>)>),
     /// Statuses in bulk (READY_SUPPLEMENTAL) or one at a time (PRESENCE_UPDATE).
     Presences(Vec<(u64, crate::model::Presence)>),
@@ -247,6 +249,7 @@ impl std::fmt::Debug for Event {
             Event::ChannelDelete(id) => write!(f, "ChannelDelete({id})"),
             Event::GuildUpsert(_) => f.write_str("GuildUpsert"),
             Event::GuildDelete(id) => write!(f, "GuildDelete({id})"),
+            Event::Folders(v) => write!(f, "Folders({})", v.len()),
             Event::Members(_) => f.write_str("Members"),
             Event::Presences(p) => write!(f, "Presences({})", p.len()),
             Event::Relationship(_) => f.write_str("Relationship"),
@@ -802,6 +805,15 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
                 return None;
             }
             Event::GuildDelete(g.id)
+        }
+        "USER_SETTINGS_UPDATE" => {
+            // Only the changed settings come; most updates don't touch folders.
+            #[derive(Deserialize)]
+            struct Changed {
+                guild_folders: Option<Vec<crate::model::GuildFolderRaw>>,
+            }
+            let folders = serde_json::from_str::<Changed>(d).ok()?.guild_folders?;
+            Event::Folders(folders.into_iter().map(Into::into).collect())
         }
         _ => return None,
     })

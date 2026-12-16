@@ -619,6 +619,51 @@ pub struct UserSettingsRaw {
     pub status: Option<String>,
     #[serde(default)]
     pub custom_status: Option<CustomStatusRaw>,
+    /// How the server list is ordered and grouped.
+    #[serde(default)]
+    pub guild_folders: Vec<GuildFolderRaw>,
+}
+
+/// One entry of the server list as the user arranged it. A real folder has
+/// an id; a server on its own comes as an entry with no id and one server.
+#[derive(Deserialize, Default)]
+pub struct GuildFolderRaw {
+    /// A number in some payloads and a string in others.
+    #[serde(default)]
+    pub id: Option<serde_json::Value>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub color: Option<u32>,
+    #[serde(default, deserialize_with = "snowflakes")]
+    pub guild_ids: Vec<u64>,
+}
+
+/// A server folder, or (with id 0) a lone server in its place in the list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Folder {
+    pub id: u64,
+    pub name: Option<String>,
+    pub color: Option<u32>,
+    pub guilds: Vec<u64>,
+}
+
+impl From<GuildFolderRaw> for Folder {
+    fn from(f: GuildFolderRaw) -> Self {
+        let id = match f.id {
+            Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+            Some(serde_json::Value::String(s)) => s.parse().unwrap_or(0),
+            _ => 0,
+        };
+        Folder { id, name: f.name.filter(|n| !n.is_empty()), color: f.color, guilds: f.guild_ids }
+    }
+}
+
+/// What the server rail shows, top to bottom.
+pub enum RailEntry<'a> {
+    Guild(&'a Guild),
+    /// A folder and the servers in it that we're still in.
+    Folder(&'a Folder, Vec<&'a Guild>),
 }
 
 /// The line people set under their name ("In a meeting"), with an optional
@@ -1278,6 +1323,8 @@ pub struct Store {
     /// Our custom status, as Discord kept it when we connected.
     pub my_custom: Option<String>,
     pub guilds: Vec<Guild>,
+    /// The server list's order and folders, from Discord's settings.
+    pub folders: Vec<Folder>,
     pub channels: HashMap<u64, Channel>,
     pub dms: Vec<u64>,
     pub users: HashMap<u64, Arc<str>>,
@@ -1407,7 +1454,7 @@ fn compute_view(owner: u64, me: u64, guild_id: u64, roles: &HashMap<u64, u64>, m
 }
 
 impl Store {
-    pub fn from_ready(r: ReadyRaw) -> Self {
+    pub fn from_ready(mut r: ReadyRaw) -> Self {
         let mut s = Store {
             me: r.user.id,
             my_name: r.user.display().to_owned(),
@@ -1415,6 +1462,11 @@ impl Store {
             my_email: r.user.email.clone(),
             my_status: r.user_settings.as_ref().and_then(|u| u.status.clone()),
             my_custom: r.user_settings.as_ref().and_then(|u| u.custom_status.as_ref()?.line()),
+            folders: r
+                .user_settings
+                .as_mut()
+                .map(|u| std::mem::take(&mut u.guild_folders).into_iter().map(Folder::from).collect())
+                .unwrap_or_default(),
             session_id: r.session_id.clone(),
             ..Default::default()
         };
@@ -1454,6 +1506,24 @@ impl Store {
         }
         s.sort_dms();
         s
+    }
+
+    /// The server rail in the user's order. Servers the settings don't place
+    /// yet (just joined) go first, as Discord puts new servers at the top;
+    /// folders whose servers we've all left are dropped.
+    pub fn rail(&self) -> Vec<RailEntry<'_>> {
+        let placed: std::collections::HashSet<u64> = self.folders.iter().flat_map(|f| f.guilds.iter().copied()).collect();
+        let find = |id: &u64| self.guilds.iter().find(|g| g.id == *id);
+        let mut out: Vec<RailEntry<'_>> = self.guilds.iter().filter(|g| !placed.contains(&g.id)).map(RailEntry::Guild).collect();
+        for f in &self.folders {
+            let inside: Vec<&Guild> = f.guilds.iter().filter_map(find).collect();
+            if f.id == 0 {
+                out.extend(inside.into_iter().map(RailEntry::Guild));
+            } else if !inside.is_empty() {
+                out.push(RailEntry::Folder(f, inside));
+            }
+        }
+        out
     }
 
     pub fn add_guild(&mut self, g: GuildRaw, my_roles: Option<Vec<u64>>) {
@@ -2235,6 +2305,33 @@ mod tests {
         assert!(c.visible && s.is_unread(c));
         assert_eq!(s.mentions(10), 2);
         assert_eq!(s.channels[&20].name, "Bob");
+    }
+
+    #[test]
+    fn rail_follows_folders() {
+        // Three servers: 3 is new (not in the settings yet), 1 sits alone,
+        // 2 is in a folder whose other server (4) we've left. An empty
+        // folder disappears.
+        let g = |id: u32| format!(r#"{{"id":"{id}","properties":{{"name":"G{id}","owner_id":"9"}},"roles":[],"channels":[]}}"#);
+        let j = format!(
+            r#"{{"session_id":"s","user":{{"id":"2","username":"me"}},"guilds":[{},{},{}],
+              "user_settings":{{"guild_folders":[{{"id":null,"guild_ids":["1"]}},
+                 {{"id":77,"name":"Work","color":3447003,"guild_ids":["2","4"]}},{{"id":"78","guild_ids":["5"]}}]}}}}"#,
+            g(1),
+            g(2),
+            g(3)
+        );
+        let s = Store::from_ready(serde_json::from_str(&j).unwrap());
+        let shape: Vec<String> = s
+            .rail()
+            .iter()
+            .map(|e| match e {
+                RailEntry::Guild(g) => g.id.to_string(),
+                RailEntry::Folder(f, gs) => format!("{}:{:?}", f.id, gs.iter().map(|g| g.id).collect::<Vec<_>>()),
+            })
+            .collect();
+        assert_eq!(shape, ["3", "1", "77:[2]"]);
+        assert_eq!(s.folders[1].name.as_deref(), Some("Work"));
     }
 
     #[test]

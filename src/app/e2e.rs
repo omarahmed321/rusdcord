@@ -506,6 +506,33 @@ fn whole_app_against_fake_discord() {
     h.until("sticker picture fetched", |h| h.logged("cdn").iter().any(|e| e["path"] == "/stickers/888.png"));
     assert!(h.messages(111).iter().any(|m| m.embeds.iter().any(|e| e.0.as_deref() == Some("Dancing"))));
     h.shot("sticker");
+
+    // Server folders follow the user's settings: the folder starts closed,
+    // opens to show its servers, and a settings change from another device
+    // reorders the rail.
+    let rail = |h: &Harness| -> Vec<String> {
+        h.store()
+            .rail()
+            .iter()
+            .map(|e| match e {
+                model::RailEntry::Guild(g) => g.id.to_string(),
+                model::RailEntry::Folder(f, gs) => format!("{}:{:?}", f.id, gs.iter().map(|g| g.id).collect::<Vec<_>>()),
+            })
+            .collect()
+    };
+    assert_eq!(rail(&h), ["100", "9001:[300, 301]"]);
+    h.shot("folder-closed");
+    h.send(Message::Ui(UiMsg::ToggleFolder(9001)));
+    h.send(Message::SelectGuild(Some(300)));
+    assert!(h.shows("general"));
+    h.shot("folder");
+    h.control(
+        "/control/dispatch",
+        r#"{"t":"USER_SETTINGS_UPDATE","d":{"guild_folders":[{"id":null,"guild_ids":["300"]},{"id":null,"guild_ids":["100"]},{"id":"9001","color":15105570,"guild_ids":["301"]}]}}"#,
+    );
+    h.until("rail reordered", |h| rail(h) == ["300", "100", "9001:[301]"]);
+    h.send(Message::Ui(UiMsg::ToggleFolder(9001)));
+    h.send(Message::SelectGuild(Some(SERVER)));
     h.send(Message::SelectChannel(CHAT));
 
     // A custom status from the status menu: it shows under our name, goes

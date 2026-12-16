@@ -1737,6 +1737,11 @@ impl App {
                     self.channel = None;
                 }
             }
+            Event::Folders(folders) => {
+                if let Some(store) = &mut self.store {
+                    store.folders = folders;
+                }
+            }
         }
         Task::none()
     }
@@ -2277,7 +2282,14 @@ impl App {
                 .padding([12, 0])
                 .align_x(Alignment::Center);
         col = col.push(container(Space::new().width(32).height(2)).style(|_| bg(SELECTED)));
-        for g in &store.guilds {
+        for entry in store.rail() {
+            let g = match entry {
+                model::RailEntry::Guild(g) => g,
+                model::RailEntry::Folder(f, guilds) => {
+                    col = col.push(self.rail_folder(store, f, &guilds));
+                    continue;
+                }
+            };
             let (unread, mentions) = store.guild_unread(g);
             let item = self.rail_item(
                 g.id,

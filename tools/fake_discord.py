@@ -56,6 +56,13 @@ GUILD = {
     ],
     "voice_states": [{"user_id": "3", "channel_id": "113", "session_id": "other", "self_mute": False, "self_deaf": False, "mute": False, "deaf": False}],
 }
+# Two more servers, kept in a server folder by the user's settings.
+def small_guild(gid, name, chan):
+    return {"id": gid, "properties": {"name": name, "owner_id": "3", "icon": None},
+            "roles": [{"id": gid, "permissions": str(1024 | 2048 | 65536), "color": 0, "position": 0}],
+            "channels": [{"id": chan, "type": 0, "name": "general", "position": 0, "last_message_id": "0"}]}
+SIDE_GUILDS = [small_guild("300", "Rust Egypt", "310"), small_guild("301", "Gaming", "311")]
+FOLDERS = [{"id": None, "guild_ids": ["100"]}, {"id": 9001, "name": "Side projects", "color": 0xE67E22, "guild_ids": ["300", "301"]}]
 VOICE_ENDPOINT = os.environ.get("FAKE_VOICE", "ws://127.0.0.1:8766")
 STREAM_ENDPOINT = os.environ.get("FAKE_STREAM", "ws://127.0.0.1:8768")
 DM = {"id": "200", "type": 1, "recipient_ids": ["3"], "last_message_id": "0"}
@@ -185,12 +192,12 @@ async def gateway(request):
                 sessions[sid] = {"seq": 1, "buffer": []}
                 c.session = sid
                 ready = {"session_id": sid, "resume_gateway_url": f"ws://127.0.0.1:{PORT}/resume",
-                         "user": ME, "users": USERS, "guilds": [GUILD], "private_channels": [DM, GROUP],
+                         "user": ME, "users": USERS, "guilds": [GUILD, *SIDE_GUILDS], "private_channels": [DM, GROUP],
                          "relationships": RELATIONSHIPS,
                          "read_state": {"entries": [{"id": "111", "last_message_id": history["111"][1]["id"], "mention_count": 1}], "version": 1},
                          "user_guild_settings": {"entries": [], "version": 0},
                          "merged_members": [[{"user_id": "2", "roles": []}]],
-                         "user_settings": {"status": "idle"}}
+                         "user_settings": {"status": "idle", "guild_folders": FOLDERS}}
                 await c.send({"op": 0, "t": "READY", "s": 1, "d": ready})
                 sessions[sid]["seq"] += 1
                 await c.send({"op": 0, "t": "READY_SUPPLEMENTAL", "s": sessions[sid]["seq"], "d": {"merged_presences": PRESENCES}})

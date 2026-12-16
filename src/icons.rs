@@ -52,6 +52,8 @@ pub enum Icon {
     Inbox,
     /// A paper plane: send.
     Send,
+    /// A closed folder with a tab: an open server folder's header.
+    Folder,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -61,6 +63,8 @@ pub enum Tint {
     Red,
     /// Dark grey, for an icon on a light button.
     Dark,
+    /// Any colour, such as a server folder's own.
+    Rgb(u8, u8, u8),
 }
 
 impl Tint {
@@ -70,6 +74,7 @@ impl Tint {
             Tint::Muted => [0x94, 0x9b, 0xa4],
             Tint::Red => [0xf2, 0x3f, 0x43],
             Tint::Dark => [0x31, 0x33, 0x38],
+            Tint::Rgb(r, g, b) => [r, g, b],
         }
     }
 }
@@ -250,6 +255,13 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             let rim = [(9.0, 22.0), (15.0, 22.0), (17.0, 26.0), (23.0, 26.0), (25.0, 22.0), (31.0, 22.0)];
             rim.windows(2).map(|w| line(p, w[0], w[1], 1.4)).fold(tray, f32::max)
         }
+        Icon::Folder => {
+            // A filled folder: the body, and the tab on its top left.
+            let (x, y) = p;
+            let body = cover(((x - 20.0).abs() - 12.0).max((y - 22.5).abs() - 8.5) - 1.0);
+            let tab = cover(((x - 13.5).abs() - 5.5).max((y - 13.0).abs() - 2.5) - 1.0);
+            body.max(tab)
+        }
         Icon::Send => {
             // A paper plane pointing right, with a fold line.
             let (x, y) = p;
@@ -305,7 +317,7 @@ fn paint(icon: Icon, tint: Tint) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 27] = [
+    const ALL: [Icon; 28] = [
         Icon::Mic,
         Icon::MicOff,
         Icon::Headphones,
@@ -333,6 +345,7 @@ mod tests {
         Icon::Pin,
         Icon::Inbox,
         Icon::Send,
+        Icon::Folder,
     ];
 
     #[test]

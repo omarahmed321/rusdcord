@@ -47,6 +47,8 @@ pub struct Playing {
 pub struct Ui {
     /// The rail item under the pointer: a server, or 0 for Direct Messages.
     rail_hover: Option<u64>,
+    /// Server folders shown open; kept between runs, as Discord does.
+    open_folders: std::collections::HashSet<u64>,
     pub status: String,
     status_menu: bool,
     /// Our custom status line, empty when none is set.
@@ -88,6 +90,7 @@ pub struct Ui {
 #[derive(Debug, Clone)]
 pub enum UiMsg {
     RailHover(Option<u64>),
+    ToggleFolder(u64),
     StatusMenu,
     SetStatus(&'static str),
     PushToTalk(bool),
@@ -161,8 +164,10 @@ impl Ui {
         let status =
             setting("status").filter(|s| ["online", "idle", "dnd", "invisible"].contains(&s.as_str())).unwrap_or_else(|| "online".into());
         gateway::set_status(&status);
+        let open_folders = setting("open_folders").unwrap_or_default().split(',').filter_map(|id| id.parse().ok()).collect();
         Ui {
             rail_hover: None,
+            open_folders,
             status,
             status_menu: false,
             custom: String::new(),
@@ -339,6 +344,13 @@ impl App {
     pub(super) fn update_ui(&mut self, m: UiMsg) -> Task<Message> {
         match m {
             UiMsg::RailHover(h) => self.ui.rail_hover = h,
+            UiMsg::ToggleFolder(id) => {
+                if !self.ui.open_folders.remove(&id) {
+                    self.ui.open_folders.insert(id);
+                }
+                let ids: Vec<String> = self.ui.open_folders.iter().map(u64::to_string).collect();
+                save_setting("open_folders", &ids.join(","));
+            }
             UiMsg::StatusMenu => {
                 self.ui.status_menu = !self.ui.status_menu;
                 self.ui.custom_edit = None;
@@ -700,8 +712,28 @@ impl App {
                 .into(),
         };
         let has_pic = icon.is_some_and(|u| self.faces.get(u).is_some_and(|i| matches!(i, Img::Ready(..))));
+        let fill = (!has_pic).then_some(if square { ACCENT } else { BG });
+        self.rail_slot(key, name, inner, fill, square, selected, (unread, mentions), msg)
+    }
+
+    /// The parts every rail entry shares, around its 48 px face: the fill
+    /// and corner, the white pill on the left, the mention badge and the
+    /// name shown on hover.
+    #[allow(clippy::too_many_arguments)]
+    fn rail_slot<'a>(
+        &'a self,
+        key: u64,
+        name: &str,
+        inner: Element<'a, Message>,
+        fill: Option<Color>,
+        square: bool,
+        selected: bool,
+        (unread, mentions): (bool, u32),
+        msg: Message,
+    ) -> Element<'a, Message> {
+        let hot = self.ui.rail_hover == Some(key);
         let b = button(inner).width(48).height(48).padding(0).on_press(msg).style(move |_, _| button::Style {
-            background: (!has_pic).then_some(Background::Color(if square { ACCENT } else { BG })),
+            background: fill.map(Background::Color),
             text_color: if square { Color::WHITE } else { TEXT },
             border: Border { radius: (if square { 16.0 } else { 24.0 }).into(), ..Border::default() },
             ..Default::default()
@@ -726,6 +758,60 @@ impl App {
             .on_exit(Message::Ui(UiMsg::RailHover(None)));
         row![container(pill).width(4).height(48).align_y(Alignment::Center), Space::new().width(8), item, Space::new().width(12)]
             .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// A server folder. Closed, it is a tinted square showing up to four of
+    /// its servers in small, with the folder's unread pill and mentions;
+    /// open, it is the folder icon with its servers listed under it on a
+    /// tinted strip, as in Discord.
+    pub(super) fn rail_folder<'a>(
+        &'a self,
+        store: &'a Store,
+        folder: &'a model::Folder,
+        guilds: &[&'a model::Guild],
+    ) -> Element<'a, Message> {
+        let color = folder_color(folder.color);
+        // Folder ids and server ids could meet; the top bit keeps hover apart.
+        let key = folder.id | 1 << 63;
+        let name = folder.name.clone().unwrap_or_else(|| guilds.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", "));
+        let selected = self.guild.is_some_and(|id| guilds.iter().any(|g| g.id == id));
+        let (unread, mentions) = guilds.iter().map(|g| store.guild_unread(g)).fold((false, 0), |(u, m), (gu, gm)| (u || gu, m + gm));
+        let toggle = Message::Ui(UiMsg::ToggleFolder(folder.id));
+        if !self.ui.open_folders.contains(&folder.id) {
+            let mini = |g: &model::Guild| -> Element<'a, Message> {
+                match g.icon.as_deref().and_then(|u| self.faces.get(u)) {
+                    Some(Img::Ready(h, _)) => image(h.clone()).width(16).height(16).into(),
+                    _ => container(
+                        text(initials(&g.name)).size(7).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
+                    )
+                    .center(16)
+                    .style(|_| rounded(BG, 8.0))
+                    .into(),
+                }
+            };
+            let mut grid = column![].spacing(4);
+            for pair in guilds.chunks(2).take(2) {
+                grid = grid.push(row(pair.iter().map(|g| mini(g))).spacing(4));
+            }
+            let inner = container(grid).center(48).into();
+            let fill = Color { a: 0.4, ..color };
+            // The pill shows only while the folder hides the open server.
+            return self.rail_slot(key, &name, inner, Some(fill), true, selected, (unread, mentions), toggle);
+        }
+        let head = container(image(crate::icons::get(Icon::Folder, folder_tint(color))).width(28).height(28)).center(48).into();
+        let mut col =
+            column![self.rail_slot(key, &name, head, Some(Color { a: 0.4, ..color }), true, false, (false, 0), toggle)].spacing(8);
+        for g in guilds {
+            let (u, m) = store.guild_unread(g);
+            let item = self.rail_item(g.id, &g.name, g.icon.as_deref(), self.guild == Some(g.id), (u, m), Message::SelectGuild(Some(g.id)));
+            col = col.push(mouse_area(item).on_right_press(Message::Menu(super::menu::MenuMsg::Open(super::menu::Target::Guild(g.id)))));
+        }
+        // The strip behind an open folder, inset so the pills stay outside it.
+        let strip = container(Space::new().width(48).height(Length::Fill)).style(move |_| rounded(Color { a: 0.12, ..color }, 16.0));
+        iced::widget::Stack::new()
+            .push(col)
+            .push_under(container(strip).padding(Padding { left: 12.0, ..Padding::ZERO }).height(Length::Fill))
             .into()
     }
 
@@ -1776,4 +1862,15 @@ pub fn opacity() -> f32 {
 
 fn set_opacity(v: f32) {
     OPACITY.store(v.clamp(0.4, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+/// A folder's colour; folders without one use Discord's blurple.
+fn folder_color(c: Option<u32>) -> Color {
+    let c = c.unwrap_or(0x5865F2);
+    Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+fn folder_tint(c: Color) -> Tint {
+    let [r, g, b, _] = c.into_rgba8();
+    Tint::Rgb(r, g, b)
 }
