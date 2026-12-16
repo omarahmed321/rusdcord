@@ -1881,6 +1881,11 @@ impl App {
                     g.emojis = emojis;
                 }
             }
+            Event::GuildSettings(settings) => {
+                if let Some(s) = self.store.as_mut() {
+                    s.apply_guild_settings(settings);
+                }
+            }
         }
         Task::none()
     }

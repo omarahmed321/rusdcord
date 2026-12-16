@@ -1,7 +1,7 @@
 //! Discord data: the wire shapes (deserialized straight from bytes, skipping
 //! every field we don't use) and the compact in-memory store the UI reads.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer};
@@ -405,7 +405,7 @@ impl<T> Entries<T> {
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 pub struct ChannelOverride {
     #[serde(deserialize_with = "snowflake")]
     pub channel_id: u64,
@@ -413,7 +413,7 @@ pub struct ChannelOverride {
     pub muted: bool,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 pub struct GuildSettingsRaw {
     #[serde(default, deserialize_with = "opt_snowflake")]
     pub guild_id: Option<u64>,
@@ -1682,20 +1682,7 @@ impl Store {
             s.set_relation(rel);
         }
         for gs in r.user_guild_settings.into_vec() {
-            match gs.guild_id {
-                Some(g) if gs.muted => {
-                    s.muted_guilds.insert(g);
-                }
-                _ => {}
-            }
-            if let (Some(g), Some(level)) = (gs.guild_id, gs.message_notifications.and_then(NotifyLevel::from_code)) {
-                s.notify.insert(g, level);
-            }
-            for o in gs.channel_overrides {
-                if o.muted {
-                    s.muted_channels.insert(o.channel_id);
-                }
-            }
+            s.apply_guild_settings(gs);
         }
         for rs in r.read_state.into_vec() {
             if rs.read_state_type == 0 {
@@ -1971,6 +1958,31 @@ impl Store {
         }
         if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild) {
             g.muted = on;
+        }
+    }
+
+    /// Takes one server's settings, from READY or from a change made on
+    /// another device. The entry with no server holds the DM overrides.
+    /// Discord always sends a server's settings whole, so a level that's
+    /// missing means "back to the default", not "unchanged".
+    pub fn apply_guild_settings(&mut self, gs: GuildSettingsRaw) {
+        if let Some(g) = gs.guild_id {
+            self.set_guild_muted(g, gs.muted);
+            match gs.message_notifications.and_then(NotifyLevel::from_code) {
+                Some(level) => self.notify.insert(g, level),
+                None => self.notify.remove(&g),
+            };
+            // The overrides are the whole list too: a channel of this server
+            // that's no longer on it was unmuted.
+            let listed: HashSet<u64> = gs.channel_overrides.iter().map(|o| o.channel_id).collect();
+            let unmuted: Vec<u64> =
+                self.channels.values().filter(|c| c.guild == Some(g) && c.muted && !listed.contains(&c.id)).map(|c| c.id).collect();
+            for c in unmuted {
+                self.set_channel_muted(c, false);
+            }
+        }
+        for o in gs.channel_overrides {
+            self.set_channel_muted(o.channel_id, o.muted);
         }
     }
 

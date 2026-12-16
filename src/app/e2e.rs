@@ -573,6 +573,17 @@ fn whole_app_against_fake_discord() {
     assert!(h.shows("✓ All Messages"));
     h.shot("server-notifications");
     h.send(Message::Menu(menu::MenuMsg::Close));
+    // A change made on the phone arrives here too: the server muted, set
+    // back to its default level, and one channel muted.
+    h.control(
+        "/control/dispatch",
+        r#"{"t":"USER_GUILD_SETTINGS_UPDATE","d":{"guild_id":"100","muted":true,"message_notifications":3,"channel_overrides":[{"channel_id":"113","muted":true}]}}"#,
+    );
+    h.until("settings from another device", |h| h.store().muted_guilds.contains(&SERVER));
+    assert!(!h.store().notify.contains_key(&SERVER) && h.store().channels[&113].muted);
+    h.control("/control/dispatch", r#"{"t":"USER_GUILD_SETTINGS_UPDATE","d":{"guild_id":"100","muted":false,"channel_overrides":[]}}"#);
+    h.until("unmuted again", |h| !h.store().muted_guilds.contains(&SERVER));
+    assert!(!h.store().channels[&113].muted, "a channel left off the new list is unmuted");
 
     // Threads: the one from READY hangs under its channel, and the box under
     // the message that started it opens it; what we write goes to the thread.

@@ -196,6 +196,8 @@ pub enum Event {
     Folders(Vec<crate::model::Folder>),
     /// A server's own emoji were added, renamed or removed.
     Emojis(u64, Vec<crate::model::GuildEmoji>),
+    /// Mute or notification settings changed, maybe on another device.
+    GuildSettings(crate::model::GuildSettingsRaw),
     Members(Shared<(u64, Vec<crate::model::MemberRaw>)>),
     /// Statuses in bulk (READY_SUPPLEMENTAL) or one at a time (PRESENCE_UPDATE).
     Presences(Vec<(u64, crate::model::Presence)>),
@@ -253,6 +255,7 @@ impl std::fmt::Debug for Event {
             Event::GuildDelete(id) => write!(f, "GuildDelete({id})"),
             Event::Folders(v) => write!(f, "Folders({})", v.len()),
             Event::Emojis(g, v) => write!(f, "Emojis({g}, {})", v.len()),
+            Event::GuildSettings(s) => write!(f, "GuildSettings({:?})", s.guild_id),
             Event::Members(_) => f.write_str("Members"),
             Event::Presences(p) => write!(f, "Presences({})", p.len()),
             Event::Relationship(_) => f.write_str("Relationship"),
@@ -829,6 +832,7 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
             let u = serde_json::from_str::<Update>(d).ok()?;
             Event::Emojis(u.guild_id, crate::model::GuildEmoji::list(u.emojis))
         }
+        "USER_GUILD_SETTINGS_UPDATE" => Event::GuildSettings(serde_json::from_str(d).ok()?),
         _ => return None,
     })
 }
