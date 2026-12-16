@@ -70,6 +70,8 @@ pub enum ChatMsg {
     Picker(u64),
     React(u64, Emoji),
     Pin(u64, bool),
+    /// Picks or unpicks a poll answer: (message, answer).
+    Vote(u64, u32),
     /// Copies a message's text, or (CopyLink) its discord.com link.
     Copy(u64),
     CopyLink(u64),
@@ -209,6 +211,25 @@ impl App {
                     }
                 }
                 return Task::perform(net::pin(self.tok(), channel, id, on), |r| Message::Chat(ChatMsg::Done(r)));
+            }
+            ChatMsg::Vote(id, answer) => {
+                let Some(p) = self.store.as_mut().and_then(|s| s.find_message(channel, id)).and_then(|m| m.poll.as_mut()) else {
+                    return Task::none();
+                };
+                if !p.open() {
+                    return Task::none();
+                }
+                // One answer: picking it again takes the vote back, picking
+                // another moves it. Several: each click toggles one.
+                let was = p.answers.iter().any(|a| a.id == answer && a.me);
+                let picks: Vec<u32> =
+                    p.answers.iter().filter(|a| if a.id == answer { !was } else { p.multi && a.me }).map(|a| a.id).collect();
+                // Show it now; the gateway's echo of our own vote is ignored.
+                let ids: Vec<u32> = p.answers.iter().map(|a| a.id).collect();
+                for a in ids {
+                    p.vote(a, true, picks.contains(&a));
+                }
+                return Task::perform(net::poll_vote(self.tok(), channel, id, picks), |r| Message::Chat(ChatMsg::Done(r)));
             }
             ChatMsg::Copy(id) => {
                 let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else {
@@ -446,6 +467,71 @@ impl App {
         ]
         .align_y(Alignment::Center);
         column![crate::rtl_input::rtl_keys(input, rtl), hint].spacing(4).into()
+    }
+
+    /// A poll as Discord draws it: the question, then the answers. Before
+    /// you vote they're buttons; after you vote, or once it closes, each
+    /// shows its share of the votes as a bar.
+    pub(super) fn poll_view<'a>(&self, m: &'a Msg) -> Option<Element<'a, Message>> {
+        let p = m.poll.as_deref()?;
+        let open = p.open();
+        let results = p.voted() || !open;
+        let total = p.total();
+        let mut col = column![
+            text(p.question.clone()).size(16).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced),
+            text(if p.multi { "Select one or more answers" } else { "Select one answer" }).size(12).color(MUTED),
+        ]
+        .spacing(8);
+        for a in &p.answers {
+            let share = if total == 0 { 0 } else { (a.votes * 100 + total / 2) / total };
+            let mut label = row![].spacing(8).align_y(Alignment::Center);
+            if let Some(e) = &a.emoji {
+                label = label.push(self.emoji_image(&e.name, e.id, 18.0));
+            }
+            label = label.push(text(a.text.clone()).size(14).color(TEXT).shaping(text::Shaping::Advanced).width(Length::Fill));
+            if results {
+                let votes = if a.votes == 1 { "1 vote".to_string() } else { format!("{} votes", a.votes) };
+                label = label.push(text(format!("{votes}  {share}%")).size(12).font(BOLD).color(if a.me { Color::WHITE } else { MUTED }));
+            }
+            let me = a.me;
+            // The bar: the answer's share of the width filled, left to right,
+            // drawn as a hard-edged gradient behind the label.
+            let bar = results.then(|| {
+                let fill = if me { Color::from_rgba8(0x58, 0x65, 0xf2, 0.45) } else { Color::from_rgba8(255, 255, 255, 0.08) };
+                let f = share.min(100) as f32 / 100.0;
+                Background::Gradient(iced::Gradient::Linear(
+                    iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                        .add_stop(0.0, fill)
+                        .add_stop(f, fill)
+                        .add_stop((f + 0.001).min(1.0), BG)
+                        .add_stop(1.0, BG),
+                ))
+            });
+            let b = button(container(label).width(Length::Fill)).padding([8, 12]).width(Length::Fill).style(move |_, st| button::Style {
+                background: Some(match bar {
+                    Some(g) => g,
+                    None => Background::Color(if hot(st) { HOVER } else { BG }),
+                }),
+                border: Border { color: if me { ACCENT } else { Color::TRANSPARENT }, width: 1.0, radius: 6.0.into() },
+                ..Default::default()
+            });
+            col = col.push(if open { b.on_press(Message::Chat(ChatMsg::Vote(m.id, a.id))) } else { b });
+        }
+        let votes = if total == 1 { "1 vote".to_string() } else { format!("{total} votes") };
+        let when = match p.expiry {
+            _ if !open => "Poll closed".to_string(),
+            Some(e) => {
+                let left = (e - chrono::Utc::now()).num_minutes().max(1);
+                match left {
+                    m if m < 60 => format!("{m}m left"),
+                    m if m < 48 * 60 => format!("{}h left", m / 60),
+                    m => format!("{}d left", m / (24 * 60)),
+                }
+            }
+            None => String::new(),
+        };
+        col = col.push(text(if when.is_empty() { votes } else { format!("{votes} · {when}") }).size(12).color(FAINT));
+        Some(container(col).padding(14).max_width(460).style(|_| rounded(BG_SIDE, 8.0)).into())
     }
 
     /// The row of reaction pills under a message.

@@ -328,6 +328,13 @@ pub async fn fetch_pins(token: String, channel: u64) -> Result<Vec<Message>, Str
     Ok(raw.into_iter().map(Message::from_raw).collect())
 }
 
+/// Sets our votes on a poll to exactly these answers; none takes them back.
+pub async fn poll_vote(token: String, channel: u64, message: u64, answers: Vec<u32>) -> Result<(), String> {
+    let ids: Vec<String> = answers.iter().map(u32::to_string).collect();
+    let path = format!("/channels/{channel}/polls/{message}/answers/@me");
+    call(api(reqwest::Method::PUT, &path, &token).json(&serde_json::json!({ "answer_ids": ids }))).await.map(drop)
+}
+
 /// Discord's inbox: the latest messages that mention you, across every
 /// server and DM, newest first.
 pub async fn mentions(token: String) -> Result<Vec<Message>, String> {

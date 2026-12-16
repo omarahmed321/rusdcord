@@ -1617,6 +1617,11 @@ impl App {
                     return self.load_images();
                 }
             }
+            Event::PollVote { channel, message, user, answer, add } => {
+                if let Some(store) = &mut self.store {
+                    store.poll_vote(channel, message, answer, user, add);
+                }
+            }
             Event::ReactionsCleared { channel, message, emoji } => {
                 if let Some(store) = &mut self.store {
                     store.clear_reactions(channel, message, emoji.as_ref());
@@ -1750,6 +1755,7 @@ impl App {
             pending: Some(false),
             reactions: Vec::new(),
             pinned: false,
+            poll: None,
         });
     }
 
@@ -2708,6 +2714,9 @@ impl App {
                 border: Border { color: ACCENT, width: 0.0, radius: 4.0.into() },
                 ..Default::default()
             }));
+        }
+        if let Some(p) = self.poll_view(m) {
+            body = body.push(p);
         }
         if let Some(r) = self.reactions(m) {
             body = body.push(r);

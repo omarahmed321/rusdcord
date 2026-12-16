@@ -89,6 +89,13 @@ history["111"] += [
 for i in range(60):
     history["112"].append(msg("112", S, f"older english message number {i}"))
 history["200"] += [msg("200", A, "إزيك يا عمر؟")]
+# A poll in the group, open for a day, with a vote from someone else.
+history["201"] += [msg("201", S, "", poll={
+    "question": {"text": "Pizza or koshary?"},
+    "answers": [{"answer_id": 1, "poll_media": {"text": "Pizza"}}, {"answer_id": 2, "poll_media": {"text": "كشري", "emoji": {"id": None, "name": "🍝"}}}],
+    "expiry": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 86400)),
+    "allow_multiselect": False, "layout_type": 1,
+    "results": {"is_finalized": False, "answer_counts": [{"id": 2, "count": 1, "me_voted": False}]}})]
 # Formatting, reactions, big emoji and a reply, for the chat view.
 _fmt = msg("112", A, "**bold** *italic* __under__ ~~strike~~ `code` ||secret|| and **عربي غامق**",
            reactions=[{"count": 2, "me": True, "emoji": {"id": None, "name": "👍"}},
@@ -305,6 +312,26 @@ async def search(request):
     hits.sort(key=lambda m: int(m["id"]), reverse=True)
     log("rest_search", path=request.path, content=q, n=len(hits))
     return web.json_response({"total_results": len(hits), "messages": [[m] for m in hits[:25]]})
+
+async def poll_vote(request):
+    auth(request)
+    ch, mid = request.match_info["ch"], request.match_info["mid"]
+    picks = [int(a) for a in (await request.json()).get("answer_ids", [])]
+    log("rest_poll", channel=ch, message=mid, answers=picks)
+    m = find(ch, mid)
+    counts = m["poll"]["results"]["answer_counts"]
+    for a in m["poll"]["answers"]:
+        c = next((c for c in counts if c["id"] == a["answer_id"]), None)
+        was, now = bool(c and c["me_voted"]), a["answer_id"] in picks
+        if was == now:
+            continue
+        if not c:
+            c = {"id": a["answer_id"], "count": 0, "me_voted": False}
+            counts.append(c)
+        c["me_voted"], c["count"] = now, c["count"] + (1 if now else -1)
+        await dispatch_all("MESSAGE_POLL_VOTE_ADD" if now else "MESSAGE_POLL_VOTE_REMOVE",
+                           {"user_id": ME["id"], "channel_id": ch, "message_id": mid, "answer_id": a["answer_id"]})
+    return web.Response(status=204)
 
 async def mentions(request):
     auth(request)
@@ -668,6 +695,7 @@ app.router.add_post("/api/v9/channels/{ch}/typing", typing)
 app.router.add_get("/api/v9/channels/{ch}/pins", get_pins)
 app.router.add_get("/api/v9/guilds/{g}/messages/search", search)
 app.router.add_get("/api/v9/users/@me/mentions", mentions)
+app.router.add_put("/api/v9/channels/{ch}/polls/{mid}/answers/@me", poll_vote)
 app.router.add_get("/api/v9/channels/{ch}/messages/search", search)
 app.router.add_put("/api/v9/channels/{ch}/pins/{mid}", pin)
 app.router.add_delete("/api/v9/channels/{ch}/pins/{mid}", pin)

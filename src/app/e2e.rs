@@ -406,6 +406,23 @@ fn whole_app_against_fake_discord() {
     h.send(Message::Switch(switcher::SwitchMsg::Open(DM)));
     assert!(h.app.home.inbox.is_none() && h.app.channel == Some(DM));
 
+    // A poll in the group: vote, see the shares, then move the vote.
+    const GROUP: u64 = 201;
+    h.send(Message::SelectChannel(GROUP));
+    h.until("poll loaded", |h| h.messages(GROUP).iter().any(|m| m.poll.is_some()));
+    assert!(h.shows("Pizza or koshary?") && h.shows("Select one answer"));
+    let poll = h.messages(GROUP).iter().find(|m| m.poll.is_some()).unwrap().id;
+    h.click("Pizza");
+    h.until("vote sent", |h| h.logged("rest_poll").iter().any(|e| e["answers"] == serde_json::json!([1])));
+    assert!(h.shows("1 vote  50%"), "results show once we've voted");
+    h.shot("poll");
+    h.send(Message::Chat(ChatMsg::Vote(poll, 2)));
+    h.until("vote moved", |h| h.logged("rest_poll").iter().any(|e| e["answers"] == serde_json::json!([2])));
+    // Let the gateway's echoes land: they mustn't count our vote twice.
+    h.until("echo", |h| h.logged("rest_poll").len() == 2);
+    let p = h.messages(GROUP).iter().find(|m| m.id == poll).unwrap().poll.clone().unwrap();
+    assert_eq!(p.answers.iter().map(|a| (a.votes, a.me)).collect::<Vec<_>>(), [(0, false), (2, true)]);
+
     // Back to the server through the Quick Switcher: it lists recent DMs
     // first, then finds the channel by part of its name, server and all.
     h.send(Message::Switch(switcher::SwitchMsg::Toggle));

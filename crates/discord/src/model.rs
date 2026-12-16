@@ -719,6 +719,128 @@ pub struct MessageRaw {
     pub kind: u8,
     #[serde(default)]
     pub reactions: Vec<ReactionRaw>,
+    #[serde(default)]
+    pub poll: Option<PollRaw>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct PollRaw {
+    #[serde(default)]
+    pub question: PollMediaRaw,
+    #[serde(default)]
+    pub answers: Vec<PollAnswerRaw>,
+    #[serde(default)]
+    pub expiry: Option<String>,
+    #[serde(default)]
+    pub allow_multiselect: bool,
+    #[serde(default)]
+    pub results: Option<PollResultsRaw>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct PollMediaRaw {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub emoji: Option<EmojiRaw>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct PollAnswerRaw {
+    pub answer_id: u32,
+    #[serde(default)]
+    pub poll_media: PollMediaRaw,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct PollResultsRaw {
+    #[serde(default)]
+    pub is_finalized: bool,
+    #[serde(default)]
+    pub answer_counts: Vec<PollCountRaw>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+pub struct PollCountRaw {
+    pub id: u32,
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default)]
+    pub me_voted: bool,
+}
+
+/// A poll in a message, with the votes so far.
+#[derive(Debug, Clone)]
+pub struct Poll {
+    pub question: String,
+    pub answers: Vec<PollAnswer>,
+    /// More than one answer may be picked.
+    pub multi: bool,
+    /// Discord has closed it and counted the votes.
+    pub finalized: bool,
+    pub expiry: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PollAnswer {
+    pub id: u32,
+    pub text: String,
+    pub emoji: Option<Emoji>,
+    pub votes: u32,
+    pub me: bool,
+}
+
+impl Poll {
+    fn from_raw(p: PollRaw) -> Self {
+        let counts = p.results.as_ref().map(|r| r.answer_counts.as_slice()).unwrap_or_default();
+        let answers = p
+            .answers
+            .into_iter()
+            .map(|a| {
+                let c = counts.iter().find(|c| c.id == a.answer_id);
+                PollAnswer {
+                    id: a.answer_id,
+                    text: a.poll_media.text.unwrap_or_default(),
+                    emoji: a.poll_media.emoji.filter(|e| e.name.is_some() || e.id.is_some()).map(Emoji::from_raw),
+                    votes: c.map_or(0, |c| c.count),
+                    me: c.is_some_and(|c| c.me_voted),
+                }
+            })
+            .collect();
+        Poll {
+            question: p.question.text.unwrap_or_default(),
+            answers,
+            multi: p.allow_multiselect,
+            finalized: p.results.is_some_and(|r| r.is_finalized),
+            expiry: p.expiry.and_then(|e| chrono::DateTime::parse_from_rfc3339(&e).ok()).map(|t| t.to_utc()),
+        }
+    }
+
+    /// Votes can still change: not counted yet and not past its end.
+    pub fn open(&self) -> bool {
+        !self.finalized && self.expiry.is_none_or(|e| e > chrono::Utc::now())
+    }
+
+    pub fn total(&self) -> u32 {
+        self.answers.iter().map(|a| a.votes).sum()
+    }
+
+    pub fn voted(&self) -> bool {
+        self.answers.iter().any(|a| a.me)
+    }
+
+    /// Counts one vote coming or going. Our own votes are applied as soon as
+    /// we click, so the gateway's echo of them changes nothing.
+    pub fn vote(&mut self, answer: u32, mine: bool, add: bool) {
+        let Some(a) = self.answers.iter_mut().find(|a| a.id == answer) else { return };
+        if mine {
+            if a.me == add {
+                return;
+            }
+            a.me = add;
+        }
+        a.votes = if add { a.votes + 1 } else { a.votes.saturating_sub(1) };
+    }
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -877,6 +999,8 @@ pub struct Message {
     pub member_roles: Option<Vec<u64>>,
     pub reactions: Vec<Reaction>,
     pub pinned: bool,
+    /// Boxed: few messages have one, and it keeps the rest small.
+    pub poll: Option<Box<Poll>>,
 }
 
 /// The local day something was created, read from its snowflake id (the top
@@ -972,6 +1096,7 @@ impl Message {
             member_roles,
             reactions: m.reactions.into_iter().map(|r| Reaction { emoji: Emoji::from_raw(r.emoji), count: r.count, me: r.me }).collect(),
             pinned: m.pinned,
+            poll: m.poll.map(|p| Box::new(Poll::from_raw(p))),
         }
     }
 }
@@ -1748,6 +1873,13 @@ impl Store {
             }
             None if add => m.reactions.push(Reaction { emoji: emoji.clone(), count: 1, me: mine }),
             None => {}
+        }
+    }
+
+    pub fn poll_vote(&mut self, channel: u64, message: u64, answer: u32, user: u64, add: bool) {
+        let mine = user == self.me;
+        if let Some(p) = self.find_message(channel, message).and_then(|m| m.poll.as_mut()) {
+            p.vote(answer, mine, add);
         }
     }
 

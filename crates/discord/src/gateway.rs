@@ -161,6 +161,14 @@ pub enum Event {
         message: u64,
         emoji: Option<crate::model::Emoji>,
     },
+    /// Someone's vote on a poll answer, added or taken back.
+    PollVote {
+        channel: u64,
+        message: u64,
+        user: u64,
+        answer: u32,
+        add: bool,
+    },
     Typing {
         channel: u64,
         user: u64,
@@ -219,6 +227,7 @@ impl std::fmt::Debug for Event {
             Event::MessageAck { channel, message, mentions } => write!(f, "MessageAck({channel}/{message}, {mentions})"),
             Event::Reaction { message, emoji, add, .. } => write!(f, "Reaction({message}, {}, {add})", emoji.name),
             Event::ReactionsCleared { message, .. } => write!(f, "ReactionsCleared({message})"),
+            Event::PollVote { message, answer, add, .. } => write!(f, "PollVote({message}, {answer}, {add})"),
             Event::Typing { channel, user, .. } => write!(f, "Typing({channel}, {user})"),
             Event::ChannelUpsert(_) => f.write_str("ChannelUpsert"),
             Event::ChannelDelete(id) => write!(f, "ChannelDelete({id})"),
@@ -624,6 +633,26 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
                     Event::Reaction { channel: r.channel_id, message: r.message_id, user, emoji, add: t == "MESSAGE_REACTION_ADD" }
                 }
                 (_, _, emoji) => Event::ReactionsCleared { channel: r.channel_id, message: r.message_id, emoji },
+            }
+        }
+        "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" => {
+            #[derive(Deserialize)]
+            struct V {
+                #[serde(deserialize_with = "snowflake")]
+                channel_id: u64,
+                #[serde(deserialize_with = "snowflake")]
+                message_id: u64,
+                #[serde(deserialize_with = "snowflake")]
+                user_id: u64,
+                answer_id: u32,
+            }
+            let v: V = serde_json::from_str(d).ok()?;
+            Event::PollVote {
+                channel: v.channel_id,
+                message: v.message_id,
+                user: v.user_id,
+                answer: v.answer_id,
+                add: t == "MESSAGE_POLL_VOTE_ADD",
             }
         }
         "TYPING_START" => {
