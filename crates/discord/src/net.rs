@@ -254,6 +254,12 @@ pub async fn save_status(token: String, status: String) {
     fire(api(reqwest::Method::PATCH, "/users/@me/settings", &token).json(&json!({ "status": status }))).await
 }
 
+/// Saves our custom status line in Discord's settings, or clears it.
+pub async fn save_custom_status(token: String, line: Option<String>) -> Result<(), String> {
+    let custom = line.map(|t| json!({ "text": t }));
+    call(api(reqwest::Method::PATCH, "/users/@me/settings", &token).json(&json!({ "custom_status": custom }))).await.map(|_| ())
+}
+
 /// Downloads a file, for playing a voice message.
 pub async fn fetch_bytes(url: String) -> Result<Vec<u8>, String> {
     call(client().get(&url)).await.map(|b| b.to_vec())

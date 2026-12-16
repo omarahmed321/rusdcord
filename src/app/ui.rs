@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use iced::widget::{Space, button, column, container, image, mouse_area, pick_list, row, scrollable, slider, text, tooltip};
+use iced::widget::{
+    Space, button, column, container, image, mouse_area, operation, pick_list, row, scrollable, slider, text, text_input, tooltip,
+};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Task};
 
 use super::*;
@@ -47,6 +49,10 @@ pub struct Ui {
     rail_hover: Option<u64>,
     pub status: String,
     status_menu: bool,
+    /// Our custom status line, empty when none is set.
+    pub custom: String,
+    /// The custom status being typed in the status menu.
+    custom_edit: Option<String>,
     pub page: Page,
     mics: Vec<AudioDevice>,
     speakers: Vec<AudioDevice>,
@@ -78,6 +84,10 @@ pub enum UiMsg {
     RailHover(Option<u64>),
     StatusMenu,
     SetStatus(&'static str),
+    /// Typing a custom status (the first one opens the field).
+    EditCustom(String),
+    SaveCustom,
+    ClearCustom,
     Page(Page),
     Devices((Vec<AudioDevice>, Vec<AudioDevice>)),
     PickMic(AudioDevice),
@@ -142,6 +152,8 @@ impl Ui {
             rail_hover: None,
             status,
             status_menu: false,
+            custom: String::new(),
+            custom_edit: None,
             page: Page::Account,
             mics: Vec::new(),
             speakers: Vec::new(),
@@ -292,6 +304,8 @@ pub(super) fn divider<'a>() -> Element<'a, Message> {
     container(Space::new().height(1)).width(Length::Fill).style(|_| bg(Color::from_rgba8(255, 255, 255, 0.06))).into()
 }
 
+const CUSTOM_FIELD: &str = "custom-status";
+
 fn mmss(secs: f32) -> String {
     let s = secs.max(0.0).round() as u64;
     format!("{}:{:02}", s / 60, s % 60)
@@ -301,7 +315,33 @@ impl App {
     pub(super) fn update_ui(&mut self, m: UiMsg) -> Task<Message> {
         match m {
             UiMsg::RailHover(h) => self.ui.rail_hover = h,
-            UiMsg::StatusMenu => self.ui.status_menu = !self.ui.status_menu,
+            UiMsg::StatusMenu => {
+                self.ui.status_menu = !self.ui.status_menu;
+                self.ui.custom_edit = None;
+            }
+            UiMsg::EditCustom(t) => {
+                let opening = self.ui.custom_edit.is_none();
+                self.ui.custom_edit = Some(t);
+                if opening {
+                    return operation::focus(CUSTOM_FIELD);
+                }
+            }
+            UiMsg::SaveCustom | UiMsg::ClearCustom => {
+                let line = match m {
+                    UiMsg::SaveCustom => self.ui.custom_edit.take().unwrap_or_default().trim().to_owned(),
+                    _ => String::new(),
+                };
+                self.ui.custom_edit = None;
+                self.ui.status_menu = false;
+                if line == self.ui.custom {
+                    return Task::none();
+                }
+                self.ui.custom = line.clone();
+                gateway::set_custom_status(&line);
+                return Task::perform(net::save_custom_status(self.tok(), (!line.is_empty()).then_some(line)), |r| {
+                    Message::Home(HomeMsg::Done(r.map_err(|e| format!("Couldn't save your custom status: {e}"))))
+                });
+            }
             UiMsg::SetStatus(s) => {
                 self.ui.status = s.to_owned();
                 self.ui.status_menu = false;
@@ -543,6 +583,7 @@ impl App {
                 }
                 if self.ui.status_menu || self.ui.plus_menu {
                     self.ui.status_menu = false;
+                    self.ui.custom_edit = None;
                     self.ui.plus_menu = false;
                 } else if self.ui.recording.is_some() {
                     return self.update_ui(UiMsg::StopRecord(false));
@@ -657,6 +698,7 @@ impl App {
             container(container(status_dot(shown, 10.0, PANEL)).padding(3).style(|_| rounded(PANEL, 8.0))).align_right(38).align_bottom(38),
         );
         let sub = match self.status {
+            Status::Connected if !self.ui.custom.is_empty() => self.ui.custom.clone(),
             Status::Connected => status_label(&self.ui.status).to_owned(),
             Status::Reconnecting(s) => format!("Reconnecting in {s}s"),
             Status::Connecting => "Connecting…".to_owned(),
@@ -672,7 +714,7 @@ impl App {
                         .color(Color::WHITE)
                         .shaping(text::Shaping::Advanced)
                         .wrapping(text::Wrapping::None),
-                    text(sub).size(12).color(MUTED).wrapping(text::Wrapping::None),
+                    text(sub).size(12).color(MUTED).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
                 ]
                 .spacing(0),
             ]
@@ -731,9 +773,41 @@ impl App {
                 .on_press(Message::Ui(UiMsg::SetStatus(s)))
                 .style(|_, st| menu_item(st, false))
         };
+        // Discord puts the custom status at the top of this menu: a button,
+        // or the field while typing one, and a way to clear it.
+        let custom: Element<'a, Message> = match &self.ui.custom_edit {
+            Some(t) => text_input("What's on your mind?", t)
+                .id(CUSTOM_FIELD)
+                .on_input(|t| Message::Ui(UiMsg::EditCustom(t)))
+                .on_submit(Message::Ui(UiMsg::SaveCustom))
+                .padding(8)
+                .size(14)
+                .into(),
+            None => {
+                let label = if self.ui.custom.is_empty() { "Set Custom Status" } else { "Edit Custom Status" };
+                button(text(label).size(14))
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .on_press(Message::Ui(UiMsg::EditCustom(self.ui.custom.clone())))
+                    .style(|_, st| menu_item(st, false))
+                    .into()
+            }
+        };
+        let mut top = column![custom].spacing(2);
+        if !self.ui.custom.is_empty() {
+            top = top.push(
+                button(text("Clear Custom Status").size(14))
+                    .width(Length::Fill)
+                    .padding([7, 10])
+                    .on_press(Message::Ui(UiMsg::ClearCustom))
+                    .style(|_, st| menu_item(st, true)),
+            );
+        }
         Some(
             container(
                 column![
+                    top,
+                    divider(),
                     item("online", ""),
                     divider(),
                     item("idle", ""),

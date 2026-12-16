@@ -611,6 +611,31 @@ impl PresenceRaw {
 pub struct UserSettingsRaw {
     #[serde(default)]
     pub status: Option<String>,
+    #[serde(default)]
+    pub custom_status: Option<CustomStatusRaw>,
+}
+
+/// The line people set under their name ("In a meeting"), with an optional
+/// emoji in front.
+#[derive(Deserialize, Default)]
+pub struct CustomStatusRaw {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub emoji_name: Option<String>,
+}
+
+impl CustomStatusRaw {
+    /// The status as one line: the emoji (if it's a plain one), then the text.
+    pub fn line(&self) -> Option<String> {
+        let text = self.text.as_deref().unwrap_or("").trim();
+        let line = match self.emoji_name.as_deref().filter(|e| !e.is_empty()) {
+            Some(e) if text.is_empty() => e.to_owned(),
+            Some(e) => format!("{e} {text}"),
+            None => text.to_owned(),
+        };
+        (!line.is_empty()).then_some(line)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1167,6 +1192,8 @@ pub struct Store {
     pub my_email: Option<String>,
     /// The status saved in Discord's settings when we connected.
     pub my_status: Option<String>,
+    /// Our custom status, as Discord kept it when we connected.
+    pub my_custom: Option<String>,
     pub guilds: Vec<Guild>,
     pub channels: HashMap<u64, Channel>,
     pub dms: Vec<u64>,
@@ -1304,6 +1331,7 @@ impl Store {
             my_username: r.user.username.clone(),
             my_email: r.user.email.clone(),
             my_status: r.user_settings.as_ref().and_then(|u| u.status.clone()),
+            my_custom: r.user_settings.as_ref().and_then(|u| u.custom_status.as_ref()?.line()),
             session_id: r.session_id.clone(),
             ..Default::default()
         };

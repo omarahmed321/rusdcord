@@ -52,6 +52,8 @@ pub fn subscribe_member_list(guild: u64, channel: u64) {
 /// Our status: "online", "idle", "dnd" or "invisible". Sent in identify too,
 /// so it holds across reconnects.
 static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// Our custom status line; it rides along in every presence we send.
+static CUSTOM: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 fn presence() -> Value {
     let s = STATUS.lock().map(|s| s.clone()).unwrap_or_default();
@@ -61,13 +63,25 @@ fn presence() -> Value {
     } else {
         0
     };
-    json!({"status": s, "since": since, "activities": [], "afk": false})
+    let custom = CUSTOM.lock().map(|c| c.clone()).unwrap_or_default();
+    // Discord shows a custom status as an activity of type 4.
+    let activities = if custom.is_empty() { json!([]) } else { json!([{"type": 4, "name": "Custom Status", "state": custom}]) };
+    json!({"status": s, "since": since, "activities": activities, "afk": false})
 }
 
 /// Changes our status now (op 3) and for the next connection.
 pub fn set_status(status: &str) {
     if let Ok(mut s) = STATUS.lock() {
         *s = status.to_owned();
+    }
+    command(json!({"op": 3, "d": presence()}));
+}
+
+/// Changes our custom status line now (empty clears it) and for the next
+/// connection.
+pub fn set_custom_status(line: &str) {
+    if let Ok(mut c) = CUSTOM.lock() {
+        *c = line.to_owned();
     }
     command(json!({"op": 3, "d": presence()}));
 }

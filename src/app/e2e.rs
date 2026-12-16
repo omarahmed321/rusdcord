@@ -483,6 +483,20 @@ fn whole_app_against_fake_discord() {
     h.until("acked", |h| h.logged("rest").iter().any(|e| e["path"].as_str().is_some_and(|p| p.starts_with("/api/v9/channels/111/"))));
     assert!(!h.store().is_unread(&h.store().channels[&111]));
 
+    // A custom status from the status menu: it shows under our name, goes
+    // out with our presence and is saved in Discord's settings.
+    h.send(Message::Ui(UiMsg::StatusMenu));
+    h.click("Set Custom Status");
+    h.ui(|s| {
+        s.click(Id::new("custom-status")).expect("the custom status field");
+        s.typewrite("في محاضرة");
+        s.tap_key(iced::keyboard::key::Named::Enter);
+    });
+    h.until("custom status saved", |h| h.logged("rest_settings").iter().any(|e| e["body"]["custom_status"]["text"] == "في محاضرة"));
+    h.until("custom status sent", |h| h.logged("op").iter().any(|e| e["op"] == 3 && e["d"]["activities"][0]["state"] == "في محاضرة"));
+    assert!(h.shows("في محاضرة") && !h.shows("Set Custom Status"));
+    h.shot("custom-status");
+
     // The gateway drops; the app resumes and keeps getting messages.
     h.control("/control/close?code=4000", "");
     h.control("/control/post", r#"{"channel_id":"112","content":"after the drop","author":"4"}"#);

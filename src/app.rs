@@ -1395,6 +1395,12 @@ impl App {
                     self.ui.status = st.to_owned();
                     gateway::set_status(st);
                 }
+                // A custom status lives in Discord's settings, so it follows
+                // the account; send it with our presence on every connect.
+                self.ui.custom = store.my_custom.clone().unwrap_or_default();
+                if !self.ui.custom.is_empty() {
+                    gateway::set_custom_status(&self.ui.custom);
+                }
                 // The status picked here wins over the one Discord kept.
                 if setting("status").is_some() {
                     store.my_status = Some(self.ui.status.clone());
