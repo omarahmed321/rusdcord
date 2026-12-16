@@ -2977,8 +2977,14 @@ impl App {
             let name_color = store.name_color(guild, m.author_id).map(rgb).unwrap_or(Color::WHITE);
             let card = Message::Popout(Some((m.author_id, guild)));
             let name = text(m.author.to_string()).font(BOLD).color(name_color).shaping(text::Shaping::Advanced);
-            let mut head =
-                row![mouse_area(name).on_press(card).interaction(iced::mouse::Interaction::Pointer)].spacing(8).align_y(Alignment::Center);
+            let mut head = row![
+                mouse_area(name)
+                    .on_press(card)
+                    .on_right_press(person_menu(m.author_id, guild))
+                    .interaction(iced::mouse::Interaction::Pointer)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
             if let Some(look) = store.looks.get(&m.author_id)
                 && let Some(tag) = &look.tag
             {
@@ -3086,7 +3092,11 @@ impl App {
             Space::new().width(48).into()
         } else {
             let face = self.dressed_face(store, m.author_id, m.avatar.as_deref(), &m.author, 40.0);
-            mouse_area(face).on_press(Message::Popout(Some((m.author_id, guild)))).interaction(iced::mouse::Interaction::Pointer).into()
+            mouse_area(face)
+                .on_press(Message::Popout(Some((m.author_id, guild))))
+                .on_right_press(person_menu(m.author_id, guild))
+                .interaction(iced::mouse::Interaction::Pointer)
+                .into()
         };
         let flash = self.flash_of(m.id);
         let mut row =
@@ -3452,6 +3462,11 @@ fn call_style(c: Color, s: button::Status) -> button::Style {
         border: Border { radius: 6.0.into(), ..Border::default() },
         ..Default::default()
     }
+}
+
+/// Right-click on someone's name or picture opens their menu.
+fn person_menu(user: u64, guild: Option<u64>) -> Message {
+    Message::Menu(menu::MenuMsg::Open(menu::Target::User(user, guild)))
 }
 
 fn rgb(c: u32) -> Color {

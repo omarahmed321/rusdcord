@@ -748,6 +748,7 @@ impl App {
         let b = button(content).width(Length::Fill).padding(0).style(|_, s| item_style(false, s));
         // As in Discord, a click shows their card; messaging is a button on it.
         let b = b.on_press(Message::Popout(Some((user, guild))));
+        let b = mouse_area(b).on_right_press(Message::Menu(super::menu::MenuMsg::Open(super::menu::Target::User(user, guild))));
         self.hover_zone(user, b)
     }
 

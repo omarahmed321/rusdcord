@@ -54,6 +54,9 @@ pub enum Target {
     Channel(u64),
     /// A message: (channel, message).
     Message(u64, u64),
+    /// A person, on a message or in the member list, with the server they
+    /// were clicked in, so their card shows that server's roles.
+    User(u64, Option<u64>),
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +72,8 @@ pub enum MenuMsg {
     /// Marks a message and everything after it unread.
     MarkUnread,
     CopyId,
+    /// Puts `<@id>` in the message box, as Discord's Mention does.
+    Mention,
     /// A message tool's own action (reply, pin, delete…), run once the
     /// menu has closed.
     Run(Box<Message>),
@@ -104,7 +109,7 @@ impl App {
                     match target {
                         Target::Guild(g) => store.set_guild_muted(g, was),
                         Target::Channel(c) => store.set_channel_muted(c, was),
-                        Target::Message(..) => {}
+                        Target::Message(..) | Target::User(..) => {}
                     }
                 }
                 self.home.error = Some(why);
@@ -120,6 +125,24 @@ impl App {
             MenuMsg::Run(m) => {
                 self.menu = None;
                 return self.update(*m);
+            }
+            MenuMsg::Mention => {
+                let Some(Menu { target: Target::User(u, _), .. }) = self.menu.take() else {
+                    return Task::none();
+                };
+                // After what's typed, with a space either side so it stays
+                // its own word.
+                let mut s = self.composer.clone();
+                if !s.is_empty() && !s.ends_with(' ') {
+                    s.push(' ');
+                }
+                s.push_str(&format!("<@{u}> "));
+                let input = self.input.clone();
+                return Task::batch([
+                    self.update(Message::Composer(s)),
+                    iced::widget::operation::focus(input.clone()),
+                    iced::widget::operation::move_cursor_to_end(input),
+                ]);
             }
             MenuMsg::MarkUnread => {
                 let Some(Menu { target: Target::Message(c, id), .. }) = self.menu.take() else {
@@ -145,6 +168,7 @@ impl App {
                 let channels: Vec<u64> = match menu.target {
                     Target::Guild(g) => store.guilds.iter().find(|x| x.id == g).map(|g| g.channels.clone()).unwrap_or_default(),
                     Target::Channel(c) | Target::Message(c, _) => vec![c],
+                    Target::User(..) => return Task::none(),
                 };
                 ack_all(token, store.mark_read(&channels))
             }
@@ -155,6 +179,7 @@ impl App {
                         store.set_guild_muted(g, on);
                         MuteTarget::Guild(g)
                     }
+                    Target::User(..) => return Task::none(),
                     Target::Channel(c) | Target::Message(c, _) => {
                         store.set_channel_muted(c, on);
                         MuteTarget::Channel { guild: store.channels.get(&c).and_then(|c| c.guild), channel: c }
@@ -181,11 +206,12 @@ impl App {
                     Target::Guild(g) => format!("https://discord.com/channels/{g}"),
                     Target::Channel(c) => format!("https://discord.com/channels/{}/{c}", place(c)),
                     Target::Message(c, m) => format!("https://discord.com/channels/{}/{c}/{m}", place(c)),
+                    Target::User(u, _) => format!("https://discord.com/users/{u}"),
                 };
                 iced::clipboard::write(link)
             }
             MenuMsg::CopyId => iced::clipboard::write(match menu.target {
-                Target::Guild(id) | Target::Channel(id) | Target::Message(_, id) => id.to_string(),
+                Target::Guild(id) | Target::Channel(id) | Target::Message(_, id) | Target::User(id, _) => id.to_string(),
             }),
             MenuMsg::CloseDm => {
                 let Target::Channel(c) = menu.target else {
@@ -202,9 +228,13 @@ impl App {
                     Err(e) => Message::Home(HomeMsg::Done(Err(format!("Couldn't close the DM: {e}")))),
                 })
             }
-            MenuMsg::Open(_) | MenuMsg::Close | MenuMsg::Failed(..) | MenuMsg::NotifyFailed(..) | MenuMsg::Run(_) | MenuMsg::MarkUnread => {
-                Task::none()
-            }
+            MenuMsg::Open(_)
+            | MenuMsg::Close
+            | MenuMsg::Failed(..)
+            | MenuMsg::NotifyFailed(..)
+            | MenuMsg::Run(_)
+            | MenuMsg::MarkUnread
+            | MenuMsg::Mention => Task::none(),
         }
     }
 
@@ -250,8 +280,10 @@ pub(super) fn keep_inside(at: Point, size: iced::Size) -> Point {
 
 /// The entries for what was clicked, in Discord's order.
 fn items(store: &Store, target: Target) -> Vec<Item> {
-    if let Target::Message(c, id) = target {
-        return message_items(store, c, id);
+    match target {
+        Target::Message(c, id) => return message_items(store, c, id),
+        Target::User(u, g) => return user_items(store, u, g),
+        _ => {}
     }
     let mut out = Vec::new();
     let (unread, muted, kind) = match target {
@@ -269,7 +301,7 @@ fn items(store: &Store, target: Target) -> Vec<Item> {
             };
             (unread, ch.is_some_and(|ch| ch.muted), kind)
         }
-        Target::Message(..) => unreachable!("handled above"),
+        Target::Message(..) | Target::User(..) => unreachable!("handled above"),
     };
     if unread {
         out.push(Item { label: "Mark As Read", msg: MenuMsg::MarkRead, danger: false });
@@ -302,6 +334,21 @@ fn items(store: &Store, target: Target) -> Vec<Item> {
     {
         out.push(Item { label: "Close DM", msg: MenuMsg::CloseDm, danger: true });
     }
+    out
+}
+
+/// A person's menu, in Discord's order. Mention needs somewhere to type,
+/// so it's left out where the open channel can't take messages.
+fn user_items(store: &Store, user: u64, guild: Option<u64>) -> Vec<Item> {
+    let run = |msg: Message| MenuMsg::Run(Box::new(msg));
+    let mut out = vec![Item { label: "Profile", msg: run(Message::Popout(Some((user, guild)))), danger: false }];
+    if user != store.me {
+        out.push(Item { label: "Message", msg: run(Message::Home(HomeMsg::Message(user))), danger: false });
+    }
+    if guild.is_some() {
+        out.push(Item { label: "Mention", msg: MenuMsg::Mention, danger: false });
+    }
+    out.push(Item { label: "Copy User ID", msg: MenuMsg::CopyId, danger: false });
     out
 }
 

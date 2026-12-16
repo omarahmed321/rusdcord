@@ -704,6 +704,17 @@ fn whole_app_against_fake_discord() {
     h.until("DM opened from the card", |h| h.app.channel == Some(DM) && h.app.popout.is_none());
     h.send(Message::SelectChannel(111));
 
+    // Right-click on a person: their menu, and Mention puts them in the box
+    // after what's already typed.
+    h.send(Message::Composer("hey".into()));
+    h.send(Message::Menu(menu::MenuMsg::Open(menu::Target::User(ahmed, Some(SERVER)))));
+    assert!(h.shows("Profile") && h.shows("Mention") && h.shows("Copy User ID"));
+    h.shot("user-menu");
+    h.click("Mention");
+    assert_eq!(h.app.composer, format!("hey <@{ahmed}> "));
+    assert!(h.app.menu.is_none());
+    h.send(Message::Composer(String::new()));
+
     // A discord.com link to a message we can see opens it here and lights
     // it up, rather than going to the browser; so does a reply's quote.
     let answered = h.messages(CHAT).iter().find_map(|m| m.reply.as_ref().map(|r| r.id)).expect("a reply in the chat");
