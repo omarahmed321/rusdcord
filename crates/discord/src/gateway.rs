@@ -194,6 +194,8 @@ pub enum Event {
     GuildDelete(u64),
     /// The server list was reordered or its folders changed.
     Folders(Vec<crate::model::Folder>),
+    /// A server's own emoji were added, renamed or removed.
+    Emojis(u64, Vec<crate::model::GuildEmoji>),
     Members(Shared<(u64, Vec<crate::model::MemberRaw>)>),
     /// Statuses in bulk (READY_SUPPLEMENTAL) or one at a time (PRESENCE_UPDATE).
     Presences(Vec<(u64, crate::model::Presence)>),
@@ -250,6 +252,7 @@ impl std::fmt::Debug for Event {
             Event::GuildUpsert(_) => f.write_str("GuildUpsert"),
             Event::GuildDelete(id) => write!(f, "GuildDelete({id})"),
             Event::Folders(v) => write!(f, "Folders({})", v.len()),
+            Event::Emojis(g, v) => write!(f, "Emojis({g}, {})", v.len()),
             Event::Members(_) => f.write_str("Members"),
             Event::Presences(p) => write!(f, "Presences({})", p.len()),
             Event::Relationship(_) => f.write_str("Relationship"),
@@ -814,6 +817,17 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
             }
             let folders = serde_json::from_str::<Changed>(d).ok()?.guild_folders?;
             Event::Folders(folders.into_iter().map(Into::into).collect())
+        }
+        "GUILD_EMOJIS_UPDATE" => {
+            // The whole list comes each time, not only what changed.
+            #[derive(Deserialize)]
+            struct Update {
+                #[serde(deserialize_with = "crate::model::snowflake")]
+                guild_id: u64,
+                emojis: Vec<crate::model::EmojiRaw>,
+            }
+            let u = serde_json::from_str::<Update>(d).ok()?;
+            Event::Emojis(u.guild_id, crate::model::GuildEmoji::list(u.emojis))
         }
         _ => return None,
     })

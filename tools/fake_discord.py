@@ -45,6 +45,7 @@ USERS = [
 GUILD = {
     "id": "100",
     "properties": {"name": "سيرفر الأصحاب", "owner_id": "3", "icon": "gicon1"},
+    "emojis": [{"id": "777", "name": "ferris", "animated": False}, {"id": "778", "name": "fire_dance", "animated": True}],
     "roles": [{"id": "100", "permissions": str(1024 | 2048 | 65536), "color": 0, "position": 0},
               {"id": "200", "name": "Mods", "permissions": "0", "color": 0xE91E63, "position": 2},
               {"id": "201", "name": "Members", "permissions": "0", "color": 0, "position": 1, "colors": {"primary_color": 0x3BA55C, "secondary_color": 0x2B8A4A, "tertiary_color": None}}],

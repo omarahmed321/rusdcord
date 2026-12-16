@@ -452,7 +452,7 @@ impl App {
         r.into()
     }
 
-    fn emoji_image<'a>(&self, name: &str, id: Option<u64>, side: f32) -> Element<'a, Message> {
+    pub(super) fn emoji_image<'a>(&self, name: &str, id: Option<u64>, side: f32) -> Element<'a, Message> {
         match id.map(model::emoji_url).and_then(|u| match self.images.get(&u) {
             Some(Img::Ready(h, _)) => Some(h.clone()),
             _ => None,

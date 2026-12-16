@@ -314,6 +314,9 @@ pub struct GuildRaw {
     /// Active threads we can see, sent beside the channels.
     #[serde(default, deserialize_with = "null_default")]
     pub threads: Vec<ChannelRaw>,
+    /// The server's own emoji, offered when typing ":name".
+    #[serde(default, deserialize_with = "null_default")]
+    pub emojis: Vec<EmojiRaw>,
 }
 
 /// Someone joining, leaving or changing state in a voice channel or DM call.
@@ -970,6 +973,9 @@ pub struct EmojiRaw {
     pub id: Option<u64>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Only a server's own emoji can move; the picture is still for those.
+    #[serde(default)]
+    pub animated: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1326,6 +1332,28 @@ pub struct Guild {
     /// Sorted for display: categories followed by their children.
     pub channels: Vec<u64>,
     pub muted: bool,
+    /// The server's own emoji, for suggestions while typing.
+    pub emojis: Vec<GuildEmoji>,
+}
+
+/// One of a server's own emoji.
+#[derive(Debug, Clone)]
+pub struct GuildEmoji {
+    pub id: u64,
+    pub name: Arc<str>,
+    pub animated: bool,
+}
+
+impl GuildEmoji {
+    /// Keeps the ones that have both an id and a name.
+    pub fn list(raw: Vec<EmojiRaw>) -> Vec<GuildEmoji> {
+        raw.into_iter().filter_map(|e| Some(GuildEmoji { id: e.id?, name: e.name?.into(), animated: e.animated })).collect()
+    }
+
+    /// How a message writes it: `<:name:id>`, or `<a:name:id>` when it moves.
+    pub fn raw(&self) -> String {
+        format!("<{}:{}:{}>", if self.animated { "a" } else { "" }, self.name, self.id)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1613,8 +1641,21 @@ impl Store {
             ids.push(t.id);
             self.channels.insert(t.id, Channel::thread(&t, g.id, visible, self.muted_channels.contains(&t.id)));
         }
-        let guild =
-            Guild { id: g.id, name, icon, owner_id: owner, roles, role_names, role_colors, member_colors, my_roles, channels: ids, muted };
+        let emojis = GuildEmoji::list(g.emojis);
+        let guild = Guild {
+            id: g.id,
+            name,
+            icon,
+            owner_id: owner,
+            roles,
+            role_names,
+            role_colors,
+            member_colors,
+            my_roles,
+            channels: ids,
+            muted,
+            emojis,
+        };
         match self.guilds.iter_mut().find(|x| x.id == g.id) {
             Some(x) => *x = guild,
             None => self.guilds.push(guild),

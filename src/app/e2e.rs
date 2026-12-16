@@ -417,6 +417,20 @@ fn whole_app_against_fake_discord() {
     h.send(Message::Send);
     h.until("mentions sent", |h| h.logged("rest").iter().any(|e| e["body"]["content"] == "hey <@4> look at <#112>"));
 
+    // ":" and two letters offers emoji, the server's own first, with its
+    // picture; a full ":name:" typed out becomes the emoji on send.
+    h.send(Message::Composer("so :fi".into()));
+    assert!(h.shows("EMOJI"));
+    assert!(h.shows(":fire_dance:"));
+    h.until("emoji picture asked for", |h| h.logged("cdn").iter().any(|e| e["path"] == "/emojis/778.webp"));
+    h.settle();
+    h.shot("emoji-suggestions");
+    h.send(Message::Complete(None));
+    assert_eq!(h.app.composer, "so :fire_dance: ");
+    h.send(Message::Composer("so :fire_dance: and :tada:".into()));
+    h.send(Message::Send);
+    h.until("emoji sent", |h| h.logged("rest").iter().any(|e| e["body"]["content"] == "so <a:fire_dance:778> and 🎉"));
+
     // Delete the reply, after confirming.
     let reply = h.mine("a reply").unwrap().id;
     h.hover(reply);

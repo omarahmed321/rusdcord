@@ -948,6 +948,10 @@ impl App {
                 if self.too_long && self.composer.chars().count() <= MAX_MESSAGE {
                     self.too_long = false;
                 }
+                // Server emoji in the suggestion list need their pictures.
+                if self.composer.contains(':') {
+                    return Task::batch([self.typed(), self.load_images()]);
+                }
                 return self.typed();
             }
             Message::CancelLong => {
@@ -1017,7 +1021,7 @@ impl App {
                 }
                 self.composer.clear();
                 self.ui.upload_error = None;
-                let content = complete::with_mentions(&content, &std::mem::take(&mut self.picked));
+                let content = complete::with_shortcodes(&complete::with_mentions(&content, &std::mem::take(&mut self.picked)));
                 return self.send_out(net::Outgoing { channel, content, files, ..Default::default() }, None);
             }
             Message::Sent { channel, nonce, result } => {
@@ -1802,6 +1806,11 @@ impl App {
                     store.folders = folders;
                 }
             }
+            Event::Emojis(guild, emojis) => {
+                if let Some(g) = self.store.as_mut().and_then(|s| s.guilds.iter_mut().find(|g| g.id == guild)) {
+                    g.emojis = emojis;
+                }
+            }
         }
         Task::none()
     }
@@ -2110,7 +2119,10 @@ impl App {
                 }
             }
         }
-        let emoji = self.emoji_pictures(list, self.img_window);
+        let mut emoji = self.emoji_pictures(list, self.img_window);
+        if let Some(store) = &self.store {
+            emoji.extend(complete::pictures(store, id, &self.composer));
+        }
         for u in &emoji {
             keep.insert(u.as_str());
             if self.images.get(u).is_none() && !tasks.iter().any(|(x, _)| x == u) {
