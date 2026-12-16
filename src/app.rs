@@ -16,6 +16,7 @@ mod chat;
 #[cfg(all(test, target_os = "linux"))]
 mod e2e;
 mod home;
+mod switcher;
 mod theme;
 mod ui;
 use background::{Running, WindowMsg};
@@ -273,6 +274,8 @@ pub struct App {
     ui: Ui,
     chat: Chat,
     home: Home,
+    /// What's typed in the Quick Switcher (Ctrl+K), while it's open.
+    switcher: Option<String>,
     /// The ringtone's stop flag and when it started, while a call rings.
     ringtone: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::time::Instant)>,
     /// The window and the tray icon.
@@ -353,6 +356,7 @@ pub enum Message {
     Ui(UiMsg),
     Chat(ChatMsg),
     Home(HomeMsg),
+    Switch(switcher::SwitchMsg),
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -503,6 +507,7 @@ impl App {
             ui: Ui::load(),
             chat: Chat::default(),
             home: Home::default(),
+            switcher: None,
             ringtone: None,
             bg: Running::load(),
         };
@@ -587,6 +592,9 @@ impl App {
                     iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                         key: iced::keyboard::Key::Character(c), modifiers, ..
                     }) if modifiers.command() && !modifiers.shift() && c.eq_ignore_ascii_case("v") => Some(Message::PasteKey),
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                        key: iced::keyboard::Key::Character(c), modifiers, ..
+                    }) if modifiers.command() && c.eq_ignore_ascii_case("k") => Some(Message::Switch(switcher::SwitchMsg::Toggle)),
                     _ => None,
                 }),
             ]),
@@ -1005,6 +1013,7 @@ impl App {
             Message::Ui(m) => return self.update_ui(m),
             Message::Chat(m) => return self.update_chat(m),
             Message::Home(m) => return self.update_home(m),
+            Message::Switch(m) => return self.update_switcher(m),
             Message::GuildIconLoaded(url, r) => match r {
                 Ok((round, square)) => {
                     self.faces.insert(format!("{url}#sq"), Img::Ready(square, 96 * 96 * 4));
@@ -2011,11 +2020,16 @@ impl App {
             self.view_chat(store)
         };
         let app = row![self.view_rail(store), self.view_channels(store), main];
-        // A ring covers everything, as in Discord, until it's answered or declined.
-        match self.incoming_call(store) {
-            Some(call) => iced::widget::Stack::new().push(app).push(call).into(),
-            None => app.into(),
+        // A ring covers everything, as in Discord, until it's answered or
+        // declined; the Quick Switcher sits over the app below that.
+        let mut layers = iced::widget::Stack::new().push(app);
+        if let Some(s) = self.switcher_view(store) {
+            layers = layers.push(s);
         }
+        if let Some(call) = self.incoming_call(store) {
+            layers = layers.push(call);
+        }
+        layers.into()
     }
 
     fn view_login(&self) -> Element<'_, Message> {

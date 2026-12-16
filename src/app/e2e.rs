@@ -141,6 +141,17 @@ impl Harness {
         }
     }
 
+    /// Saves what the window shows as `<name>.png` in the folder named by
+    /// RUSDCORD_E2E_SHOTS, for looking at by eye; does nothing without it.
+    fn shot(&mut self, name: &str) {
+        let Some(dir) = std::env::var_os("RUSDCORD_E2E_SHOTS") else { return };
+        self.ui(|sim| {
+            let snap = sim.snapshot(&iced::Theme::Dark).expect("draw");
+            let _ = std::fs::remove_file(PathBuf::from(&dir).join(format!("{name}.png")));
+            snap.matches_image(PathBuf::from(&dir).join(name)).expect("save shot");
+        });
+    }
+
     /// Does something in the real view, then feeds what it produced back in.
     fn ui(&mut self, act: impl FnOnce(&mut Simulator<'_, Message>)) {
         let settings = iced::Settings {
@@ -329,6 +340,7 @@ fn whole_app_against_fake_discord() {
     h.send(Message::Home(HomeMsg::Search));
     h.until("search results", |h| h.app.home.results.as_ref().is_some_and(|s| s.found.is_some()));
     assert!(h.shows("1 Result") && h.shows("#general-english"), "search result with its channel");
+    h.shot("search");
     assert!(h.logged("rest_search").iter().any(|e| e["path"].as_str().is_some_and(|p| p.contains("/guilds/"))), "searched the server");
     h.send(Message::Home(HomeMsg::CloseSearch));
     assert!(!h.shows("1 Result"));
@@ -385,8 +397,16 @@ fn whole_app_against_fake_discord() {
     assert_eq!(h.store().read[&DM].mentions, 0);
     let (title, body) = h.store().notification(h.messages(DM).last().unwrap());
     assert_eq!((title.as_str(), body.as_str()), ("أحمد", "@عمر شوف ده"));
-    h.send(Message::SelectGuild(Some(SERVER)));
-    h.send(Message::SelectChannel(CHAT));
+
+    // Back to the server through the Quick Switcher: it lists recent DMs
+    // first, then finds the channel by part of its name, server and all.
+    h.send(Message::Switch(switcher::SwitchMsg::Toggle));
+    assert!(h.shows("Where would you like to go?") && h.shows("أحمد"), "switcher with recent DMs");
+    h.send(Message::Switch(switcher::SwitchMsg::Text("english".into())));
+    assert!(h.shows("general-english"));
+    h.shot("switcher");
+    h.send(Message::Switch(switcher::SwitchMsg::Go));
+    assert_eq!((h.app.guild, h.app.channel, h.app.switcher.is_none()), (Some(SERVER), Some(CHAT), true));
 
     // The gateway drops; the app resumes and keeps getting messages.
     h.control("/control/close?code=4000", "");

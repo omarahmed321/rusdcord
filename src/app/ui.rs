@@ -538,7 +538,7 @@ impl App {
                 return Task::perform(net::fetch_quests(self.tok()), |r| Message::Ui(UiMsg::QuestsLoaded(r)));
             }
             UiMsg::Escape => {
-                if self.chat.escape() {
+                if self.switcher.take().is_some() || self.chat.escape() {
                     return Task::none();
                 }
                 if self.ui.status_menu || self.ui.plus_menu {
