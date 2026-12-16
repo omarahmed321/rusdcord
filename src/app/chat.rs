@@ -59,6 +59,10 @@ pub struct Chat {
 pub enum Tap {
     Url(String),
     Spoiler(u64, u16),
+    /// An @mention opens that person's card.
+    User(u64),
+    /// A #channel mention opens the channel.
+    Channel(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -310,6 +314,17 @@ impl App {
             ChatMsg::Done(Err(e)) => self.chat.error = Some(e),
             ChatMsg::Done(Ok(())) => {}
             ChatMsg::Tap(Tap::Url(u)) => return self.update(Message::Open(u)),
+            ChatMsg::Tap(Tap::User(u)) => {
+                let guild = self.store.as_ref().and_then(|s| s.channels.get(&channel)?.guild);
+                return self.update(Message::Popout(Some((u, guild))));
+            }
+            ChatMsg::Tap(Tap::Channel(c)) => {
+                // Only channels we can see; the name of a hidden one is all
+                // Discord shows too.
+                if self.store.as_ref().is_some_and(|s| s.channels.get(&c).is_some_and(|c| c.visible)) {
+                    return self.update(Message::SelectChannel(c));
+                }
+            }
             ChatMsg::Tap(Tap::Spoiler(id, n)) => {
                 self.chat.revealed.insert((id, n));
                 // An opened picture spoiler starts its download now.
@@ -478,8 +493,18 @@ impl App {
                 spans.push(Piece::Text(match seg {
                     Seg::Emoji(name, _) => styled(span(format!(":{name}:")).color(color), style, rtl),
                     Seg::Text(t) => styled(span(t).color(color), style, rtl),
-                    Seg::Mention(t) if rtl => styled(span(t).color(MENTION_FG), style | markdown::BOLD, rtl),
-                    Seg::Mention(t) => styled(span(t).color(MENTION_FG).background(MENTION_BG), style, rtl),
+                    Seg::Mention(t, kind, mid) => {
+                        let s = if rtl {
+                            styled(span(t).color(MENTION_FG), style | markdown::BOLD, rtl)
+                        } else {
+                            styled(span(t).color(MENTION_FG).background(MENTION_BG), style, rtl)
+                        };
+                        match kind {
+                            '@' => s.link(Tap::User(mid)),
+                            '#' => s.link(Tap::Channel(mid)),
+                            _ => s,
+                        }
+                    }
                     Seg::Link(u) => styled(span(u.clone()).color(LINK).underline(!rtl), style, rtl).link(Tap::Url(u)),
                     // Discord sets timestamps on a faint grey patch.
                     Seg::Time(t) if rtl => styled(span(t).color(color), style, rtl),

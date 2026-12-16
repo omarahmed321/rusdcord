@@ -15,7 +15,7 @@ const HEIGHT: f32 = 360.0;
 pub(super) struct Popout {
     pub(super) user: u64,
     /// The server it was opened in, for roles; none in a DM.
-    guild: Option<u64>,
+    pub(super) guild: Option<u64>,
     at: Point,
 }
 

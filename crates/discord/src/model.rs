@@ -2171,7 +2171,7 @@ impl Store {
         self.resolve_mentions(&crate::markdown::plain(&m.content), guild)
             .into_iter()
             .map(|s| match s {
-                Seg::Text(t) | Seg::Mention(t) | Seg::Link(t) | Seg::Time(t) => t,
+                Seg::Text(t) | Seg::Mention(t, ..) | Seg::Link(t) | Seg::Time(t) => t,
                 Seg::Emoji(name, _) => format!(":{name}:"),
             })
             .collect()
@@ -2513,7 +2513,9 @@ impl Store {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Seg {
     Text(String),
-    Mention(String),
+    /// A mention as drawn, with its kind ('@' person, '#' channel, '&'
+    /// role) and id, so a click can open what it names.
+    Mention(String, char, u64),
     Link(String),
     /// A `<t:unix:style>` timestamp, already written in local time.
     Time(String),
@@ -2568,11 +2570,11 @@ pub fn segment(text: &str, name: impl Fn(char, u64) -> String) -> Vec<Seg> {
         {
             let inner = &rest[1..end];
             let seg = if let Some(id) = inner.strip_prefix("@&") {
-                id.parse().ok().map(|id| Seg::Mention(name('&', id)))
+                id.parse().ok().map(|id| Seg::Mention(name('&', id), '&', id))
             } else if let Some(id) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
-                id.parse().ok().map(|id| Seg::Mention(name('@', id)))
+                id.parse().ok().map(|id| Seg::Mention(name('@', id), '@', id))
             } else if let Some(id) = inner.strip_prefix('#') {
-                id.parse().ok().map(|id| Seg::Mention(name('#', id)))
+                id.parse().ok().map(|id| Seg::Mention(name('#', id), '#', id))
             } else if let Some(e) = inner.strip_prefix(':').or_else(|| inner.strip_prefix("a:")) {
                 e.split_once(':').and_then(|(n, id)| Some(Seg::Emoji(n.to_owned(), id.parse().ok()?)))
             } else if let Some(t) = inner.strip_prefix("t:") {
@@ -2628,11 +2630,11 @@ mod tests {
             s,
             vec![
                 Seg::Text("hi ".into()),
-                Seg::Mention("@12".into()),
+                Seg::Mention("@12".into(), '@', 12),
                 Seg::Text(" see ".into()),
                 Seg::Link("https://x.y/z".into()),
                 Seg::Text(" and ".into()),
-                Seg::Mention("#5".into()),
+                Seg::Mention("#5".into(), '#', 5),
                 Seg::Text(" ".into()),
                 Seg::Emoji("wave".into(), 99),
                 Seg::Text("!".into()),

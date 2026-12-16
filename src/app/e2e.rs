@@ -443,6 +443,16 @@ fn whole_app_against_fake_discord() {
     h.shot("inline-emoji");
     assert!(!h.shows("so :fire_dance: and 🎉"));
 
+    // A click on an @mention opens that person's card; on a #channel, the
+    // channel.
+    h.send(Message::Chat(ChatMsg::Tap(chat::Tap::User(4))));
+    assert_eq!(h.app.popout.as_ref().map(|p| (p.user, p.guild)), Some((4, Some(SERVER))));
+    h.send(Message::Ui(UiMsg::Escape));
+    assert!(h.app.popout.is_none());
+    h.send(Message::Chat(ChatMsg::Tap(chat::Tap::Channel(111))));
+    assert_eq!(h.app.channel, Some(111));
+    h.send(Message::SelectChannel(CHAT));
+
     // Alt+Down moves to the next channel and keeps the unsent words here;
     // Alt+Up comes back to them. The thread under this channel is next.
     h.send(Message::Composer("half written".into()));
