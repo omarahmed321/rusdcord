@@ -614,6 +614,21 @@ fn whole_app_against_fake_discord() {
     assert!(h.messages(111).iter().any(|m| m.forwarded && m.content == "a forwarded **tip**"));
     assert!(h.shows("↪  Forwarded"));
     h.shot("sticker");
+    // A picture sent as a spoiler stays covered, and isn't even downloaded,
+    // until it's clicked.
+    assert!(h.shows("SPOILER"));
+    assert!(!h.logged("img").iter().any(|e| e["path"] == "/img/ending.png"));
+    h.click("SPOILER");
+    h.until("spoiler picture fetched", |h| h.logged("img").iter().any(|e| e["path"] == "/img/ending.png"));
+    assert!(!h.shows("SPOILER"));
+    h.shot("spoiler-open");
+    // Far up the history, a bar offers the way back down.
+    h.app.reading_old = true;
+    // (Drawing the chat at the bottom reports its scroll, which hides the
+    // bar again, so look only once.)
+    assert!(h.shows("You're viewing older messages"));
+    h.send(Message::JumpToPresent);
+    assert!(!h.app.reading_old);
 
     // A picture opens in the viewer at screen size, and Escape closes it.
     let cat = h.messages(111).iter().flat_map(|m| m.attachments.clone()).find(|a| a.filename == "cat.png").unwrap();

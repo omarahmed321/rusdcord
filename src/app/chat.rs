@@ -280,6 +280,8 @@ impl App {
             ChatMsg::Tap(Tap::Url(u)) => return self.update(Message::Open(u)),
             ChatMsg::Tap(Tap::Spoiler(id, n)) => {
                 self.chat.revealed.insert((id, n));
+                // An opened picture spoiler starts its download now.
+                return self.load_images();
             }
             ChatMsg::TypingTick => {
                 let now = Instant::now();

@@ -240,6 +240,9 @@ pub struct App {
     asked_members: HashSet<(u64, u64)>,
     /// How many of the newest messages in the open channel get their pictures loaded.
     img_window: usize,
+    /// Scrolled well up from the newest messages, so the "Jump To Present"
+    /// bar shows over the message box.
+    reading_old: bool,
     /// The typed message is over Discord's limit; offer to send it as a file.
     too_long: bool,
     /// A copied picture waiting to go out with the next message.
@@ -331,6 +334,8 @@ pub enum Message {
         result: Result<Vec<Msg>, String>,
     },
     LoadOlder,
+    /// Back down to the newest messages.
+    JumpToPresent,
     Scrolled(scrollable::Viewport),
     Composer(String),
     Send,
@@ -604,6 +609,7 @@ impl App {
             faces: Images::default(),
             asked_members: HashSet::new(),
             img_window: IMAGE_WINDOW,
+            reading_old: false,
             too_long: false,
             pasted: None,
             paste_error: None,
@@ -880,6 +886,7 @@ impl App {
                     self.subscribe_member_list();
                 }
                 self.img_window = IMAGE_WINDOW;
+                self.reading_old = false;
                 let mut tasks = vec![operation::focus(self.input.clone()), operation::move_cursor_to_end(self.input.clone())];
                 if let Some(store) = &mut self.store {
                     store.touch(id);
@@ -958,6 +965,8 @@ impl App {
                 };
                 let content = v.content_bounds().height.max(1.0);
                 let view = v.bounds().height;
+                // Discord offers the way back after a few screens up.
+                self.reading_old = content - view - v.absolute_offset().y > 2.0 * view;
                 let from_bottom = (content - view - v.absolute_offset().y).max(0.0) + view;
                 let want = ((from_bottom / content) * len as f32).ceil() as usize + 10;
                 if want > self.img_window + 5 {
@@ -965,6 +974,10 @@ impl App {
                     return self.load_images();
                 }
                 return Task::none();
+            }
+            Message::JumpToPresent => {
+                self.reading_old = false;
+                return operation::snap_to_end(self.scroll.clone());
             }
             Message::LoadOlder => {
                 let Some(id) = self.channel else {
@@ -2154,7 +2167,11 @@ impl App {
         let mut keep = HashSet::new();
         // Only the newest messages and the ones scrolled to.
         for m in list.iter().rev().take(self.img_window) {
-            for a in &m.attachments {
+            for (i, a) in m.attachments.iter().enumerate() {
+                // A closed spoiler isn't downloaded until it's opened.
+                if spoiler_shut(&self.chat.revealed, m.id, i, &a.filename) {
+                    continue;
+                }
                 if let Some(url) = &a.preview {
                     keep.insert(url.as_str());
                     if self.images.get(url).is_none() {
@@ -2814,6 +2831,9 @@ impl App {
         if let Some(r) = self.reply_bar() {
             bottom = bottom.push(r);
         }
+        if self.reading_old {
+            bottom = bottom.push(jump_bar());
+        }
         if let Some(list) = self.suggestion_list(store, cid) {
             bottom = bottom.push(list);
         }
@@ -2916,12 +2936,28 @@ impl App {
         if let Some(t) = self.message_text(store, m, guild, content) {
             body = body.push(t);
         }
-        for a in &m.attachments {
+        for (i, a) in m.attachments.iter().enumerate() {
             if let Some((secs, levels)) = &a.voice {
                 body = body.push(self.voice_bubble(a, *secs, levels));
                 continue;
             }
             match &a.preview {
+                Some(_) if spoiler_shut(&self.chat.revealed, m.id, i, &a.filename) => {
+                    let (w, h) = model::fit(a.width, a.height);
+                    let cover =
+                        container(container(text("SPOILER").size(13).font(BOLD).color(Color::WHITE)).padding([4, 10]).style(|_| {
+                            container::Style {
+                                background: Some(Background::Color(Color::from_rgba8(0, 0, 0, 0.6))),
+                                border: Border { radius: 12.0.into(), ..Border::default() },
+                                ..Default::default()
+                            }
+                        }))
+                        .center_x(w)
+                        .center_y(h)
+                        .style(|_| rounded(BG_RAIL, 8.0));
+                    let open = Message::Chat(ChatMsg::Tap(chat::Tap::Spoiler(m.id, spoiler_key(i))));
+                    body = body.push(mouse_area(cover).on_press(open).interaction(iced::mouse::Interaction::Pointer));
+                }
                 Some(url) => {
                     let (w, h) = model::fit(a.width, a.height);
                     let inner: Element<'_, Message> = match self.images.get(url) {
@@ -3463,6 +3499,34 @@ fn thread_chip(m: &Msg) -> Option<Element<'_, Message>> {
             .on_press(Message::OpenThread(*id, m.channel_id, name.clone()))
             .into(),
     )
+}
+
+/// The bar over the message box while reading far back, as in Discord.
+fn jump_bar<'a>() -> Element<'a, Message> {
+    let jump = button(text("Jump To Present").size(13).font(BOLD).color(Color::WHITE))
+        .padding([2, 8])
+        .style(|_, s| button::Style {
+            background: hot(s).then_some(Background::Color(Color::from_rgba8(0xff, 0xff, 0xff, 0.12))),
+            border: Border { radius: 4.0.into(), ..Border::default() },
+            ..Default::default()
+        })
+        .on_press(Message::JumpToPresent);
+    container(row![text("You're viewing older messages").size(13).color(Color::WHITE).width(Length::Fill), jump].align_y(Alignment::Center))
+        .padding([4, 12])
+        .style(|_| rounded(ACCENT, 8.0))
+        .into()
+}
+
+/// Spoilered pictures share the revealed set with spoilered text, numbered
+/// from here up so the two never clash.
+fn spoiler_key(attachment: usize) -> u16 {
+    1000 + attachment as u16
+}
+
+/// A picture sent as a spoiler (Discord marks it by a "SPOILER_" name) that
+/// hasn't been clicked open yet.
+fn spoiler_shut(revealed: &HashSet<(u64, u16)>, message: u64, attachment: usize, name: &str) -> bool {
+    name.starts_with("SPOILER_") && !revealed.contains(&(message, spoiler_key(attachment)))
 }
 
 #[cfg(test)]
