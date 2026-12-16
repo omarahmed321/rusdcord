@@ -412,6 +412,12 @@ pub async fn set_muted(token: String, target: MuteTarget, on: bool) -> Result<()
     call(api(reqwest::Method::PATCH, &format!("/users/@me/guilds/{guild}/settings"), &token).json(&body)).await.map(|_| ())
 }
 
+/// Sets when a server's messages notify: 0 all, 1 only @mentions, 2 nothing.
+pub async fn set_notify(token: String, guild: u64, level: u8) -> Result<(), String> {
+    let body = json!({ "message_notifications": level });
+    call(api(reqwest::Method::PATCH, &format!("/users/@me/guilds/{guild}/settings"), &token).json(&body)).await.map(|_| ())
+}
+
 /// Closes a one-to-one DM. It only leaves our list; the messages stay and
 /// it comes back when either side writes again.
 pub async fn close_dm(token: String, channel: u64) -> Result<(), String> {

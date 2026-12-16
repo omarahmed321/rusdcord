@@ -149,6 +149,26 @@ pub fn suggestions(store: &Store, channel: u64, composer: &str) -> Vec<Suggestio
                     ));
                 }
             }
+            // The server's roles, as Discord lists them under the people.
+            if let Some(g) = guild.and_then(|g| store.guilds.iter().find(|x| x.id == g)) {
+                for (id, name) in &g.role_names {
+                    // The @everyone role has the server's own id.
+                    if *id != g.id
+                        && let Some(r) = rank(name)
+                    {
+                        found.push((
+                            r + 1,
+                            Suggestion {
+                                shown: format!("@{name}"),
+                                raw: format!("<@&{id}>"),
+                                group: "MEMBERS",
+                                picture: None,
+                                label: None,
+                            },
+                        ));
+                    }
+                }
+            }
             if guild.is_some() {
                 for word in ["everyone", "here"] {
                     if word.starts_with(&typed) {

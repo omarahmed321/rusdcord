@@ -562,6 +562,17 @@ fn whole_app_against_fake_discord() {
     h.click("Mark As Read");
     h.until("acked", |h| h.logged("rest").iter().any(|e| e["path"].as_str().is_some_and(|p| p.starts_with("/api/v9/channels/111/"))));
     assert!(!h.store().is_unread(&h.store().channels[&111]));
+    // A server's notifications: "Only @mentions" until changed; All
+    // Messages is saved on Discord and ticked next time.
+    h.send(Message::Menu(menu::MenuMsg::Open(menu::Target::Guild(SERVER))));
+    assert!(h.shows("✓ Only @mentions"));
+    h.click("All Messages");
+    h.until("notifications set", |h| h.logged("rest_guild_settings").iter().any(|e| e["body"]["message_notifications"] == 0));
+    assert_eq!(h.store().notify.get(&SERVER), Some(&model::NotifyLevel::All));
+    h.send(Message::Menu(menu::MenuMsg::Open(menu::Target::Guild(SERVER))));
+    assert!(h.shows("✓ All Messages"));
+    h.shot("server-notifications");
+    h.send(Message::Menu(menu::MenuMsg::Close));
 
     // Threads: the one from READY hangs under its channel, and the box under
     // the message that started it opens it; what we write goes to the thread.

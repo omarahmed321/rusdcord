@@ -421,6 +421,40 @@ pub struct GuildSettingsRaw {
     pub muted: bool,
     #[serde(default, deserialize_with = "null_default")]
     pub channel_overrides: Vec<ChannelOverride>,
+    /// 0 all messages, 1 only @mentions, 2 nothing; 3 or missing means the
+    /// server's own default.
+    #[serde(default)]
+    pub message_notifications: Option<u8>,
+}
+
+/// When a server's messages notify, as Discord's Notification Settings say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotifyLevel {
+    All,
+    /// What we assume when nothing is set: big servers default to it.
+    #[default]
+    Mentions,
+    Nothing,
+}
+
+impl NotifyLevel {
+    /// Discord's number for it, in settings and in the request that sets it.
+    pub fn code(self) -> u8 {
+        match self {
+            NotifyLevel::All => 0,
+            NotifyLevel::Mentions => 1,
+            NotifyLevel::Nothing => 2,
+        }
+    }
+
+    fn from_code(c: u8) -> Option<Self> {
+        match c {
+            0 => Some(NotifyLevel::All),
+            1 => Some(NotifyLevel::Mentions),
+            2 => Some(NotifyLevel::Nothing),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1431,6 +1465,9 @@ pub struct Store {
     pub recent: VecDeque<u64>,
     pub muted_channels: std::collections::HashSet<u64>,
     pub muted_guilds: std::collections::HashSet<u64>,
+    /// Servers whose notifications were set to something other than
+    /// "Only @mentions".
+    pub notify: HashMap<u64, NotifyLevel>,
     /// The gateway session, which voice connections name.
     pub session_id: String,
     /// (guild id, or 0 for DM calls; user) to where they are in voice.
@@ -1578,6 +1615,9 @@ impl Store {
                     s.muted_guilds.insert(g);
                 }
                 _ => {}
+            }
+            if let (Some(g), Some(level)) = (gs.guild_id, gs.message_notifications.and_then(NotifyLevel::from_code)) {
+                s.notify.insert(g, level);
             }
             for o in gs.channel_overrides {
                 if o.muted {

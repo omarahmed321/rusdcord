@@ -54,10 +54,14 @@ pub enum MenuMsg {
     Close,
     MarkRead,
     Mute(bool),
+    /// A server's notification setting.
+    Notify(model::NotifyLevel),
     CopyLink,
     CloseDm,
     /// A request to Discord failed; undo what we showed and say why.
     Failed(Target, bool, String),
+    /// Setting a server's notifications failed: put back the old one.
+    NotifyFailed(u64, model::NotifyLevel, String),
 }
 
 pub struct Menu {
@@ -87,6 +91,13 @@ impl App {
                         Target::Guild(g) => store.set_guild_muted(g, was),
                         Target::Channel(c) => store.set_channel_muted(c, was),
                     }
+                }
+                self.home.error = Some(why);
+                return Task::none();
+            }
+            MenuMsg::NotifyFailed(guild, was, why) => {
+                if let Some(store) = &mut self.store {
+                    store.notify.insert(guild, was);
                 }
                 self.home.error = Some(why);
                 return Task::none();
@@ -121,6 +132,16 @@ impl App {
                     Err(e) => Message::Menu(MenuMsg::Failed(target, !on, format!("Couldn't change notifications: {e}"))),
                 })
             }
+            MenuMsg::Notify(level) => {
+                let Target::Guild(g) = menu.target else {
+                    return Task::none();
+                };
+                let was = store.notify.insert(g, level).unwrap_or_default();
+                Task::perform(net::set_notify(token, g, level.code()), move |r| match r {
+                    Ok(()) => Message::Done,
+                    Err(e) => Message::Menu(MenuMsg::NotifyFailed(g, was, format!("Couldn't change notifications: {e}"))),
+                })
+            }
             MenuMsg::CopyLink => {
                 let link = match menu.target {
                     Target::Guild(g) => format!("https://discord.com/channels/{g}"),
@@ -146,7 +167,7 @@ impl App {
                     Err(e) => Message::Home(HomeMsg::Done(Err(format!("Couldn't close the DM: {e}")))),
                 })
             }
-            MenuMsg::Open(_) | MenuMsg::Close | MenuMsg::Failed(..) => Task::none(),
+            MenuMsg::Open(_) | MenuMsg::Close | MenuMsg::Failed(..) | MenuMsg::NotifyFailed(..) => Task::none(),
         }
     }
 
@@ -221,6 +242,17 @@ fn items(store: &Store, target: Target) -> Vec<Item> {
         (true, _) => "Unmute Conversation",
     };
     out.push(Item { label, msg: MenuMsg::Mute(!muted), danger: false });
+    // Discord's Notification Settings for a server, the current one ticked.
+    if let Target::Guild(g) = target {
+        let now = store.notify.get(&g).copied().unwrap_or_default();
+        for (level, on, off) in [
+            (model::NotifyLevel::All, "✓ All Messages", "All Messages"),
+            (model::NotifyLevel::Mentions, "✓ Only @mentions", "Only @mentions"),
+            (model::NotifyLevel::Nothing, "✓ Nothing", "Nothing"),
+        ] {
+            out.push(Item { label: if now == level { on } else { off }, msg: MenuMsg::Notify(level), danger: false });
+        }
+    }
     out.push(Item { label: "Copy Link", msg: MenuMsg::CopyLink, danger: false });
     // Only one-to-one DMs close; leaving a group is a bigger step that
     // Discord asks about, so it isn't offered here.

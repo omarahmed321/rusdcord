@@ -1753,7 +1753,16 @@ impl App {
                 let author = m.author_id;
                 let muted = store.channels.get(&cid).is_some_and(|c| c.muted);
                 let looking = self.focused && self.channel == Some(cid);
-                let for_me = !mine && self.ui.status != "dnd" && !looking && (mentions_me || (is_dm && !muted));
+                // A server's own notification setting decides; DMs always
+                // notify unless muted.
+                let level = store.channels.get(&cid).and_then(|c| c.guild).map(|g| store.notify.get(&g).copied().unwrap_or_default());
+                let wanted = match level {
+                    None => mentions_me || (is_dm && !muted),
+                    Some(model::NotifyLevel::All) => mentions_me || !muted,
+                    Some(model::NotifyLevel::Mentions) => mentions_me,
+                    Some(model::NotifyLevel::Nothing) => false,
+                };
+                let for_me = !mine && self.ui.status != "dnd" && !looking && wanted;
                 if for_me && self.ui.sounds {
                     crate::sounds::play(crate::sounds::Sound::Message);
                 }
