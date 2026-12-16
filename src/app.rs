@@ -255,6 +255,9 @@ pub struct App {
     anim_mode: AnimMode,
     /// The person whose message or row the pointer is over.
     hovered: Option<u64>,
+    /// Whether Alt is held, so a click on a message marks it unread as
+    /// Discord's Alt+click does.
+    alt: bool,
     focused: bool,
     /// Animated pictures of people on screen: (user, animated URL).
     anim_shown: Vec<(u64, String)>,
@@ -388,6 +391,8 @@ pub enum Message {
     StartCall(u64),
     LeaveVoice,
     ToggleMute,
+    /// The keyboard's modifier keys changed; only Alt matters to us.
+    Alt(bool),
     ToggleDeafen,
     /// Don't take a ringing DM call.
     DeclineCall(u64),
@@ -476,6 +481,7 @@ fn listen(ev: iced::Event) -> Option<Message> {
             modifiers,
             ..
         }) if modifiers.is_empty() => Some(Message::Complete(None)),
+        iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) => Some(Message::Alt(m.alt())),
         iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
         iced::Event::Window(iced::window::Event::Unfocused) => {
             // A key held when the window lost focus never sends its release here.
@@ -635,6 +641,7 @@ impl App {
             see_through_next: see_through(),
             anim_mode: load_anim_mode(),
             hovered: None,
+            alt: false,
             focused: true,
             anim_shown: Vec::new(),
             anim_clock: std::time::Instant::now(),
@@ -1290,6 +1297,7 @@ impl App {
                 return Task::batch([t, ring]);
             }
             Message::LeaveVoice => self.leave_voice(None),
+            Message::Alt(on) => self.alt = on,
             Message::ToggleMute => {
                 // Unmuting while deafened undeafens too, as in Discord.
                 if self.self_deaf && self.self_mute {

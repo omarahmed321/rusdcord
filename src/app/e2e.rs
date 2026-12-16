@@ -761,6 +761,14 @@ fn whole_app_against_fake_discord() {
     h.send(Message::Ui(UiMsg::Escape));
     assert!(!h.store().is_unread(&h.store().channels[&111]) && !h.shows("NEW"));
     h.until("read sent", |h| h.logged("rest").iter().filter(|e| e["path"].as_str().is_some_and(|p| p.ends_with("/ack"))).count() > acks);
+    // A plain click does nothing; Alt+click is Discord's quick Mark Unread.
+    h.send(Message::Menu(menu::MenuMsg::AltClick(111, guess)));
+    assert!(!h.store().is_unread(&h.store().channels[&111]));
+    h.send(Message::Alt(true));
+    h.send(Message::Menu(menu::MenuMsg::AltClick(111, guess)));
+    h.send(Message::Alt(false));
+    assert!(h.store().is_unread(&h.store().channels[&111]) && h.shows("NEW"));
+    h.send(Message::Ui(UiMsg::Escape));
 
     // A name opens the person's card: their roles in this server and a
     // button that opens the DM with them.

@@ -71,6 +71,8 @@ pub enum MenuMsg {
     CloseDm,
     /// Marks a message and everything after it unread.
     MarkUnread,
+    /// A plain click on a message; with Alt held it's Mark Unread.
+    AltClick(u64, u64),
     CopyId,
     /// Puts `<@id>` in the message box, as Discord's Mention does.
     Mention,
@@ -143,6 +145,13 @@ impl App {
                     iced::widget::operation::focus(input.clone()),
                     iced::widget::operation::move_cursor_to_end(input),
                 ]);
+            }
+            MenuMsg::AltClick(c, id) => {
+                if !self.alt {
+                    return Task::none();
+                }
+                self.menu = Some(Menu { at: Point::ORIGIN, target: Target::Message(c, id) });
+                return self.update_menu(MenuMsg::MarkUnread);
             }
             MenuMsg::MarkUnread => {
                 let Some(Menu { target: Target::Message(c, id), .. }) = self.menu.take() else {
@@ -234,6 +243,7 @@ impl App {
             | MenuMsg::NotifyFailed(..)
             | MenuMsg::Run(_)
             | MenuMsg::MarkUnread
+            | MenuMsg::AltClick(..)
             | MenuMsg::Mention => Task::none(),
         }
     }
