@@ -561,7 +561,7 @@ impl App {
             // In a thread, the parent channel comes first and takes you back.
             Some(c) if c.is_thread() => match c.parent.and_then(|p| store.channels.get(&p)) {
                 Some(p) => row![
-                    text("#").size(22).color(FAINT),
+                    text(if p.kind == 15 { "💬" } else { "#" }).size(20).color(FAINT).shaping(text::Shaping::Advanced),
                     button(
                         text(p.name.clone())
                             .size(16)
@@ -572,7 +572,11 @@ impl App {
                     )
                     .padding(0)
                     .style(|_, _| button::Style::default())
-                    .on_press(Message::SelectChannel(p.id)),
+                    .on_press(if p.kind == 15 {
+                        Message::Forum(super::forum::ForumMsg::Open(p.id))
+                    } else {
+                        Message::SelectChannel(p.id)
+                    }),
                     text("›").size(18).color(FAINT),
                 ]
                 .spacing(10)
@@ -580,6 +584,7 @@ impl App {
                 .into(),
                 None => text("#").size(22).color(FAINT).into(),
             },
+            Some(c) if c.kind == 15 => text("💬").size(20).color(FAINT).shaping(text::Shaping::Advanced).into(),
             _ => text("#").size(22).color(FAINT).into(),
         };
         let mut head =

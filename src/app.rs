@@ -15,6 +15,7 @@ mod background;
 mod chat;
 #[cfg(all(test, target_os = "linux"))]
 mod e2e;
+mod forum;
 mod gifs;
 mod home;
 mod jump;
@@ -286,6 +287,7 @@ pub struct App {
     /// The GIF picker, while open.
     gifs: Option<gifs::Gifs>,
     viewer: Option<viewer::Viewer>,
+    forum: Option<forum::Forum>,
     /// A jump to a message waiting for its page to load.
     jump: Option<jump::Jump>,
     /// The message just jumped to and when, so it can light up and fade.
@@ -378,6 +380,7 @@ pub enum Message {
     Menu(menu::MenuMsg),
     Gifs(gifs::GifMsg),
     View(viewer::ViewMsg),
+    Forum(forum::ForumMsg),
     /// Swallows a press so it doesn't reach what lies under it.
     Ignore,
     /// Go to a message: (channel, message).
@@ -583,6 +586,7 @@ impl App {
             menu: None,
             gifs: None,
             viewer: None,
+            forum: None,
             jump: None,
             flash: None,
             ringtone: None,
@@ -800,6 +804,7 @@ impl App {
                 }
             }
             Message::SelectChannel(id) => {
+                self.forum = None;
                 self.ui.call_open = false;
                 self.ui.quests_open = false;
                 if self.channel != Some(id) {
@@ -1084,6 +1089,7 @@ impl App {
             Message::Menu(m) => return self.update_menu(m),
             Message::Gifs(m) => return self.update_gifs(m),
             Message::View(m) => return self.update_viewer(m),
+            Message::Forum(m) => return self.update_forum(m),
             Message::Ignore => {}
             Message::EditLast => {
                 // Only from an empty box with nothing else open, so arrows
@@ -2352,6 +2358,11 @@ impl App {
             if !c.visible {
                 continue;
             }
+            // Forum posts live in their forum's list; the side shows only
+            // the one that's open, as Discord does.
+            if c.is_thread() && self.channel != Some(c.id) && c.parent.and_then(|p| store.channels.get(&p)).is_some_and(|p| p.kind == 15) {
+                continue;
+            }
             if c.kind == 4 {
                 col = col.push(
                     container(text(c.name.to_uppercase()).size(11).font(BOLD).color(FAINT).shaping(text::Shaping::Advanced))
@@ -2372,7 +2383,7 @@ impl App {
             };
             let color = if selected || unread {
                 Color::WHITE
-            } else if c.muted || !c.is_text() {
+            } else if c.muted || !(c.is_text() || c.kind == 15) {
                 FAINT
             } else {
                 MUTED
@@ -2439,6 +2450,8 @@ impl App {
                 b.on_press(Message::SelectChannel(c.id))
             } else if c.kind == 2 {
                 b.on_press(Message::JoinVoice(c.id))
+            } else if c.kind == 15 {
+                b.on_press(Message::Forum(forum::ForumMsg::Open(c.id)))
             } else {
                 b
             };
@@ -2564,6 +2577,9 @@ impl App {
         let name = ch.map(|c| c.name.clone()).unwrap_or_default();
         let guild = ch.and_then(|c| c.guild);
         let header = self.chat_header(store, cid);
+        if ch.is_some_and(|c| c.kind == 15) {
+            return self.forum_view(store, header);
+        }
 
         let mut col = column![].spacing(0).padding([8, 0]);
         if self.loading.contains(&cid) {

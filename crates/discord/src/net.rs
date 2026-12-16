@@ -148,6 +148,58 @@ pub async fn fetch_messages(token: String, channel: u64, before: Option<u64>) ->
     Ok(raw.into_iter().rev().map(Message::from_raw).collect())
 }
 
+/// A post in a forum channel, as its list shows it.
+#[derive(Debug, Clone)]
+pub struct ForumPost {
+    pub id: u64,
+    pub name: String,
+    pub author: u64,
+    pub replies: u32,
+    /// The post's opening message as plain words, when Discord sent it.
+    pub first: Option<String>,
+}
+
+/// The posts of a forum channel, most recently active first. Discord's
+/// client asks thread search for these; it returns the posts and, beside
+/// them, their opening messages.
+pub async fn forum_posts(token: String, forum: u64) -> Result<Vec<ForumPost>, String> {
+    #[derive(serde::Deserialize)]
+    struct Found {
+        #[serde(default)]
+        threads: Vec<crate::model::ChannelRaw>,
+        #[serde(default)]
+        first_messages: Vec<MessageRaw>,
+    }
+    let path = format!("/channels/{forum}/threads/search?archived=true&sort_by=last_message_time&sort_order=desc&limit=25&offset=0");
+    let found: Found = serde_json::from_slice(&call(api(reqwest::Method::GET, &path, &token)).await?).map_err(|e| e.to_string())?;
+    let mut firsts: std::collections::HashMap<u64, String> = found
+        .first_messages
+        .into_iter()
+        .map(|m| (m.channel_id, crate::markdown::plain(m.content.as_deref().unwrap_or_default())))
+        .collect();
+    Ok(found
+        .threads
+        .into_iter()
+        .map(|t| ForumPost {
+            id: t.id,
+            first: firsts.remove(&t.id).filter(|f| !f.is_empty()),
+            name: t.name,
+            author: t.owner_id.unwrap_or(0),
+            replies: t.message_count.unwrap_or(0),
+        })
+        .collect())
+}
+
+/// Starts a forum post: a thread with its opening message. Gives back the
+/// new post's id.
+pub async fn create_post(token: String, forum: u64, title: String, body: String) -> Result<u64, String> {
+    // Three days of quiet before Discord archives it, the official default.
+    let payload = json!({ "name": title, "auto_archive_duration": 4320, "message": { "content": body } });
+    let made = call(api(reqwest::Method::POST, &format!("/channels/{forum}/threads"), &token).json(&payload)).await?;
+    let t: crate::model::ChannelRaw = serde_json::from_slice(&made).map_err(|e| e.to_string())?;
+    Ok(t.id)
+}
+
 /// A file going out with a message.
 #[derive(Debug, Clone)]
 pub struct Upload {

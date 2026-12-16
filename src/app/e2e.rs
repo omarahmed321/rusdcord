@@ -518,6 +518,28 @@ fn whole_app_against_fake_discord() {
         h.logged("rest").iter().any(|e| e["path"] == "/api/v9/channels/115/messages" && e["body"]["content"] == "thanks!")
     });
 
+    // A forum lists its posts; a new post opens straight away and its
+    // first message is the one we wrote.
+    h.click("help-forum");
+    h.until("forum searched", |h| !h.logged("rest_forum_search").is_empty());
+    h.settle();
+    assert!(h.shows("How do I install on Windows?"));
+    assert!(h.shows("I tried winget but it says no package found") && h.shows("💬 3 messages"));
+    h.shot("forum");
+    h.send(Message::Forum(forum::ForumMsg::Title("Voice cuts out on Wayland".into())));
+    h.send(Message::Forum(forum::ForumMsg::Body("only when screen sharing".into())));
+    h.send(Message::Forum(forum::ForumMsg::Post));
+    h.until("post created", |h| h.logged("rest_forum_post").iter().any(|e| e["body"]["message"]["content"] == "only when screen sharing"));
+    h.until("new post open", |h| {
+        h.app
+            .channel
+            .and_then(|c| h.store().channels.get(&c))
+            .is_some_and(|c| c.name == "Voice cuts out on Wayland" && c.parent == Some(116))
+    });
+    h.until("its first message", |h| h.messages(h.app.channel.unwrap()).iter().any(|m| m.content == "only when screen sharing"));
+    h.shot("forum-post");
+    assert!(!h.shows("How do I install on Windows?"), "other posts stay in the forum's list, not the side");
+
     // Stickers show as pictures; a Lottie one, which we can't play, says
     // which sticker it was instead.
     h.send(Message::SelectChannel(111));

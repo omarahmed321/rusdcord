@@ -53,6 +53,7 @@ GUILD = {
         {"id": "111", "type": 0, "name": "الدردشة", "position": 0, "parent_id": "110", "last_message_id": "0"},
         {"id": "112", "type": 0, "name": "general-english", "position": 1, "parent_id": "110", "last_message_id": "0"},
         {"id": "113", "type": 2, "name": "Voice", "position": 2, "parent_id": "110"},
+        {"id": "116", "type": 15, "name": "help-forum", "position": 3, "parent_id": "110"},
     ],
     "voice_states": [{"user_id": "3", "channel_id": "113", "session_id": "other", "self_mute": False, "self_deaf": False, "mute": False, "deaf": False}],
 }
@@ -103,6 +104,10 @@ history["112"][-1]["thread"] = THREAD
 history["115"] = [msg("115", A, "how do I borrow this twice?"), msg("115", S, "use a RefCell, or clone it")]
 THREAD["last_message_id"] = history["115"][-1]["id"]
 GUILD["threads"] = [THREAD]
+# A post in the forum channel, with its opening message.
+FORUM_POSTS = [{"id": "117", "type": 11, "name": "How do I install on Windows?", "parent_id": "116", "guild_id": "100",
+                "owner_id": "3", "message_count": 3, "last_message_id": "0"}]
+history["117"] = [msg("117", A, "I tried winget but it says no package found")]
 history["200"] += [msg("200", A, "إزيك يا عمر؟")]
 # A poll in the group, open for a day, with a vote from someone else.
 history["201"] += [msg("201", S, "", poll={
@@ -510,6 +515,27 @@ async def guild_settings(request):
     log("rest_guild_settings", guild=request.match_info["g"], body=body)
     return web.json_response({"guild_id": None, "muted": body.get("muted", False), "channel_overrides": []})
 
+async def forum_search(request):
+    auth(request)
+    ch = request.match_info["ch"]
+    log("rest_forum_search", channel=ch, q=request.query_string)
+    posts = [p for p in FORUM_POSTS if p["parent_id"] == ch]
+    firsts = [history[p["id"]][0] for p in posts if history.get(p["id"])]
+    return web.json_response({"threads": posts, "first_messages": firsts, "total_results": len(posts), "has_more": False})
+
+async def forum_post(request):
+    auth(request)
+    ch = request.match_info["ch"]
+    b = await request.json()
+    log("rest_forum_post", channel=ch, body=b)
+    t = {"id": snow(), "type": 11, "name": b["name"], "parent_id": ch, "guild_id": "100", "owner_id": "2", "message_count": 1, "last_message_id": "0"}
+    first = msg(t["id"], ME, b["message"]["content"])
+    t["last_message_id"] = first["id"]
+    history[t["id"]] = [first]
+    FORUM_POSTS.insert(0, t)
+    await dispatch_all("THREAD_CREATE", t)
+    return web.json_response(t)
+
 async def close_channel(request):
     auth(request)
     ch = request.match_info["ch"]
@@ -754,6 +780,8 @@ app.router.add_get("/api/v9/gifs/trending-gifs", gifs)
 app.router.add_get("/api/v9/gifs/search", gifs)
 app.router.add_patch("/api/v9/users/@me/guilds/{g}/settings", guild_settings)
 app.router.add_delete("/api/v9/channels/{ch}", close_channel)
+app.router.add_get("/api/v9/channels/{ch}/threads/search", forum_search)
+app.router.add_post("/api/v9/channels/{ch}/threads", forum_post)
 app.router.add_post("/api/v9/auth/mfa/totp", mfa)
 app.router.add_get("/img/{name}", img)
 app.router.add_get("/file/{name}", uploaded_file)

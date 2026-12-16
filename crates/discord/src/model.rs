@@ -244,6 +244,9 @@ pub struct ChannelRaw {
     /// For threads: how many messages it has.
     #[serde(default)]
     pub message_count: Option<u32>,
+    /// For threads: who started it.
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub owner_id: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
