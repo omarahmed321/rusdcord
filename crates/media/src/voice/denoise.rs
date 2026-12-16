@@ -51,7 +51,7 @@ impl Denoiser {
             return 1.0;
         }
         let mut voice = 0.0f32;
-        for half in frame.chunks_exact_mut(DenoiseState::FRAME_SIZE) {
+        for half in frame.as_chunks_mut::<{ DenoiseState::FRAME_SIZE }>().0 {
             for (s, x) in self.scratch.iter_mut().zip(half.iter()) {
                 *s = x * SCALE;
             }
