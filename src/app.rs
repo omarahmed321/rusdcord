@@ -1932,6 +1932,7 @@ impl App {
                 height: 0,
                 size: f.bytes.len() as u64,
                 voice: voice.clone(),
+                video: false,
             })
             .collect();
         self.push_pending(&out, attachments);
@@ -2981,12 +2982,25 @@ impl App {
                         }
                         _ => container(Space::new()).width(w).height(h).style(|_| bg(BG_INPUT)).into(),
                     };
-                    let open = Message::View(viewer::ViewMsg::Open {
-                        preview: url.clone(),
-                        full: a.full().unwrap_or_else(|| url.clone()),
-                        link: a.url.clone(),
-                        name: a.filename.clone(),
-                    });
+                    // A video's still gets a play button; we don't decode video in
+                    // the chat (it would cost far more memory than a picture), so
+                    // it plays in the system's own player.
+                    let (inner, open) = if a.video {
+                        let play = container(text("▶").size(22).color(Color::WHITE).shaping(text::Shaping::Advanced))
+                            .center_x(56)
+                            .center_y(56)
+                            .style(|_| rounded(Color::from_rgba8(0, 0, 0, 0.6), 28.0));
+                        let still = iced::widget::Stack::new().push(inner).push(container(play).center_x(w).center_y(h));
+                        (still.into(), Message::Open(a.url.clone()))
+                    } else {
+                        let view = viewer::ViewMsg::Open {
+                            preview: url.clone(),
+                            full: a.full().unwrap_or_else(|| url.clone()),
+                            link: a.url.clone(),
+                            name: a.filename.clone(),
+                        };
+                        (inner, Message::View(view))
+                    };
                     body = body.push(mouse_area(inner).on_press(open).interaction(iced::mouse::Interaction::Pointer));
                 }
                 None => {

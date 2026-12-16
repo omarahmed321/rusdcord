@@ -976,6 +976,7 @@ impl StickerRaw {
             height: STICKER_SIZE,
             size: 0,
             voice: None,
+            video: false,
         })
     }
 }
@@ -1198,6 +1199,9 @@ pub struct Attachment {
     pub size: u64,
     /// A voice message: its length in seconds and loudness steps (0..1).
     pub voice: Option<(f32, Arc<[f32]>)>,
+    /// A video: `preview` is then its first frame, which Discord's media
+    /// proxy makes for us, and opening it plays it in the system player.
+    pub video: bool,
 }
 
 /// Biggest a picture shows in the chat.
@@ -1250,6 +1254,14 @@ fn is_image(name: &str, ct: Option<&str>) -> bool {
     }
     let n = name.to_ascii_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|e| n.ends_with(e))
+}
+
+fn is_video(name: &str, ct: Option<&str>) -> bool {
+    if let Some(ct) = ct {
+        return ct.starts_with("video/");
+    }
+    let n = name.to_ascii_lowercase();
+    [".mp4", ".webm", ".mov", ".mkv"].iter().any(|e| n.ends_with(e))
 }
 
 #[derive(Debug, Clone)]
@@ -1339,10 +1351,13 @@ impl Message {
         for a in m.attachments.unwrap_or_default() {
             let w = a.width.unwrap_or(0);
             let h = a.height.unwrap_or(0);
-            let preview =
-                (is_image(&a.filename, a.content_type.as_deref()) && !a.proxy_url.is_empty()).then(|| preview_url(&a.proxy_url, w, h));
+            let video = is_video(&a.filename, a.content_type.as_deref());
+            // A video only gets a still when its size is known, or the frame
+            // would be asked for at a made-up size.
+            let still = is_image(&a.filename, a.content_type.as_deref()) || (video && w > 0 && h > 0);
+            let preview = (still && !a.proxy_url.is_empty()).then(|| preview_url(&a.proxy_url, w, h));
             let voice = a.duration_secs.map(|d| (d, Arc::from(crate::model::waveform_levels(a.waveform.as_deref().unwrap_or_default()))));
-            attachments.push(Attachment { filename: a.filename, url: a.url, preview, width: w, height: h, size: a.size, voice });
+            attachments.push(Attachment { filename: a.filename, url: a.url, preview, width: w, height: h, size: a.size, voice, video });
         }
         let mut embeds = Vec::new();
         for mut e in m.embeds.unwrap_or_default() {
@@ -1360,6 +1375,7 @@ impl Message {
                         height: h,
                         size: 0,
                         voice: None,
+                        video: false,
                     });
                 }
             }
@@ -2588,6 +2604,7 @@ mod tests {
             height: h,
             size: 0,
             voice: None,
+            video: false,
         };
         let big = a(4000, 2000, &preview_url("https://m/p.png?ex=1", 4000, 2000));
         assert_eq!(big.full().as_deref(), Some("https://m/p.png?ex=1&format=webp&width=1920&height=960"));

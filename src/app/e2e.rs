@@ -635,6 +635,11 @@ fn whole_app_against_fake_discord() {
     // A forwarded message shows the copy's text under a "Forwarded" line.
     assert!(h.messages(111).iter().any(|m| m.forwarded && m.content == "a forwarded **tip**"));
     assert!(h.shows("↪  Forwarded"));
+    // A video shows its first frame, which the media proxy makes, and
+    // plays in the system's player rather than in here.
+    assert!(h.messages(111).iter().any(|m| m.attachments.iter().any(|a| a.video && a.filename == "clip.mp4")));
+    h.until("video still fetched", |h| h.logged("img").iter().any(|e| e["path"] == "/img/clip.mp4" && e["query"]["format"] == "webp"));
+    assert!(h.shows("▶"));
     // A bot's embed keeps its author, fields and footer, not only the title.
     let build = h.messages(111).iter().flat_map(|m| m.embeds.clone()).find(|e| e.title.as_deref() == Some("Build passed"));
     let build = build.expect("the bot's embed");
@@ -646,7 +651,9 @@ fn whole_app_against_fake_discord() {
     // until it's clicked.
     assert!(h.shows("SPOILER"));
     assert!(!h.logged("img").iter().any(|e| e["path"] == "/img/ending.png"));
-    h.click("SPOILER");
+    // (Newer messages push it above the fold, so tap it by message.)
+    let guess = h.messages(111).iter().find(|m| m.content == "guess").map(|m| m.id).unwrap();
+    h.send(Message::Chat(ChatMsg::Tap(chat::Tap::Spoiler(guess, spoiler_key(0)))));
     h.until("spoiler picture fetched", |h| h.logged("img").iter().any(|e| e["path"] == "/img/ending.png"));
     assert!(!h.shows("SPOILER"));
     h.shot("spoiler-open");

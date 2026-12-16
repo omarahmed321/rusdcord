@@ -100,6 +100,8 @@ history["111"] += [
         "proxy_url": f"{BASE}/img/ending.png", "width": 400, "height": 300, "size": len(IMG), "content_type": "image/png"}]),
     msg("111", S, "", message_reference={"type": 1, "channel_id": "112", "message_id": "1"},
         message_snapshots=[{"message": {"content": "a forwarded **tip**", "attachments": [], "embeds": []}}]),
+    msg("111", A, "clip", attachments=[{"id": "11", "filename": "clip.mp4", "url": f"{BASE}/img/clip.mp4",
+        "proxy_url": f"{BASE}/img/clip.mp4", "width": 640, "height": 360, "size": 123456, "content_type": "video/mp4"}]),
     # A bot's rich embed: colour stripe, author, fields side by side, footer.
     msg("111", S, "", embeds=[{"color": 0x57F287, "author": {"name": "Build Bot"}, "title": "Build passed",
         "description": "All checks are green.", "footer": {"text": "rusdcord CI"},
