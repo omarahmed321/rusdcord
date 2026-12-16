@@ -23,9 +23,14 @@ A small, fast, native Discord client written in Rust. No browser engine and no E
 - Quests: see your Quests with their reward, task, progress and end date, and accept them. Progress itself counts through Discord's own app, which sees the game running.
 - See-through window, on by default on Linux, with an opacity slider. With Hyprland or KDE blur on, the desktop shows behind the app like frosted glass.
 - Automatic reconnect: resumes the session after a dropped connection and replays missed events.
+- Messages the way Discord writes them: Markdown (bold, italic, underline, strike, code, spoilers, headings, quotes, lists, small text), masked links, `<t:…>` timestamps, rich embeds with their colour stripe, fields and footer, polls you can vote in, forwards, stickers, video attachments with their first frame, spoiler pictures, and custom emoji drawn inside the text.
+- Reply (with the @ ping switch), edit (Up arrow edits your last message), delete, pin, forward, react, and see who reacted by hovering a reaction. Right-click a message, a person, a channel or a server for Discord's menus: Mark Unread, Copy Link, Copy ID, Mention, Mute and notification levels.
+- Friends (online, all, pending, blocked, add), profile cards with roles, member lists, threads, forum channels, pins, search, the inbox of mentions, Ctrl+K Quick Switcher and Discord's keyboard shortcuts (Ctrl+/ lists them).
+- Typing indicators both ways, desktop notifications, mute and notification settings that stay in step with your other devices, read-only channels, slowmode with its countdown, an upload bar with cancel, and per-channel drafts.
+- Noise suppression (RNNoise) on the microphone and voice messages, push to talk while the window is focused, an incoming call screen with ringtone (also while you're already in a call), a tray icon, and start at login minimised.
 - Linux (Wayland and X11) and Windows.
 
-Not yet: camera video, reactions, threads, editing messages.
+Not yet: camera video, push to talk while another app is focused on Wayland, animated stickers (shown by name), echo cancellation, animated custom emoji (shown still).
 
 ## Measured numbers
 
@@ -33,11 +38,12 @@ Measured on Linux x86_64 against a local test server, release build.
 
 | | |
 |---|---|
-| Memory when idle (RSS) | about 23 MB (about 6–7 MB of it private heap) |
+| Memory when idle (RSS) | about 30 MB |
+| Memory once logged in with servers, friends and a channel open | about 34 MB |
 | Memory after scrolling a channel of 40 full-HD pictures | about 72 MB at the peak, back to about 36 MB after leaving it |
 | CPU when idle | under 1% |
 | Time from launch to window on screen | about 20 ms |
-| Linux binary | about 18 MB, no extra files needed |
+| Linux binary | about 24 MB, no extra files needed |
 | Watching a 1080p 60 fps stream | about 60 fps, about 57% of one core, about 75 MB |
 | Sharing a 1080p 60 fps screen | about 56–60 fps reach the viewer |
 | Windows .exe | about 9–10 MB |
@@ -129,7 +135,7 @@ GPL-3.0-or-later. The bundled Noto fonts are under the SIL Open Font License (`a
 
 ## ملخص بالعربي
 
-rusdcord برنامج ديسكورد خفيف وسريع مكتوب بلغة Rust، من غير متصفح ولا Electron. بيشتغل على لينكس (Wayland و X11) وويندوز، وبياخد حوالي 23 ميجا رام وهو فاضي، والملف نفسه حوالي 18 ميجا.
+rusdcord برنامج ديسكورد خفيف وسريع مكتوب بلغة Rust، من غير متصفح ولا Electron. بيشتغل على لينكس (Wayland و X11) وويندوز، وبياخد حوالي 30 ميجا رام وهو فاضي و34 ميجا وهو فاتح سيرفرات وقناة، والملف نفسه حوالي 24 ميجا.
 
 بيدعم العربي كويس: الحروف متوصلة صح، والسطور العربي بتتظبط على اليمين، والرسايل اللي فيها عربي وإنجليزي مع بعض بتظهر مظبوط. الخطوط مدمجة جوه البرنامج.
 
@@ -138,6 +144,8 @@ rusdcord برنامج ديسكورد خفيف وسريع مكتوب بلغة Rus
 وفيه مشاركة شاشة (Go Live) ومشاهدة شاشات الناس، متشفرة برضو، بنفس دقة شاشتك وعدد الهرتز بتاعها.
 
 شكله زي ديسكورد: صور السيرفرات على الشمال، وتحت فيه صورتك وحالتك (أونلاين، Idle، عدم الإزعاج، مخفي) وزراير الميوت والديفن والإعدادات. الإعدادات شاشة كاملة زي ديسكورد، ومنها تختار المايك والسماعة لو عندك أكتر من واحد، وتقدر تبدل بينهم وإنت في الكول. شاشة الكول نفسها زي ديسكورد، وزرار الـ + في خانة الكتابة بيبعت ملفات من الكمبيوتر أو رسالة صوتية. وفيه صفحة للـ Quests.
+
+وفيه كل حاجات الرسايل اللي في ديسكورد: الرد والتعديل والمسح والتثبيت والتحويل والرياكشنز (وتشوف مين عمل رياكشن)، والماركداون والإمبدز والاستطلاعات والاستيكرز والإيموجي الخاصة جوه الكلام، والقوايم اللي بتطلع بالكليك اليمين، وصفحة الأصحاب وكارت البروفايل، والثريدز والفورم، والبحث، وكتم الضوضاء في المايك، والأيقونة جنب الساعة.
 
 تقدر تسجل دخول بالـ QR code من موبايل ديسكورد، أو بالإيميل والباسورد (ومعاه كود الحماية)، أو بالتوكن. الرسايل الطويلة أكتر من 2000 حرف تقدر تبعتها كملف `message.txt`.
 
