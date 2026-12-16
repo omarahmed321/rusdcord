@@ -482,8 +482,12 @@ fn whole_app_against_fake_discord() {
 
     // Ctrl+/ lists the shortcuts; Escape closes the list.
     h.send(Message::Keys(keys::KeyMsg::Help));
-    assert!(h.shows("Keyboard Shortcuts"));
+    assert!(h.shows("Keyboard Shortcuts") && h.shows("Ctrl + Shift + U"));
     h.shot("shortcuts");
+    // Ctrl+P opens this channel's pins, as in Discord.
+    let ctrl = iced::keyboard::Modifiers::CTRL;
+    let p = super::shortcut(&iced::keyboard::Key::Character("p".into()), ctrl);
+    assert!(matches!(p, Some(Message::Home(super::home::HomeMsg::TogglePins))));
     h.send(Message::Ui(UiMsg::Escape));
     assert!(!h.app.ui.shortcuts);
 

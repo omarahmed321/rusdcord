@@ -523,6 +523,11 @@ fn shortcut(key: &iced::keyboard::Key, m: iced::keyboard::Modifiers) -> Option<M
         (true, true, "d") => Some(Message::ToggleDeafen),
         (true, false, "e") => Some(Message::Home(HomeMsg::ToggleEmoji)),
         (true, false, "g") => Some(Message::Gifs(gifs::GifMsg::Toggle)),
+        // The rest are Discord's own: inbox, pins, member list, upload.
+        (true, false, "i") => Some(Message::Home(HomeMsg::ToggleInbox)),
+        (true, false, "p") => Some(Message::Home(HomeMsg::TogglePins)),
+        (true, false, "u") => Some(Message::Home(HomeMsg::ToggleMembers)),
+        (true, true, "u") => Some(Message::Ui(ui::UiMsg::PickFiles)),
         _ => None,
     }
 }

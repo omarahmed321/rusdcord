@@ -24,7 +24,7 @@ pub enum KeyMsg {
 }
 
 /// What the help list shows, in Discord's own words where it has them.
-const SHORTCUTS: [(&str, &str); 14] = [
+const SHORTCUTS: [(&str, &str); 18] = [
     ("Ctrl + K", "Find or start a conversation"),
     ("Alt + ↑ / ↓", "Previous or next channel"),
     ("Alt + Shift + ↑ / ↓", "Previous or next unread channel"),
@@ -38,6 +38,10 @@ const SHORTCUTS: [(&str, &str); 14] = [
     ("Ctrl + Shift + D", "Deafen or undeafen"),
     ("Ctrl + E", "Emoji picker"),
     ("Ctrl + G", "GIF picker"),
+    ("Ctrl + I", "Inbox"),
+    ("Ctrl + P", "Pinned messages"),
+    ("Ctrl + U", "Member list"),
+    ("Ctrl + Shift + U", "Upload a file"),
     ("Ctrl + /", "Show these shortcuts"),
 ];
 
