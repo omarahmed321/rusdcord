@@ -654,6 +654,7 @@ fn send_loop(s: Arc<Shared>, udp: UdpSocket, speak: UnboundedSender<bool>) {
     let mut e2e = Vec::with_capacity(1500);
     let mut speaking = false;
     let mut hang = 0u32;
+    let mut denoiser = super::denoise::Denoiser::default();
 
     let mut send_payload = |payload: &[u8], seq: &mut u16, ts: u32, pkt: &mut Vec<u8>| {
         let h = crypto::rtp_header(*seq, ts, s.ssrc);
@@ -668,6 +669,8 @@ fn send_loop(s: Arc<Shared>, udp: UdpSocket, speak: UnboundedSender<bool>) {
         if !s.capture.take_frame(&mut frame, Duration::from_millis(100)) {
             continue;
         }
+        // Before the level check, so fan noise alone doesn't count as talking.
+        denoiser.process(&mut frame);
         ts = ts.wrapping_add(FRAME as u32);
         let quiet = s.controls.muted() || s.controls.deafened();
         if !quiet && level(&frame) > VOICE_LEVEL {

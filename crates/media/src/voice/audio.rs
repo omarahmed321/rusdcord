@@ -477,10 +477,12 @@ pub fn record(stop: &AtomicBool, level: &AtomicU32, max_secs: u32) -> Result<Vec
     stream.play().map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let mut frame = [0.0f32; FRAME];
+    let mut denoiser = super::denoise::Denoiser::default();
     let max = (max_secs as usize) * RATE as usize;
     let start = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) && out.len() < max {
         if capture.take_frame(&mut frame, Duration::from_millis(100)) {
+            denoiser.process(&mut frame);
             let rms = (frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt();
             level.store((rms * 4.0).min(1.0).to_bits(), Ordering::Relaxed);
             // A device with no clock of its own can hand over sound faster

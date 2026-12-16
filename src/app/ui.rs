@@ -16,11 +16,6 @@ use crate::model::Quest;
 use crate::net::{Upload, VoiceNote};
 use crate::voice::audio::{self, AudioDevice};
 
-const PANEL: Color = Color::from_rgb8(0x23, 0x24, 0x28);
-const IDLE: Color = Color::from_rgb8(0xf0, 0xb2, 0x32);
-const GREY: Color = Color::from_rgb8(0x80, 0x84, 0x8e);
-const CALL_BG: Color = Color::from_rgb8(0x0b, 0x0b, 0x0d);
-const TILE: Color = Color::from_rgb8(0x23, 0x24, 0x28);
 /// The longest voice message we record: 20 minutes, Discord's own cap.
 const MAX_VOICE_SECS: u32 = 20 * 60;
 
@@ -72,6 +67,8 @@ pub struct Ui {
     reveal_email: bool,
     /// Desktop notifications for DMs and mentions.
     pub notify: bool,
+    /// The join, leave and message sounds.
+    pub sounds: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +106,8 @@ pub enum UiMsg {
     Escape,
     RevealEmail,
     Notify(bool),
+    NoiseSuppression(bool),
+    Sounds(bool),
 }
 
 /// The default microphone or speakers, as the first choice in the lists.
@@ -127,6 +126,7 @@ impl Ui {
         let (in_vol, out_vol) = (vol_setting("mic_volume"), vol_setting("speaker_volume"));
         audio::choose_devices(mic.clone(), speaker.clone());
         audio::set_volumes(in_vol, out_vol);
+        crate::voice::denoise::set_enabled(setting("noise").as_deref() != Some("0"));
         let status =
             setting("status").filter(|s| ["online", "idle", "dnd", "invisible"].contains(&s.as_str())).unwrap_or_else(|| "online".into());
         gateway::set_status(&status);
@@ -149,6 +149,7 @@ impl Ui {
             recording: None,
             playing: None,
             notify: setting("notify").as_deref() != Some("0"),
+            sounds: setting("sounds").as_deref() != Some("0"),
             quests: None,
             quests_open: false,
             quest_note: None,
@@ -171,7 +172,7 @@ fn status_color(s: &str) -> Color {
     }
 }
 
-fn status_label(s: &str) -> &'static str {
+pub(super) fn status_label(s: &str) -> &'static str {
     match s {
         "online" => "Online",
         "idle" => "Idle",
@@ -181,7 +182,7 @@ fn status_label(s: &str) -> &'static str {
 }
 
 /// The small status dot, the way Discord draws each kind.
-fn status_dot<'a>(s: &str, size: f32, ring: Color) -> Element<'a, Message> {
+pub(super) fn status_dot<'a>(s: &str, size: f32, ring: Color) -> Element<'a, Message> {
     let c = status_color(s);
     let inner: Element<'a, Message> = match s {
         "dnd" => {
@@ -208,9 +209,9 @@ fn status_dot<'a>(s: &str, size: f32, ring: Color) -> Element<'a, Message> {
 /// Round, dark call button like Discord's (red when `on` is a warning state).
 fn call_button<'a>(icon: Icon, tint: Tint, on: bool, tip: &'static str, msg: Option<Message>) -> Element<'a, Message> {
     let b = button(container(image(crate::icons::get(icon, tint)).width(24).height(24)).center(56)).padding(0).style(move |_, s| {
-        let base = if on { Color::from_rgb8(0xfb, 0xfb, 0xfb) } else { Color::from_rgb8(0x2b, 0x2d, 0x31) };
+        let base = if on { Color::from_rgb8(0xfb, 0xfb, 0xfb) } else { BG_SIDE };
         let base = if hot(s) && !on { Color::from_rgb8(0x3a, 0x3c, 0x42) } else { base };
-        let base = if matches!(s, button::Status::Disabled) { Color::from_rgb8(0x1e, 0x1f, 0x22) } else { base };
+        let base = if matches!(s, button::Status::Disabled) { BG_RAIL } else { base };
         button::Style {
             background: Some(Background::Color(base)),
             border: Border { radius: 28.0.into(), ..Border::default() },
@@ -237,14 +238,14 @@ fn panel_button<'a>(icon: Icon, tint: Tint, on: bool, tip: &'static str, msg: Me
     with_tip(icon_button(icon, tint, on, msg), tip)
 }
 
-fn with_tip<'a>(e: impl Into<Element<'a, Message>>, tip: &'static str) -> Element<'a, Message> {
+pub(super) fn with_tip<'a>(e: impl Into<Element<'a, Message>>, tip: &'static str) -> Element<'a, Message> {
     tooltip(e, container(text(tip).size(13)).padding([6, 10]).style(tip_style), tooltip::Position::Top).into()
 }
 
 fn pick_menu_style(_: &Theme) -> iced::overlay::menu::Style {
     iced::overlay::menu::Style {
-        background: Background::Color(Color::from_rgb8(0x2b, 0x2d, 0x31)),
-        border: Border { radius: 4.0.into(), width: 1.0, color: Color::from_rgb8(0x1e, 0x1f, 0x22) },
+        background: Background::Color(BG_SIDE),
+        border: Border { radius: 4.0.into(), width: 1.0, color: BG_RAIL },
         text_color: TEXT,
         selected_text_color: Color::WHITE,
         selected_background: Background::Color(Color::from_rgb8(0x40, 0x42, 0x49)),
@@ -278,7 +279,7 @@ fn menu_item(s: button::Status, danger: bool) -> button::Style {
 }
 
 /// A faint line between groups in menus and settings.
-fn divider<'a>() -> Element<'a, Message> {
+pub(super) fn divider<'a>() -> Element<'a, Message> {
     container(Space::new().height(1)).width(Length::Fill).style(|_| bg(Color::from_rgba8(255, 255, 255, 0.06))).into()
 }
 
@@ -295,6 +296,9 @@ impl App {
             UiMsg::SetStatus(s) => {
                 self.ui.status = s.to_owned();
                 self.ui.status_menu = false;
+                if let Some(store) = &mut self.store {
+                    store.my_status = Some(s.to_owned());
+                }
                 save_setting("status", s);
                 gateway::set_status(s);
                 return Task::perform(net::save_status(self.tok(), s.to_owned()), |_| Message::Done);
@@ -541,6 +545,14 @@ impl App {
             UiMsg::Notify(on) => {
                 self.ui.notify = on;
                 save_setting("notify", if on { "1" } else { "0" });
+            }
+            UiMsg::NoiseSuppression(on) => {
+                crate::voice::denoise::set_enabled(on);
+                save_setting("noise", if on { "1" } else { "0" });
+            }
+            UiMsg::Sounds(on) => {
+                self.ui.sounds = on;
+                save_setting("sounds", if on { "1" } else { "0" });
             }
         }
         Task::none()
@@ -799,7 +811,7 @@ impl App {
             border: Border { radius: iced::border::Radius::default().top(8.0), ..Border::default() },
             ..Default::default()
         });
-        let ring = container(face).padding(6).style(|_| rounded(Color::from_rgb8(0x1e, 0x1f, 0x22), 60.0));
+        let ring = container(face).padding(6).style(|_| rounded(BG_RAIL, 60.0));
         let field = |label: &'static str, value: String, extra: Option<Element<'a, Message>>| {
             let mut r = row![
                 column![text(label).size(12).font(BOLD).color(MUTED), text(value).size(15).color(TEXT).shaping(text::Shaping::Advanced)]
@@ -860,7 +872,7 @@ impl App {
             .spacing(0),
         )
         .width(Length::Fill)
-        .style(|_| rounded(Color::from_rgb8(0x1e, 0x1f, 0x22), 8.0));
+        .style(|_| rounded(BG_RAIL, 8.0));
         column![
             text("My Account").size(20).font(BOLD).color(Color::WHITE),
             card,
@@ -890,7 +902,7 @@ impl App {
             text_color: TEXT,
             placeholder_color: FAINT,
             handle_color: MUTED,
-            background: Background::Color(Color::from_rgb8(0x1e, 0x1f, 0x22)),
+            background: Background::Color(BG_RAIL),
             border: Border {
                 radius: 4.0.into(),
                 width: 1.0,
@@ -935,6 +947,22 @@ impl App {
             ]
             .spacing(16),
             text(note).size(13).color(FAINT),
+            column![
+                label("VOICE PROCESSING"),
+                iced::widget::checkbox(crate::voice::denoise::enabled())
+                    .label("Noise suppression")
+                    .on_toggle(|on| Message::Ui(UiMsg::NoiseSuppression(on)))
+                    .size(18)
+                    .text_size(15),
+                text("Filters out background noise such as fans, typing and hum before others hear you.").size(13).color(FAINT),
+                iced::widget::checkbox(self.ui.sounds)
+                    .label("Sound effects")
+                    .on_toggle(|on| Message::Ui(UiMsg::Sounds(on)))
+                    .size(18)
+                    .text_size(15),
+                text("A sound when someone joins or leaves your call, and when a message reaches you.").size(13).color(FAINT),
+            ]
+            .spacing(8),
         ]
         .spacing(20)
         .into()
@@ -993,6 +1021,22 @@ impl App {
                 label("NOTIFICATIONS"),
                 iced::widget::checkbox(self.ui.notify).label("Desktop notifications").on_toggle(|on| Message::Ui(UiMsg::Notify(on))).size(18).text_size(15),
                 text("For direct messages and mentions, while you're looking at another chat or another window. Off while you're on Do Not Disturb.").size(13).color(FAINT),
+            ]
+            .spacing(8),
+            column![
+                label("WHEN YOU CLOSE THE WINDOW"),
+                iced::widget::checkbox(self.bg.close_to_tray)
+                    .label("Keep running in the tray")
+                    .on_toggle(|on| Message::Window(WindowMsg::CloseToTray(on)))
+                    .size(18)
+                    .text_size(15),
+                text(if self.bg.tray {
+                    "You stay online and still get messages, calls and notifications. Quit from the tray icon."
+                } else {
+                    "Your desktop shows no tray right now, so closing the window quits."
+                })
+                .size(13)
+                .color(FAINT),
             ]
             .spacing(8),
         ]
@@ -1449,7 +1493,7 @@ impl App {
             .style(|_| container::Style {
                 background: Some(Background::Gradient(iced::Gradient::Linear(
                     iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
-                        .add_stop(0.0, Color::from_rgb8(0x2b, 0x2d, 0x31))
+                        .add_stop(0.0, BG_SIDE)
                         .add_stop(1.0, Color::from_rgb8(0x2a, 0x2c, 0x4a)),
                 ))),
                 border: Border { radius: 10.0.into(), ..Border::default() },
@@ -1460,7 +1504,7 @@ impl App {
 }
 
 /// A dark tile colour that differs a little per person, like Discord's.
-fn face_tint(user: u64) -> Color {
+pub(super) fn face_tint(user: u64) -> Color {
     const TINTS: [Color; 6] = [
         Color::from_rgb8(0x2a, 0x2d, 0x45),
         Color::from_rgb8(0x2d, 0x33, 0x3a),

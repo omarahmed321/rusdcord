@@ -59,6 +59,14 @@ GUILD = {
 VOICE_ENDPOINT = os.environ.get("FAKE_VOICE", "ws://127.0.0.1:8766")
 STREAM_ENDPOINT = os.environ.get("FAKE_STREAM", "ws://127.0.0.1:8768")
 DM = {"id": "200", "type": 1, "recipient_ids": ["3"], "last_message_id": "0"}
+GROUP = {"id": "201", "type": 3, "name": "Weekend plans", "recipient_ids": ["3", "4"], "last_message_id": "0"}
+LINA = {"id": "5", "username": "lina", "global_name": "Lina", "avatar": None}
+# Friends (type 1) and a friend request waiting for us (type 3).
+RELATIONSHIPS = [{"id": "3", "type": 1, "user_id": "3"}, {"id": "4", "type": 1, "user_id": "4"}, {"id": "5", "type": 3, "user": LINA}]
+PRESENCES = {"friends": [
+    {"user_id": "3", "status": "online", "activities": [{"type": 0, "name": "Rust Analyzer"}]},
+    {"user_id": "4", "status": "idle", "activities": [{"type": 4, "name": "Custom Status", "state": "brb, coffee"}]},
+], "guilds": []}
 
 def msg(channel, author, content, **extra):
     m = {"id": snow(), "channel_id": channel, "author": author, "content": content,
@@ -68,7 +76,7 @@ def msg(channel, author, content, **extra):
     return m
 
 A, S = USERS
-history = {"111": [], "112": [], "200": []}
+history = {"111": [], "112": [], "200": [], "201": []}
 history["111"] += [
     msg("111", A, "السلام عليكم يا جماعة 👋"),
     msg("111", S, "Hi all, this is plain English."),
@@ -162,12 +170,15 @@ async def gateway(request):
                 sessions[sid] = {"seq": 1, "buffer": []}
                 c.session = sid
                 ready = {"session_id": sid, "resume_gateway_url": f"ws://127.0.0.1:{PORT}/resume",
-                         "user": ME, "users": USERS, "guilds": [GUILD], "private_channels": [DM],
+                         "user": ME, "users": USERS, "guilds": [GUILD], "private_channels": [DM, GROUP],
+                         "relationships": RELATIONSHIPS,
                          "read_state": {"entries": [{"id": "111", "last_message_id": history["111"][1]["id"], "mention_count": 1}], "version": 1},
                          "user_guild_settings": {"entries": [], "version": 0},
                          "merged_members": [[{"user_id": "2", "roles": []}]],
                          "user_settings": {"status": "idle"}}
                 await c.send({"op": 0, "t": "READY", "s": 1, "d": ready})
+                sessions[sid]["seq"] += 1
+                await c.send({"op": 0, "t": "READY_SUPPLEMENTAL", "s": sessions[sid]["seq"], "d": {"merged_presences": PRESENCES}})
             elif op == 8:
                 roles = {"3": ["200", "201"], "4": ["201"], "2": []}
                 users = {"2": ME, "3": A, "4": S}
@@ -251,6 +262,25 @@ async def get_messages(request):
     out = lst[-limit:][::-1]
     log("rest", path=request.path, query=dict(request.query), n=len(out))
     return web.json_response(out)
+
+async def get_pins(request):
+    auth(request)
+    lst = history.get(request.match_info["ch"], [])
+    log("rest", path=request.path)
+    return web.json_response(lst[:1])
+
+async def relationship(request):
+    auth(request)
+    body = await request.json() if request.can_read_body else None
+    log("rest_relationship", path=request.path, method=request.method, body=body)
+    return web.Response(status=204)
+
+async def open_dm(request):
+    auth(request)
+    body = await request.json()
+    log("rest", path=request.path, body=body)
+    uid = body.get("recipient_id") or (body.get("recipients") or [""])[0]
+    return web.json_response({"id": "200" if uid == "3" else "202", "type": 1, "recipient_ids": [uid]})
 
 async def post_message(request):
     auth(request)
@@ -591,6 +621,11 @@ app.router.add_delete("/api/v9/channels/{ch}/messages/{mid}", delete_message)
 app.router.add_put("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}/@me", reaction)
 app.router.add_delete("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}/@me", reaction)
 app.router.add_post("/api/v9/channels/{ch}/typing", typing)
+app.router.add_get("/api/v9/channels/{ch}/pins", get_pins)
+app.router.add_put("/api/v9/users/@me/relationships/{uid}", relationship)
+app.router.add_delete("/api/v9/users/@me/relationships/{uid}", relationship)
+app.router.add_post("/api/v9/users/@me/channels", open_dm)
+app.router.add_post("/api/v9/users/@me/relationships", relationship)
 app.router.add_post("/api/v9/auth/login", login)
 app.router.add_post("/api/v9/auth/mfa/totp", mfa)
 app.router.add_get("/img/{name}", img)

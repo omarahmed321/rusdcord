@@ -287,6 +287,37 @@ pub async fn stop_ringing(token: String, channel: u64, me: u64) {
     .await
 }
 
+/// Opens (or finds) the DM with someone. Discord answers with the channel,
+/// which also arrives as CHANNEL_CREATE; we only need its id to switch to it.
+pub async fn open_dm(token: String, user: u64) -> Result<u64, String> {
+    let body = call(api(reqwest::Method::POST, "/users/@me/channels", &token).json(&json!({ "recipients": [user.to_string()] }))).await?;
+    let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    v["id"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| "no channel id in the answer".into())
+}
+
+/// Accepts a friend request (or sends one back).
+pub async fn accept_friend(token: String, user: u64) -> Result<(), String> {
+    call(api(reqwest::Method::PUT, &format!("/users/@me/relationships/{user}"), &token).json(&json!({}))).await.map(drop)
+}
+
+/// Sends a friend request by username, as the Add Friend box does.
+pub async fn add_friend(token: String, username: String) -> Result<(), String> {
+    let body = json!({ "username": username, "discriminator": null });
+    call(api(reqwest::Method::POST, "/users/@me/relationships", &token).json(&body)).await.map(drop)
+}
+
+/// Removes a friend, or ignores or cancels a request.
+pub async fn remove_relation(token: String, user: u64) -> Result<(), String> {
+    call(api(reqwest::Method::DELETE, &format!("/users/@me/relationships/{user}"), &token)).await.map(drop)
+}
+
+/// A channel's pinned messages, newest first.
+pub async fn fetch_pins(token: String, channel: u64) -> Result<Vec<Message>, String> {
+    let body = call(api(reqwest::Method::GET, &format!("/channels/{channel}/pins"), &token)).await?;
+    let raw: Vec<MessageRaw> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    Ok(raw.into_iter().map(Message::from_raw).collect())
+}
+
 pub enum LoginResult {
     Token(String),
     Mfa(String),

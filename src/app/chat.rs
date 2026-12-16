@@ -22,8 +22,8 @@ const TYPING_SHOWN: Duration = Duration::from_secs(10);
 /// Discord's own client re-sends "typing" about this often while keys are
 /// pressed: enough to keep the note up for others without a request per key.
 const TYPING_RESEND: Duration = Duration::from_secs(8);
-const CODE_BG: Color = Color::from_rgb8(0x1e, 0x1f, 0x22);
-const SPOILER_SHUT: Color = Color::from_rgb8(0x1e, 0x1f, 0x22);
+const CODE_BG: Color = FIELD;
+const SPOILER_SHUT: Color = FIELD;
 const SPOILER_OPEN: Color = Color::from_rgba8(0xff, 0xff, 0xff, 0.08);
 /// A fixed id so the edit box can be focused the moment it appears.
 const EDIT_BOX: Id = Id::new("rusdcord-edit");

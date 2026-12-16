@@ -56,11 +56,21 @@ iced_graphics = { path = "vendor/iced_graphics" }
 [target.'cfg(target_os = "linux")'.dependencies]
 # The file picker and notifications go through the desktop portal.
 ashpd = { version = "0.14", default-features = false, features = ["tokio", "file_chooser"] }
+# The tray icon, over D-Bus (StatusNotifierItem): KDE, GNOME with the
+# AppIndicator extension, Waybar, and most other panels show it.
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
 # Notifications as Windows toasts.
 tauri-winrt-notification = "0.8"
+# The icon in the notification area.
+tray-icon = { version = "0.21", default-features = false }
+# The tray's thread waits on its window messages directly.
+windows-sys = { version = "0.60", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 serde_json = "1"

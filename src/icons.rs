@@ -16,8 +16,10 @@ pub enum Icon {
     MicOff,
     Headphones,
     HeadphonesOff,
-    /// A phone handset: start a call, or (on red) hang up.
+    /// A phone handset lying flat: hang up.
     Phone,
+    /// A phone handset held up: start, join or answer a call.
+    Call,
     Speaker,
     Screen,
     Gear,
@@ -38,6 +40,12 @@ pub enum Icon {
     Trash,
     /// A smiling face: add a reaction.
     Smile,
+    /// Two heads: friends, and the member list toggle.
+    People,
+    /// A push pin: pinned messages.
+    Pin,
+    /// A paper plane: send.
+    Send,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -125,6 +133,10 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             (30.5, 27.5),
             3.6,
         )),
+        // A tilted handset: a curved grip between the ear and mouth pieces.
+        Icon::Call => ring(p, (29.0, 11.0), 16.0, 2.6, |dx, dy| dx <= 0.0 && dy >= 0.0)
+            .max(line(p, (11.0, 8.5), (14.0, 15.5), 3.8))
+            .max(line(p, (24.5, 26.0), (31.5, 29.0), 3.8)),
         Icon::Screen => {
             // A monitor outline on a small stand.
             let (x, y) = p;
@@ -194,6 +206,33 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             let eye = |cx: f32| cover(((p.0 - cx).powi(2) + (p.1 - 16.5).powi(2)).sqrt() - 2.0);
             face.max(eye(15.5)).max(eye(24.5)).max(ring(p, (20.0, 20.0), 7.0, 1.4, |_, dy| dy > 2.5))
         }
+        Icon::People => {
+            let head = |cx: f32, cy: f32, r: f32| cover(((p.0 - cx).powi(2) + (p.1 - cy).powi(2)).sqrt() - r);
+            let shoulders = |cx: f32, w: f32| {
+                let (dx, dy) = (p.0 - cx, p.1 - 33.0);
+                if dy > 0.0 { 0.0 } else { cover((dx * dx + dy * dy * 1.6).sqrt() - w) }
+            };
+            head(16.0, 14.0, 5.0).max(shoulders(16.0, 10.0)).max(head(27.0, 16.0, 3.8)).max(shoulders(28.5, 7.0) * cover(14.0 - p.0 + 13.0))
+        }
+        Icon::Pin => {
+            // A pin head, a collar and a needle, tilted like Discord's.
+            let (u, v) = ((p.0 - 20.0 + p.1 - 20.0) * std::f32::consts::FRAC_1_SQRT_2, (p.0 - p.1) * std::f32::consts::FRAC_1_SQRT_2);
+            let q = (20.0 + v, 20.0 + u);
+            line(q, (20.0, 8.0), (20.0, 15.0), 4.0).max(line(q, (12.0, 18.0), (28.0, 18.0), 2.2)).max(line(
+                q,
+                (20.0, 19.0),
+                (20.0, 32.0),
+                1.2,
+            ))
+        }
+        Icon::Send => {
+            // A paper plane pointing right, with a fold line.
+            let (x, y) = p;
+            let half = 11.0 * (31.0 - x) / 22.0;
+            let wing = if (9.0..=31.0).contains(&x) { cover((y - 20.0).abs() - half) } else { 0.0 };
+            let notch = if x < 16.0 { cover(1.6 - (y - 20.0).abs()) * cover(x - 9.0) } else { 0.0 };
+            (wing - notch).max(0.0)
+        }
         Icon::Speaker => {
             let body = line(p, (10.0, 17.0), (10.0, 23.0), 3.0);
             // The cone: a triangle from the body out to the right.
@@ -241,12 +280,13 @@ fn paint(icon: Icon, tint: Tint) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 20] = [
+    const ALL: [Icon; 24] = [
         Icon::Mic,
         Icon::MicOff,
         Icon::Headphones,
         Icon::HeadphonesOff,
         Icon::Phone,
+        Icon::Call,
         Icon::Speaker,
         Icon::Screen,
         Icon::Gear,
@@ -262,6 +302,9 @@ mod tests {
         Icon::Pencil,
         Icon::Trash,
         Icon::Smile,
+        Icon::People,
+        Icon::Pin,
+        Icon::Send,
     ];
 
     #[test]

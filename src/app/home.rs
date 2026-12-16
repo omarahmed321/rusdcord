@@ -1,0 +1,807 @@
+//! The Discord "home" around the chat: the DM list with its search, the
+//! Friends page, the header bar over a conversation, the member list on the
+//! right, pinned messages, the emoji picker and the incoming-call screen.
+
+use iced::widget::{Column, Space, Stack, button, column, container, image, row, scrollable, text, text_input};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Task};
+
+use super::*;
+use crate::icons::{Icon, Tint};
+use crate::model::{Presence, Relation};
+
+/// Which people the Friends page lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FriendsTab {
+    #[default]
+    Online,
+    All,
+    Pending,
+    Blocked,
+    /// The "Add Friend" box instead of a list.
+    Add,
+}
+
+/// What the home parts keep between frames.
+pub struct Home {
+    /// The "Find a DM" box.
+    pub dm_filter: String,
+    pub friends_tab: FriendsTab,
+    /// The member list (or, in a one-to-one DM, the profile) on the right.
+    pub members_open: bool,
+    /// The pinned messages of this channel, once asked for.
+    pub pins: Option<(u64, Result<Vec<Msg>, String>)>,
+    pub emoji_open: bool,
+    pub error: Option<String>,
+    /// The username typed in the Add Friend box, and how the last request went.
+    pub add_name: String,
+    pub add_result: Option<Result<String, String>>,
+    /// The channel just opened and the last message read in it before, so
+    /// the "New" line can sit above the first unread one.
+    pub unread_from: Option<(u64, u64)>,
+}
+
+impl Default for Home {
+    fn default() -> Self {
+        Home {
+            dm_filter: String::new(),
+            friends_tab: FriendsTab::Online,
+            members_open: setting("members") != Some("0".into()),
+            pins: None,
+            emoji_open: false,
+            error: None,
+            add_name: String::new(),
+            add_result: None,
+            unread_from: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum HomeMsg {
+    DmFilter(String),
+    FriendsTab(FriendsTab),
+    /// Open the DM with someone, making it first if there's none yet.
+    Message(u64),
+    DmOpened(Result<u64, String>),
+    Accept(u64),
+    Remove(u64),
+    Done(Result<(), String>),
+    ToggleMembers,
+    TogglePins,
+    Pins(u64, Result<Vec<Msg>, String>),
+    ToggleEmoji,
+    Emoji(&'static str),
+    AddName(String),
+    SendRequest,
+    RequestSent(String, Result<(), String>),
+}
+
+/// A short, common set: Discord's own picker has thousands, but these cover
+/// most messages without shipping an emoji database.
+const EMOJIS: [&str; 48] = [
+    "😀", "😂", "🥹", "😊", "😍", "🥰", "😘", "😎", "🤔", "🫡", "😴", "😭", "😡", "🤯", "🥳", "😇", "🙃", "😅", "🤣", "😬", "🙄", "😱",
+    "🤝", "👍", "👎", "👏", "🙏", "💪", "👀", "🫶", "❤️", "💔", "🔥", "✨", "🎉", "💯", "✅", "❌", "⚡", "🌙", "☕", "🍕", "🎮", "🎧",
+    "📌", "💀", "🤡", "🗿",
+];
+
+impl App {
+    pub(super) fn update_home(&mut self, m: HomeMsg) -> Task<Message> {
+        match m {
+            HomeMsg::DmFilter(s) => self.home.dm_filter = s,
+            HomeMsg::FriendsTab(t) => self.home.friends_tab = t,
+            HomeMsg::Message(user) => {
+                let existing = self.store.as_ref().and_then(|s| {
+                    s.dms.iter().copied().find(|id| s.channels.get(id).is_some_and(|c| c.kind == 1 && c.dm_user == Some(user)))
+                });
+                return match existing {
+                    Some(c) => self.update(Message::SelectChannel(c)),
+                    None => Task::perform(net::open_dm(self.tok(), user), |r| Message::Home(HomeMsg::DmOpened(r))),
+                };
+            }
+            HomeMsg::DmOpened(Ok(c)) => {
+                self.guild = None;
+                return self.update(Message::SelectChannel(c));
+            }
+            HomeMsg::DmOpened(Err(e)) | HomeMsg::Done(Err(e)) => self.home.error = Some(e),
+            HomeMsg::Done(Ok(())) => self.home.error = None,
+            HomeMsg::Accept(user) => {
+                return Task::perform(net::accept_friend(self.tok(), user), |r| Message::Home(HomeMsg::Done(r)));
+            }
+            HomeMsg::Remove(user) => {
+                return Task::perform(net::remove_relation(self.tok(), user), |r| Message::Home(HomeMsg::Done(r)));
+            }
+            HomeMsg::ToggleMembers => {
+                self.home.members_open = !self.home.members_open;
+                save_setting("members", if self.home.members_open { "1" } else { "0" });
+                if self.home.members_open {
+                    return self.load_faces();
+                }
+            }
+            HomeMsg::TogglePins => {
+                let Some(cid) = self.channel else { return Task::none() };
+                if self.home.pins.as_ref().is_some_and(|(c, _)| *c == cid) {
+                    self.home.pins = None;
+                } else {
+                    self.home.pins = Some((cid, Ok(Vec::new())));
+                    return Task::perform(net::fetch_pins(self.tok(), cid), move |r| Message::Home(HomeMsg::Pins(cid, r)));
+                }
+            }
+            HomeMsg::Pins(cid, r) => {
+                // Only if that channel's pins are still the ones open.
+                if self.home.pins.as_ref().is_some_and(|(c, _)| *c == cid) {
+                    self.home.pins = Some((cid, r));
+                }
+            }
+            HomeMsg::AddName(s) => {
+                self.home.add_name = s;
+                self.home.add_result = None;
+            }
+            HomeMsg::SendRequest => {
+                let name = self.home.add_name.trim().trim_start_matches('@').to_lowercase();
+                if !name.is_empty() {
+                    return Task::perform(net::add_friend(self.tok(), name.clone()), move |r| {
+                        Message::Home(HomeMsg::RequestSent(name.clone(), r))
+                    });
+                }
+            }
+            HomeMsg::RequestSent(name, r) => {
+                if r.is_ok() {
+                    self.home.add_name.clear();
+                }
+                self.home.add_result = Some(r.map(|()| name));
+            }
+            HomeMsg::ToggleEmoji => self.home.emoji_open = !self.home.emoji_open,
+            HomeMsg::Emoji(e) => {
+                self.composer.push_str(e);
+                self.home.emoji_open = false;
+                return operation::focus(self.input.clone());
+            }
+        }
+        Task::none()
+    }
+
+    /// A picture with the status dot cut into its bottom right corner, the
+    /// way Discord shows people in lists. `ring` is the colour behind it.
+    pub(super) fn face_with_status<'a>(&self, store: &'a Store, user: u64, size: f32, ring: Color) -> Element<'a, Message> {
+        let name = store.name(user);
+        let face = self.dressed_face(store, user, store.avatars.get(&user).map(|a| &**a), &name, size);
+        let slot = (size * 1.2).round();
+        let dot = (size * 0.38).round();
+        let status = store.status(user);
+        Stack::new()
+            .push(container(face).center(slot))
+            .push(
+                container(container(ui::status_dot(status, dot, ring)).padding(2.0).style(move |_| rounded(ring, dot)))
+                    .align_right(slot - size * 0.06)
+                    .align_bottom(slot - size * 0.06),
+            )
+            .into()
+    }
+
+    /// The left list on the home screen: search, Friends, Quests, then DMs
+    /// with each person's status and what they're doing.
+    pub(super) fn dm_list<'a>(&'a self, store: &'a Store) -> Column<'a, Message> {
+        let friends_on = self.channel.is_none() && !self.ui.quests_open;
+        let pending = store.relations.values().filter(|r| **r == Relation::Incoming).count() as u32;
+        let mut friends = row![
+            image(crate::icons::get(Icon::People, if friends_on { Tint::Light } else { Tint::Muted })).width(22).height(22),
+            text("Friends").size(15).font(BOLD).color(if friends_on { Color::WHITE } else { MUTED }),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        if pending > 0 {
+            friends = friends.push(Space::new().width(Length::Fill)).push(badge(pending));
+        }
+        let mut col = column![
+            button(container(friends.width(Length::Fill)).padding([9, 10]))
+                .width(Length::Fill)
+                .padding(0)
+                .style(move |_, s| item_style(friends_on, s))
+                .on_press(Message::SelectGuild(None)),
+            self.quests_entry(),
+            container(text("Direct Messages").size(12).font(BOLD).color(FAINT)).padding(Padding {
+                top: 14.0,
+                right: 4.0,
+                bottom: 6.0,
+                left: 10.0
+            }),
+        ]
+        .spacing(2)
+        .padding([8, 8]);
+        let filter = self.home.dm_filter.trim().to_lowercase();
+        for id in &store.dms {
+            let Some(c) = store.channels.get(id) else { continue };
+            if !filter.is_empty() && !c.name.to_lowercase().contains(&filter) {
+                continue;
+            }
+            col = col.push(self.dm_row(store, c));
+        }
+        col
+    }
+
+    fn dm_row<'a>(&'a self, store: &'a Store, c: &'a model::Channel) -> Element<'a, Message> {
+        let selected = self.channel == Some(c.id);
+        let unread = store.is_unread(c) && !c.muted;
+        let mentions = store.mentions(c.id);
+        let face: Element<'a, Message> = match c.dm_user {
+            Some(u) => self.face_with_status(store, u, 32.0, if selected { SELECTED } else { BG_SIDE }),
+            None => container(face_placeholder(c.id, &c.name, 32.0)).center(38).into(),
+        };
+        let second: Option<String> = match c.dm_user {
+            Some(u) => store.presence.get(&u).and_then(|p: &Presence| p.activity.as_deref().map(str::to_owned)),
+            None => Some(format!("{} Members", c.recipients.len() + 1)),
+        };
+        let name_color = if selected || unread { Color::WHITE } else { MUTED };
+        let name = text(c.name.clone())
+            .size(15)
+            .color(name_color)
+            .font(if unread { BOLD } else { Font::with_name("Noto Sans") })
+            .shaping(text::Shaping::Advanced)
+            .wrapping(text::Wrapping::None);
+        let mut lines = column![name].spacing(0);
+        if let Some(s) = second {
+            lines = lines.push(text(s).size(12).color(FAINT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None));
+        }
+        let mut r = row![face, lines.width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+        if mentions > 0 {
+            r = r.push(badge(mentions));
+        }
+        let content = self.with_plate(store, c.dm_user, container(r.width(Length::Fill)).padding([4, 8]).into());
+        let b = button(content)
+            .width(Length::Fill)
+            .padding(0)
+            .style(move |_, s| item_style(selected, s))
+            .on_press(Message::SelectChannel(c.id));
+        match c.dm_user {
+            Some(u) => self.hover_zone(u, b),
+            None => b.into(),
+        }
+    }
+
+    /// Lays someone's nameplate (a picture or a colour fade) behind a list row,
+    /// as Discord does in DMs and member lists.
+    pub(super) fn with_plate<'a>(&self, store: &Store, user: Option<u64>, content: Element<'a, Message>) -> Element<'a, Message> {
+        let plate = user.and_then(|u| store.looks.get(&u)).and_then(|l| Some((l.nameplate.clone()?, l.plate_color)));
+        let Some((url, color)) = plate else { return content };
+        let mut st = Stack::new().push(content);
+        if let Some(Img::Ready(h, _)) = self.faces.get(&url) {
+            st = st.push_under(
+                image(h.clone()).width(Length::Fill).height(Length::Fill).content_fit(iced::ContentFit::Cover).opacity(0.85_f32),
+            );
+        }
+        if let Some(c) = color {
+            let c = rgb(c);
+            st = st.push_under(container(Space::new()).width(Length::Fill).height(Length::Fill).style(move |_| {
+                container::Style {
+                    background: Some(Background::Gradient(iced::Gradient::Linear(
+                        iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                            .add_stop(0.0, Color { a: 0.0, ..c })
+                            .add_stop(1.0, Color { a: 0.9, ..c }),
+                    ))),
+                    border: Border { radius: 4.0.into(), ..Border::default() },
+                    ..Default::default()
+                }
+            }));
+        }
+        st.width(Length::Fill).clip(true).into()
+    }
+
+    /// The top of the DM list: a sunken "Find a DM" box, as in Discord.
+    pub(super) fn dm_search<'a>(&'a self) -> Element<'a, Message> {
+        container(
+            text_input("Find or start a conversation", &self.home.dm_filter)
+                .on_input(|s| Message::Home(HomeMsg::DmFilter(s)))
+                .padding([6, 10])
+                .size(13)
+                .style(|_, st| field_style(st, FIELD, FIELD, 6.0)),
+        )
+        .padding([10, 10])
+        .into()
+    }
+
+    /// The main area when nothing is open: friends, with tabs like Discord's.
+    pub(super) fn view_friends<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
+        let tab = self.home.friends_tab;
+        let pending = store.relations.values().filter(|r| **r == Relation::Incoming).count();
+        let tab_button = |label: String, t: FriendsTab| {
+            let on = tab == t;
+            button(text(label).size(14).font(BOLD).color(if on { Color::WHITE } else { MUTED }))
+                .padding([3, 10])
+                .style(move |_, s| item_style(on, s))
+                .on_press(Message::Home(HomeMsg::FriendsTab(t)))
+        };
+        let head = row![
+            image(crate::icons::get(Icon::People, Tint::Muted)).width(22).height(22),
+            text("Friends").size(16).font(BOLD).color(Color::WHITE),
+            container(Space::new().width(1).height(20)).style(|_| bg(LINE)),
+            tab_button("Online".into(), FriendsTab::Online),
+            tab_button("All".into(), FriendsTab::All),
+            tab_button(if pending > 0 { format!("Pending {pending}") } else { "Pending".into() }, FriendsTab::Pending),
+            tab_button("Blocked".into(), FriendsTab::Blocked),
+            // Discord's one green tab; filled while closed, green text once open.
+            button(text("Add Friend").size(14).font(BOLD).color(if tab == FriendsTab::Add { GREEN } else { Color::WHITE }))
+                .padding([3, 10])
+                .style(move |_, _| button::Style {
+                    background: (tab != FriendsTab::Add).then_some(Background::Color(Color::from_rgb8(0x24, 0x80, 0x46))),
+                    border: Border { radius: 4.0.into(), ..Border::default() },
+                    ..button::Style::default()
+                })
+                .on_press(Message::Home(HomeMsg::FriendsTab(FriendsTab::Add))),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        let people = match tab {
+            FriendsTab::Add => return self.friends_frame(head, self.add_friend()),
+            FriendsTab::Online => {
+                let mut v = store.people(|r| r == Relation::Friend);
+                v.retain(|u| store.status(*u) != "offline");
+                v
+            }
+            FriendsTab::All => store.people(|r| r == Relation::Friend),
+            FriendsTab::Pending => store.people(|r| matches!(r, Relation::Incoming | Relation::Outgoing)),
+            FriendsTab::Blocked => store.people(|r| r == Relation::Blocked),
+        };
+        let label = match tab {
+            FriendsTab::Online => "Online",
+            FriendsTab::All => "All friends",
+            FriendsTab::Pending => "Pending",
+            FriendsTab::Blocked | FriendsTab::Add => "Blocked",
+        };
+        let mut list = column![text(format!("{} — {}", label.to_uppercase(), people.len())).size(12).font(BOLD).color(FAINT)].spacing(2);
+        if people.is_empty() {
+            let empty = match tab {
+                FriendsTab::Online => "No one's around to play with right now.",
+                FriendsTab::Pending => "There are no pending friend requests.",
+                FriendsTab::Blocked => "You haven't blocked anyone.",
+                FriendsTab::All | FriendsTab::Add => "No friends yet.",
+            };
+            list = list.push(container(text(empty).size(14).color(MUTED)).padding([40, 0]).center_x(Length::Fill));
+        }
+        for u in people {
+            list = list.push(ui::divider());
+            list = list.push(self.friend_row(store, u));
+        }
+        let mut body = column![list].padding([16, 24]);
+        if let Some(e) = &self.home.error {
+            body = body.push(text(e.clone()).size(13).color(RED));
+        }
+        self.friends_frame(head, scrollable(body).height(Length::Fill).direction(thin_scroll()).into())
+    }
+
+    /// The Friends page around its body: the tab bar, a line, then the body.
+    fn friends_frame<'a>(&'a self, head: iced::widget::Row<'a, Message>, body: Element<'a, Message>) -> Element<'a, Message> {
+        column![
+            container(head)
+                .padding([12, 16])
+                .width(Length::Fill)
+                .style(|_| container::Style { border: Border { color: LINE, width: 0.0, radius: 0.0.into() }, ..bg(surface(BG)) }),
+            container(Space::new().height(1)).width(Length::Fill).style(|_| bg(LINE)),
+            body,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// Discord's Add Friend box: a username and a button that sends a request.
+    fn add_friend(&self) -> Element<'_, Message> {
+        let name = self.home.add_name.trim();
+        let send = button(text("Send Friend Request").size(14).font(BOLD).color(Color::WHITE))
+            .padding([8, 16])
+            .style(|_, s| {
+                let mut st = primary_style(s);
+                st.border.radius = 4.0.into();
+                st
+            })
+            .on_press_maybe((!name.is_empty()).then_some(Message::Home(HomeMsg::SendRequest)));
+        let field = row![
+            text_input("You can add friends with their Discord username.", &self.home.add_name)
+                .on_input(|s| Message::Home(HomeMsg::AddName(s)))
+                .on_submit(Message::Home(HomeMsg::SendRequest))
+                .padding(12)
+                .size(15)
+                .style(|_, st| field_style(st, FIELD, FIELD, 8.0)),
+            send,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let edge = match &self.home.add_result {
+            Some(Ok(_)) => GREEN,
+            Some(Err(_)) => RED,
+            None => LINE,
+        };
+        let mut col = column![
+            text("ADD FRIEND").size(16).font(BOLD).color(Color::WHITE),
+            text("You can add friends with their Discord username.").size(14).color(MUTED),
+            container(field)
+                .padding(4)
+                .style(move |_| container::Style { border: Border { color: edge, width: 1.0, radius: 10.0.into() }, ..bg(FIELD) }),
+        ]
+        .spacing(8);
+        match &self.home.add_result {
+            Some(Ok(n)) => col = col.push(text(format!("Success! Your friend request to {n} was sent.")).size(13).color(GREEN)),
+            Some(Err(e)) => col = col.push(text(format!("That didn't work: {e}")).size(13).color(RED)),
+            None => {}
+        }
+        container(col).padding([20, 30]).width(Length::Fill).into()
+    }
+
+    fn friend_row<'a>(&'a self, store: &'a Store, user: u64) -> Element<'a, Message> {
+        let relation = store.relations.get(&user).copied();
+        let status = store.status(user);
+        let second = match relation {
+            Some(Relation::Incoming) => "Incoming friend request".to_owned(),
+            Some(Relation::Outgoing) => "Outgoing friend request".to_owned(),
+            Some(Relation::Blocked) => "Blocked".to_owned(),
+            _ => store
+                .presence
+                .get(&user)
+                .and_then(|p| p.activity.as_deref().map(str::to_owned))
+                .unwrap_or_else(|| ui::status_label(status).to_owned()),
+        };
+        let round = |icon: Icon, tint: Tint, msg: Message, tip: &'static str| {
+            ui::with_tip(
+                button(container(image(crate::icons::get(icon, tint)).width(20).height(20)).center(36))
+                    .padding(0)
+                    .style(|_, s| button::Style {
+                        background: Some(Background::Color(if hot(s) { SELECTED } else { BG_SIDE })),
+                        border: Border { radius: 18.0.into(), ..Border::default() },
+                        ..Default::default()
+                    })
+                    .on_press(msg),
+                tip,
+            )
+        };
+        let mut actions = row![].spacing(10);
+        match relation {
+            Some(Relation::Incoming) => {
+                actions = actions.push(round(Icon::Plus, Tint::Light, Message::Home(HomeMsg::Accept(user)), "Accept")).push(round(
+                    Icon::Close,
+                    Tint::Red,
+                    Message::Home(HomeMsg::Remove(user)),
+                    "Ignore",
+                ));
+            }
+            Some(Relation::Outgoing) => {
+                actions = actions.push(round(Icon::Close, Tint::Red, Message::Home(HomeMsg::Remove(user)), "Cancel"))
+            }
+            Some(Relation::Blocked) => {
+                actions = actions.push(round(Icon::Close, Tint::Muted, Message::Home(HomeMsg::Remove(user)), "Unblock"))
+            }
+            _ => actions = actions.push(round(Icon::Chat, Tint::Light, Message::Home(HomeMsg::Message(user)), "Message")),
+        }
+        let r = row![
+            self.face_with_status(store, user, 32.0, BG),
+            column![
+                text(store.name(user).to_string()).size(15).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced),
+                text(second).size(13).color(MUTED).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
+            ]
+            .width(Length::Fill),
+            actions,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        let b = button(container(r).padding([8, 10])).width(Length::Fill).padding(0).style(|_, s| item_style(false, s));
+        let b = if relation == Some(Relation::Friend) { b.on_press(Message::Home(HomeMsg::Message(user))) } else { b };
+        self.hover_zone(user, b)
+    }
+
+    /// The bar over a conversation: who or where it is, then call, pins,
+    /// member list and the people in a running call.
+    pub(super) fn chat_header<'a>(&'a self, store: &'a Store, cid: u64) -> Element<'a, Message> {
+        let ch = store.channels.get(&cid);
+        let name = ch.map(|c| c.name.clone()).unwrap_or_default();
+        let guild = ch.and_then(|c| c.guild);
+        let lead: Element<'a, Message> = match ch {
+            Some(c) if c.kind == 1 => match c.dm_user {
+                Some(u) => self.face_with_status(store, u, 24.0, BG),
+                None => face_placeholder(c.id, &c.name, 24.0),
+            },
+            Some(c) if c.kind == 3 => face_placeholder(c.id, &c.name, 24.0),
+            _ => text("#").size(22).color(FAINT).into(),
+        };
+        let mut head =
+            row![lead, text(name).size(16).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)]
+                .spacing(10)
+                .align_y(Alignment::Center);
+        if let Some(topic) = ch.and_then(|c| c.topic.as_deref()) {
+            let short: String = topic.lines().next().unwrap_or_default().chars().take(90).collect();
+            head = head.push(container(Space::new().width(1).height(20)).style(|_| bg(LINE)));
+            head = head.push(text(short).size(13).color(MUTED).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None));
+        }
+        head = head.push(Space::new().width(Length::Fill));
+        if guild.is_none() {
+            let in_call = self.voice.as_ref().is_some_and(|v| v.channel == cid);
+            for (user, _) in store.voice_members(cid) {
+                let n = store.name(user);
+                let talking = in_call && self.speaking.contains(&user);
+                head =
+                    head.push(container(self.face(user, store.avatars.get(&user).map(|a| &**a), &n, 22.0)).center(26).style(move |_| {
+                        container::Style {
+                            border: Border { color: if talking { GREEN } else { Color::TRANSPARENT }, width: 2.0, radius: 13.0.into() },
+                            ..Default::default()
+                        }
+                    }));
+            }
+            let call = if in_call {
+                ui::with_tip(icon_button(Icon::Phone, Tint::Red, true, Message::LeaveVoice), "Leave call")
+            } else if store.voice_members(cid).is_empty() {
+                ui::with_tip(icon_button(Icon::Call, Tint::Light, false, Message::StartCall(cid)), "Start voice call")
+            } else {
+                ui::with_tip(icon_button(Icon::Call, Tint::Light, false, Message::JoinVoice(cid)), "Join call")
+            };
+            head = head.push(call);
+        }
+        let pins_on = self.home.pins.as_ref().is_some_and(|(c, _)| *c == cid);
+        head = head.push(ui::with_tip(
+            icon_button(Icon::Pin, if pins_on { Tint::Light } else { Tint::Muted }, false, Message::Home(HomeMsg::TogglePins)),
+            "Pinned messages",
+        ));
+        let one_to_one = ch.is_some_and(|c| c.kind == 1);
+        let members_tip = if one_to_one { "Show user profile" } else { "Show member list" };
+        let mut toggle = row![
+            image(crate::icons::get(Icon::People, if self.home.members_open { Tint::Light } else { Tint::Muted })).width(20).height(20)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if let Some(c) = ch.filter(|c| c.kind == 3) {
+            toggle = toggle.push(text(format!("{} members", c.recipients.len() + 1)).size(14).font(BOLD).color(TEXT));
+        }
+        head = head.push(ui::with_tip(
+            button(container(toggle).center_y(32).padding([0, 6]))
+                .padding(0)
+                .style(|_, s| button::Style {
+                    background: hot(s).then_some(Background::Color(HOVER)),
+                    border: Border { radius: 6.0.into(), ..Border::default() },
+                    ..Default::default()
+                })
+                .on_press(Message::Home(HomeMsg::ToggleMembers)),
+            members_tip,
+        ));
+        container(head.spacing(8))
+            .padding([10, 16])
+            .height(56)
+            .width(Length::Fill)
+            .style(|_| container::Style { border: Border { color: LINE, width: 0.0, radius: 0.0.into() }, ..bg(surface(BG)) })
+            .into()
+    }
+
+    /// The right column: the profile of the person in a one-to-one DM, or
+    /// the members of a group DM or server channel, online first.
+    pub(super) fn side_panel<'a>(&'a self, store: &'a Store, cid: u64) -> Option<Element<'a, Message>> {
+        if !self.home.members_open {
+            return None;
+        }
+        let ch = store.channels.get(&cid)?;
+        let body: Element<'a, Message> = if ch.kind == 1 {
+            self.profile_panel(store, ch.dm_user?)
+        } else {
+            let mut people: Vec<u64> = match ch.guild {
+                None => std::iter::once(store.me).chain(ch.recipients.iter().copied()).collect(),
+                // Without the server's full list (which Discord only streams
+                // to clients that subscribe), list who we know is here: the
+                // people in this chat and anyone whose colour we've learned.
+                Some(g) => {
+                    let mut v: Vec<u64> = store.messages.get(&cid).map(|l| l.iter().map(|m| m.author_id).collect()).unwrap_or_default();
+                    if let Some(g) = store.guilds.iter().find(|x| x.id == g) {
+                        v.extend(g.member_colors.keys().copied());
+                    }
+                    v.push(store.me);
+                    v
+                }
+            };
+            people.sort_unstable();
+            people.dedup();
+            let (mut online, mut offline): (Vec<u64>, Vec<u64>) =
+                people.into_iter().partition(|u| *u == store.me || store.status(*u) != "offline");
+            let by_name = |v: &mut Vec<u64>| v.sort_by_cached_key(|u| store.name(*u).to_lowercase());
+            by_name(&mut online);
+            by_name(&mut offline);
+            let mut col = column![].spacing(2).padding(Padding { top: 16.0, right: 8.0, bottom: 16.0, left: 8.0 });
+            for (label, list) in [("Online", online), ("Offline", offline)] {
+                if list.is_empty() {
+                    continue;
+                }
+                col = col.push(
+                    container(text(format!("{} — {}", label.to_uppercase(), list.len())).size(12).font(BOLD).color(FAINT))
+                        .padding(Padding { top: 8.0, right: 8.0, bottom: 4.0, left: 8.0 }),
+                );
+                for u in list {
+                    col = col.push(self.member_row(store, ch.guild, u, label == "Offline"));
+                }
+            }
+            scrollable(col).height(Length::Fill).direction(thin_scroll()).into()
+        };
+        Some(container(body).width(240).height(Length::Fill).style(|_| bg(surface(BG_SIDE))).into())
+    }
+
+    fn member_row<'a>(&'a self, store: &'a Store, guild: Option<u64>, user: u64, faded: bool) -> Element<'a, Message> {
+        let color = guild
+            .and_then(|g| store.guilds.iter().find(|x| x.id == g))
+            .and_then(|g| g.member_colors.get(&user).copied())
+            .filter(|c| *c != 0)
+            .map(rgb)
+            .unwrap_or(if faded { FAINT } else { TEXT });
+        let mut lines = column![
+            text(store.name(user).to_string()).size(15).color(color).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)
+        ];
+        if let Some(a) = store.presence.get(&user).and_then(|p| p.activity.clone()) {
+            lines = lines.push(text(a.to_string()).size(12).color(FAINT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None));
+        }
+        let r = row![self.face_with_status(store, user, 32.0, BG_SIDE), lines.width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+        let content = self.with_plate(store, Some(user), container(r).padding([4, 8]).into());
+        let b = button(content).width(Length::Fill).padding(0).style(|_, s| item_style(false, s));
+        let b = if user == store.me { b } else { b.on_press(Message::Home(HomeMsg::Message(user))) };
+        self.hover_zone(user, b)
+    }
+
+    /// The person in a one-to-one DM: banner colour, big picture, names,
+    /// what they're doing and whether you're friends.
+    fn profile_panel<'a>(&'a self, store: &'a Store, user: u64) -> Element<'a, Message> {
+        let banner = container(Space::new()).width(Length::Fill).height(96).style(move |_| bg(ui::face_tint(user)));
+        let face = container(self.face_with_status(store, user, 80.0, BG_SIDE)).padding(4).style(|_| rounded(BG_SIDE, 52.0));
+        let mut info =
+            column![text(store.name(user).to_string()).size(20).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced)].spacing(8);
+        if let Some(a) = store.presence.get(&user).and_then(|p| p.activity.clone()) {
+            info = info.push(
+                container(text(a.to_string()).size(13).color(TEXT).shaping(text::Shaping::Advanced))
+                    .padding(10)
+                    .width(Length::Fill)
+                    .style(|_| rounded(BG_INPUT, 8.0)),
+            );
+        }
+        let since = match store.relations.get(&user) {
+            Some(Relation::Friend) => "Friends",
+            Some(Relation::Incoming) => "Sent you a friend request",
+            Some(Relation::Outgoing) => "Friend request sent",
+            Some(Relation::Blocked) => "Blocked",
+            None => "Not friends",
+        };
+        info = info.push(container(text(since).size(13).color(MUTED)).padding(10).width(Length::Fill).style(|_| rounded(BG_INPUT, 8.0)));
+        let top = Stack::new().push(column![banner, Space::new().height(48)]).push(container(face).padding(Padding {
+            top: 50.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 14.0,
+        }));
+        scrollable(column![top, container(info).padding([8, 16])]).height(Length::Fill).direction(thin_scroll()).into()
+    }
+
+    /// Pinned messages, over the top right of the chat when open.
+    pub(super) fn pins_popup<'a>(&'a self, store: &'a Store, cid: u64) -> Option<Element<'a, Message>> {
+        let (c, pins) = self.home.pins.as_ref()?;
+        if *c != cid {
+            return None;
+        }
+        let mut col = column![text("Pinned Messages").size(16).font(BOLD).color(Color::WHITE)].spacing(8);
+        match pins {
+            Err(e) => col = col.push(text(format!("Couldn't load pins: {e}")).size(13).color(RED)),
+            Ok(list) if list.is_empty() => {
+                col = col.push(text("This channel doesn't have any pinned messages… yet.").size(13).color(MUTED))
+            }
+            Ok(list) => {
+                for m in list {
+                    col = col.push(
+                        container(
+                            column![
+                                row![
+                                    text(m.author.to_string()).size(14).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced),
+                                    text(m.time.clone()).size(11).color(FAINT),
+                                ]
+                                .spacing(8)
+                                .align_y(Alignment::Center),
+                                text(crate::markdown::plain(&m.content)).size(14).color(TEXT).shaping(text::Shaping::Advanced),
+                            ]
+                            .spacing(2),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(|_| rounded(BG, 8.0)),
+                    );
+                }
+            }
+        }
+        let _ = store;
+        Some(
+            container(scrollable(col).direction(thin_scroll()))
+                .padding(14)
+                .width(420)
+                .max_height(480)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(BG_SIDE)),
+                    border: Border { radius: 8.0.into(), width: 1.0, color: LINE },
+                    shadow: iced::Shadow { color: Color::from_rgba8(0, 0, 0, 0.5), offset: iced::Vector::new(0.0, 8.0), blur_radius: 24.0 },
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+
+    /// The emoji grid above the message box.
+    pub(super) fn emoji_picker<'a>(&self) -> Option<Element<'a, Message>> {
+        if !self.home.emoji_open {
+            return None;
+        }
+        let mut grid = column![].spacing(2);
+        for chunk in EMOJIS.chunks(8) {
+            let mut r = row![].spacing(2);
+            for e in chunk {
+                r = r.push(
+                    button(container(text(*e).size(22).shaping(text::Shaping::Advanced)).center(36))
+                        .padding(0)
+                        .style(|_, s| item_style(false, s))
+                        .on_press(Message::Home(HomeMsg::Emoji(e))),
+                );
+            }
+            grid = grid.push(r);
+        }
+        Some(
+            container(grid)
+                .padding(8)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(BG_SIDE)),
+                    border: Border { radius: 8.0.into(), width: 1.0, color: LINE },
+                    ..Default::default()
+                })
+                .into(),
+        )
+    }
+
+    /// The incoming call screen: the caller's picture pulsing over the app,
+    /// with decline and accept, the way Discord shows a ring.
+    pub(super) fn incoming_call<'a>(&'a self, store: &'a Store) -> Option<Element<'a, Message>> {
+        let (channel, _) = self.ringing.iter().find(|(c, _)| self.voice.as_ref().is_none_or(|v| v.channel != **c))?;
+        let ch = store.channels.get(channel);
+        let name = ch.map(|c| c.name.clone()).unwrap_or_else(|| "Someone".into());
+        let caller = ch.and_then(|c| c.dm_user);
+        let face: Element<'a, Message> = match caller {
+            Some(u) => self.dressed_face(store, u, store.avatars.get(&u).map(|a| &**a), &name, 80.0),
+            None => face_placeholder(*channel, &name, 80.0),
+        };
+        // The ring around the picture breathes with the clock that drives
+        // the ringtone, so it reads as "ringing" even with sound off.
+        let pulse = self.ring_phase();
+        let ring = container(face).padding(6.0 + 4.0 * pulse).style(move |_| container::Style {
+            border: Border { color: Color { a: 0.35 + 0.5 * pulse, ..GREEN }, width: 3.0, radius: 60.0.into() },
+            ..Default::default()
+        });
+        let round = |icon: Icon, color: Color, msg: Message, tip: &'static str| {
+            ui::with_tip(
+                button(container(image(crate::icons::get(icon, Tint::Light)).width(26).height(26)).center(56))
+                    .padding(0)
+                    .style(move |_, s| button::Style {
+                        background: Some(Background::Color(if hot(s) { Color { a: 0.85, ..color } } else { color })),
+                        border: Border { radius: 28.0.into(), ..Border::default() },
+                        ..Default::default()
+                    })
+                    .on_press(msg),
+                tip,
+            )
+        };
+        let in_other = self.voice.is_some();
+        let card = column![
+            ring,
+            text(name).size(20).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced),
+            text(if in_other { "Incoming call · joining ends your current call" } else { "Incoming call…" }).size(13).color(MUTED),
+            Space::new().height(8),
+            row![
+                round(Icon::Close, RED, Message::DeclineCall(*channel), "Decline"),
+                round(Icon::Call, GREEN, Message::JoinVoice(*channel), "Accept"),
+            ]
+            .spacing(40),
+        ]
+        .spacing(8)
+        .align_x(Alignment::Center);
+        Some(
+            container(container(card).padding([28, 40]).style(|_| container::Style {
+                background: Some(Background::Color(BG_RAIL)),
+                border: Border { radius: 12.0.into(), width: 1.0, color: LINE },
+                shadow: iced::Shadow { color: Color::from_rgba8(0, 0, 0, 0.6), offset: iced::Vector::new(0.0, 12.0), blur_radius: 40.0 },
+                ..Default::default()
+            }))
+            .center(Length::Fill)
+            .style(|_| bg(Color::from_rgba8(0, 0, 0, 0.55)))
+            .into(),
+        )
+    }
+}

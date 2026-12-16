@@ -19,6 +19,7 @@ use iced_test::Simulator;
 use serde_json::Value;
 
 use super::*;
+use crate::model::Relation;
 
 const SERVER: u64 = 100;
 const CHAT: u64 = 112;
@@ -350,4 +351,33 @@ fn whole_app_against_fake_discord() {
 
     // Someone else's message clears their typing note.
     assert!(!h.app.chat.typing.contains_key(&CHAT));
+
+    // Friends come from READY, and what they're doing from READY_SUPPLEMENTAL.
+    assert_eq!(h.store().relations.get(&5), Some(&Relation::Incoming));
+    assert_eq!(h.store().status(3), "online");
+    assert_eq!(h.store().status(4), "idle");
+    h.send(Message::SelectGuild(None));
+    assert!(h.shows("Playing Rust Analyzer") && h.shows("brb, coffee"), "the Online tab");
+    h.click("Pending 1");
+    assert!(h.shows("Incoming friend request"));
+    h.send(Message::Home(HomeMsg::Accept(5)));
+    h.until("request accepted", |h| h.logged("rest_relationship").iter().any(|e| e["method"] == "PUT"));
+    // Add Friend sends a request by username.
+    h.click("Add Friend");
+    h.send(Message::Home(HomeMsg::AddName("@Sara".into())));
+    h.click("Send Friend Request");
+    h.until("request sent", |h| h.logged("rest_relationship").iter().any(|e| e["body"]["username"] == "sara"));
+    assert!(h.shows("Success! Your friend request to sara was sent."));
+
+    // Someone rings us: the call screen comes up over everything, and
+    // Decline stops the ringing for us.
+    h.control(
+        "/control/dispatch",
+        r#"{"t":"CALL_CREATE","d":{"channel_id":"200","message_id":"1","region":"x","ringing":["2"],"voice_states":[]}}"#,
+    );
+    h.until("ringing", |h| h.app.ringtone.is_some());
+    assert!(h.shows("Incoming call…"));
+    h.send(Message::DeclineCall(DM));
+    h.until("declined", |h| h.app.ringtone.is_none());
+    h.until("ringing stopped on the server", |h| !h.logged("rest_stop_ringing").is_empty());
 }

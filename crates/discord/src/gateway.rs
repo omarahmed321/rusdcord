@@ -161,6 +161,10 @@ pub enum Event {
     GuildUpsert(std::sync::Arc<std::sync::Mutex<Option<GuildRaw>>>),
     GuildDelete(u64),
     Members(Shared<(u64, Vec<crate::model::MemberRaw>)>),
+    /// Statuses in bulk (READY_SUPPLEMENTAL) or one at a time (PRESENCE_UPDATE).
+    Presences(Vec<(u64, crate::model::Presence)>),
+    /// A friend added or removed, or a request sent or received.
+    Relationship(Shared<crate::model::RelationshipRaw>),
     VoiceState(Box<VoiceStateRaw>),
     /// Where to connect for voice: the guild (or DM channel), token and endpoint.
     VoiceServer {
@@ -209,6 +213,8 @@ impl std::fmt::Debug for Event {
             Event::GuildUpsert(_) => f.write_str("GuildUpsert"),
             Event::GuildDelete(id) => write!(f, "GuildDelete({id})"),
             Event::Members(_) => f.write_str("Members"),
+            Event::Presences(p) => write!(f, "Presences({})", p.len()),
+            Event::Relationship(_) => f.write_str("Relationship"),
             Event::VoiceState(v) => write!(f, "VoiceState({}: {:?})", v.user_id, v.channel_id),
             Event::VoiceServer { server, .. } => write!(f, "VoiceServer({server})"),
             Event::StreamCreate { key, .. } => write!(f, "StreamCreate({key})"),
@@ -619,6 +625,35 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
             let t: T = serde_json::from_str(d).ok()?;
             let name = t.member.and_then(|m| m.display_name());
             Event::Typing { channel: t.channel_id, user: t.user_id, name }
+        }
+        "READY_SUPPLEMENTAL" => {
+            #[derive(Deserialize)]
+            struct Merged {
+                #[serde(default, deserialize_with = "crate::model::null_default")]
+                friends: Vec<crate::model::PresenceRaw>,
+                #[serde(default, deserialize_with = "crate::model::null_default")]
+                guilds: Vec<Vec<crate::model::PresenceRaw>>,
+            }
+            #[derive(Deserialize)]
+            struct Supplemental {
+                #[serde(default)]
+                merged_presences: Option<Merged>,
+            }
+            let m = serde_json::from_str::<Supplemental>(d).ok()?.merged_presences?;
+            let all = m.friends.into_iter().chain(m.guilds.into_iter().flatten());
+            Event::Presences(all.filter_map(|p| Some((p.user()?, p.into_presence()))).collect())
+        }
+        "PRESENCE_UPDATE" => {
+            let p: crate::model::PresenceRaw = serde_json::from_str(d).ok()?;
+            Event::Presences(vec![(p.user()?, p.into_presence())])
+        }
+        "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => Event::Relationship(wrap(serde_json::from_str(d).ok()?)),
+        "RELATIONSHIP_REMOVE" => {
+            // Only the id matters: type 0 makes the store forget them.
+            let mut r: crate::model::RelationshipRaw = serde_json::from_str(d).ok()?;
+            r.kind = 0;
+            r.user = None;
+            Event::Relationship(wrap(r))
         }
         "CHANNEL_CREATE" | "CHANNEL_UPDATE" => Event::ChannelUpsert(wrap(serde_json::from_str::<ChannelRaw>(d).ok()?)),
         "CHANNEL_DELETE" => Event::ChannelDelete(serde_json::from_str::<IdOnly>(d).ok()?.id),

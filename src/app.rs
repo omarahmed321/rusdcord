@@ -11,45 +11,25 @@ use crate::model::{self, Message as Msg, Seg, Store};
 use crate::net;
 use crate::qr_login;
 
+mod background;
 mod chat;
 #[cfg(all(test, target_os = "linux"))]
 mod e2e;
+mod home;
+mod theme;
 mod ui;
+use background::{Running, WindowMsg};
 use chat::{Chat, ChatMsg};
+use home::{Home, HomeMsg};
+use theme::*;
 use ui::{Ui, UiMsg};
-
-// ---------- colours ----------
-
-const BG: Color = Color::from_rgb8(0x31, 0x33, 0x38);
-const BG_SIDE: Color = Color::from_rgb8(0x2b, 0x2d, 0x31);
-const BG_RAIL: Color = Color::from_rgb8(0x1e, 0x1f, 0x22);
-const BG_INPUT: Color = Color::from_rgb8(0x38, 0x3a, 0x40);
-const HOVER: Color = Color::from_rgb8(0x40, 0x42, 0x49);
-const SELECTED: Color = Color::from_rgb8(0x4a, 0x4d, 0x55);
-const TEXT: Color = Color::from_rgb8(0xdb, 0xde, 0xe1);
-const MUTED: Color = Color::from_rgb8(0x94, 0x9b, 0xa4);
-const FAINT: Color = Color::from_rgb8(0x6d, 0x6f, 0x78);
-const ACCENT: Color = Color::from_rgb8(0x58, 0x65, 0xf2);
-const MENTION_BG: Color = Color::from_rgba8(0x58, 0x65, 0xf2, 0.3);
-const MENTION_FG: Color = Color::from_rgb8(0xc9, 0xcd, 0xfb);
-const MENTION_ROW: Color = Color::from_rgba8(0xf0, 0xb2, 0x32, 0.08);
-const LINK: Color = Color::from_rgb8(0x00, 0xa8, 0xfc);
-const RED: Color = Color::from_rgb8(0xf2, 0x3f, 0x43);
-const GREEN: Color = Color::from_rgb8(0x23, 0xa5, 0x59);
 
 pub const BOLD: Font = Font { weight: font::Weight::Bold, ..Font::with_name("Noto Sans") };
 
 pub fn theme(_: &App) -> Theme {
     Theme::custom(
         "rusdcord".to_string(),
-        iced::theme::Palette {
-            background: BG,
-            text: TEXT,
-            primary: ACCENT,
-            success: GREEN,
-            warning: Color::from_rgb8(0xf0, 0xb2, 0x32),
-            danger: RED,
-        },
+        iced::theme::Palette { background: BG, text: TEXT, primary: ACCENT, success: GREEN, warning: IDLE, danger: RED },
     )
 }
 
@@ -292,10 +272,16 @@ pub struct App {
     /// The Discord-like parts: status, settings pages, call screen, uploads, Quests.
     ui: Ui,
     chat: Chat,
+    home: Home,
+    /// The ringtone's stop flag and when it started, while a call rings.
+    ringtone: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::time::Instant)>,
+    /// The window and the tray icon.
+    bg: Running,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Window(WindowMsg),
     TokenChanged(String),
     EmailChanged(String),
     PasswordChanged(String),
@@ -366,6 +352,7 @@ pub enum Message {
     GuildIconLoaded(String, Result<(image::Handle, image::Handle), String>),
     Ui(UiMsg),
     Chat(ChatMsg),
+    Home(HomeMsg),
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -511,9 +498,12 @@ impl App {
             stream_note: None,
             ui: Ui::load(),
             chat: Chat::default(),
+            home: Home::default(),
+            ringtone: None,
+            bg: Running::load(),
         };
-        let task = if app.token.is_none() { paint_backdrop() } else { Task::none() };
-        (app, task)
+        let backdrop = if app.token.is_none() { paint_backdrop() } else { Task::none() };
+        (app, Task::batch([background::open_window(), backdrop]))
     }
 
     pub fn title(&self) -> String {
@@ -522,6 +512,17 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            self.session_subscription(),
+            iced::window::close_requests().map(|id| Message::Window(WindowMsg::CloseRequested(id))),
+            iced::window::close_events().map(|id| Message::Window(WindowMsg::Closed(id))),
+            Subscription::run(crate::tray::events).map(|e| Message::Window(WindowMsg::Tray(e))),
+        ])
+    }
+
+    /// What runs while signed in (the gateway, calls, timers), or the QR
+    /// login while not.
+    fn session_subscription(&self) -> Subscription<Message> {
         match &self.token {
             Some(t) => Subscription::batch([
                 Subscription::run_with(t.clone(), |t| {
@@ -533,6 +534,12 @@ impl App {
                 // Animated pictures: a 30 fps clock, only while one plays.
                 if self.animating() {
                     iced::time::every(std::time::Duration::from_millis(33)).map(|_| Message::AnimTick)
+                } else {
+                    Subscription::none()
+                },
+                // The call screen's breathing ring, only while a call rings.
+                if self.ringtone.is_some() {
+                    iced::time::every(std::time::Duration::from_millis(50)).map(|_| Message::Done)
                 } else {
                     Subscription::none()
                 },
@@ -580,6 +587,37 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let tick = matches!(message, Message::AnimTick);
+        let task = self.handle(message);
+        self.sync_ringtone();
+        if !tick {
+            self.sync_tray();
+        }
+        task
+    }
+
+    /// Starts the ringtone when a call starts ringing for us and stops it
+    /// once nothing rings any more (answered, declined or hung up).
+    fn sync_ringtone(&mut self) {
+        let ringing = self.ringing.keys().any(|c| self.voice.as_ref().is_none_or(|v| v.channel != *c));
+        match (&self.ringtone, ringing) {
+            (None, true) => self.ringtone = Some((crate::sounds::ring(), std::time::Instant::now())),
+            (Some((stop, _)), false) => {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.ringtone = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// 0..1, rising and falling about once a second while a call rings; the
+    /// call screen's ring breathes with it.
+    pub(super) fn ring_phase(&self) -> f32 {
+        let secs = self.ringtone.as_ref().map_or(0.0, |(_, t)| t.elapsed().as_secs_f32());
+        0.5 - 0.5 * (secs * std::f32::consts::TAU).cos()
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::TokenChanged(s) => self.login.token = s,
             Message::EmailChanged(s) => self.login.email = s,
@@ -677,6 +715,14 @@ impl App {
                 if self.channel != Some(id) {
                     self.pasted = None;
                     self.paste_error = None;
+                }
+                if self.channel != Some(id) {
+                    // Where the "New" line goes: after the last message we'd read.
+                    self.home.unread_from = self.store.as_ref().and_then(|s| {
+                        let c = s.channels.get(&id)?;
+                        s.is_unread(c).then(|| (id, s.read.get(&id).map_or(0, |r| r.last_read)))
+                    });
+                    self.home.emoji_open = false;
                 }
                 self.channel = Some(id);
                 self.img_window = IMAGE_WINDOW;
@@ -923,6 +969,7 @@ impl App {
                 }
             }
             Message::Focus(on) => self.focused = on,
+            Message::Window(m) => return self.update_window(m),
             Message::AnimTick => self.anim_ms = self.anim_clock.elapsed().as_millis() as u64,
             Message::AnimLoaded(url, r) => {
                 let img = match r {
@@ -934,6 +981,7 @@ impl App {
             Message::Done => {}
             Message::Ui(m) => return self.update_ui(m),
             Message::Chat(m) => return self.update_chat(m),
+            Message::Home(m) => return self.update_home(m),
             Message::GuildIconLoaded(url, r) => match r {
                 Ok((round, square)) => {
                     self.faces.insert(format!("{url}#sq"), Img::Ready(square, 96 * 96 * 4));
@@ -1106,6 +1154,9 @@ impl App {
         self.stream_picture = None;
         if let Some(v) = self.voice.take() {
             gateway::voice_state(v.guild, None, self.self_mute, self.self_deaf);
+            if self.ui.sounds {
+                crate::sounds::play(crate::sounds::Sound::Leave);
+            }
         }
         self.speaking.clear();
         self.voice_note = reason;
@@ -1221,6 +1272,9 @@ impl App {
             VoiceEvent::Stream { share, ev } => self.on_stream(share, ev),
             VoiceEvent::Connected { e2ee } => {
                 if let Some(v) = &mut self.voice {
+                    if v.connected.is_none() && self.ui.sounds {
+                        crate::sounds::play(crate::sounds::Sound::Join);
+                    }
                     v.connected = Some(e2ee);
                 }
             }
@@ -1277,6 +1331,10 @@ impl App {
                     self.ui.status = st.to_owned();
                     gateway::set_status(st);
                 }
+                // The status picked here wins over the one Discord kept.
+                if setting("status").is_some() {
+                    store.my_status = Some(self.ui.status.clone());
+                }
                 // Keep nothing stale: refetch the open channel.
                 self.loading.clear();
                 self.no_more.clear();
@@ -1309,6 +1367,18 @@ impl App {
                 };
                 let mine = v.user_id == store.me && v.session_id.as_deref() == Some(store.session_id.as_str());
                 let raw = (*v).clone();
+                // Someone else coming into or leaving the call we're in gets Discord's sound.
+                if let Some(call) = self.voice.as_ref().map(|c| c.channel)
+                    && v.user_id != store.me
+                    && self.ui.sounds
+                {
+                    let was = store.voice.get(&(v.guild_id.unwrap_or(0), v.user_id)).map(|s| s.channel);
+                    if was != Some(call) && v.channel_id == Some(call) {
+                        crate::sounds::play(crate::sounds::Sound::Join);
+                    } else if was == Some(call) && v.channel_id != Some(call) {
+                        crate::sounds::play(crate::sounds::Sound::Leave);
+                    }
+                }
                 store.voice_state(*v);
                 if mine && let Some(call) = &mut self.voice {
                     match raw.channel_id {
@@ -1389,6 +1459,26 @@ impl App {
                     store.voice.retain(|(scope, _), st| *scope != 0 || st.channel != channel);
                 }
             }
+            Event::Presences(list) => {
+                if let Some(store) = &mut self.store {
+                    for (user, p) in list {
+                        if p.status == "offline" && p.activity.is_none() {
+                            store.presence.remove(&user);
+                        } else {
+                            store.presence.insert(user, p);
+                        }
+                    }
+                }
+            }
+            Event::Relationship(cell) => {
+                let Some(rel) = cell.lock().ok().and_then(|mut c| c.take()) else {
+                    return Task::none();
+                };
+                if let Some(store) = &mut self.store {
+                    store.set_relation(rel);
+                }
+                return self.load_faces();
+            }
             Event::Members(cell) => {
                 let Some((guild, members)) = cell.lock().ok().and_then(|mut c| c.take()) else {
                     return Task::none();
@@ -1413,8 +1503,11 @@ impl App {
                 let author = m.author_id;
                 let muted = store.channels.get(&cid).is_some_and(|c| c.muted);
                 let looking = self.focused && self.channel == Some(cid);
-                let alert = (!mine && self.ui.notify && self.ui.status != "dnd" && !looking && (mentions_me || (is_dm && !muted)))
-                    .then(|| store.notification(&m));
+                let for_me = !mine && self.ui.status != "dnd" && !looking && (mentions_me || (is_dm && !muted));
+                if for_me && self.ui.sounds {
+                    crate::sounds::play(crate::sounds::Sound::Message);
+                }
+                let alert = (for_me && self.ui.notify).then(|| store.notification(&m));
                 store.push_message(*m);
                 self.chat.stopped_typing(cid, author);
                 let alert =
@@ -1856,12 +1949,19 @@ impl App {
             self.view_quests()
         } else if self.call_shown() {
             self.view_call(store, false)
+        } else if self.channel.is_none() && self.guild.is_none() {
+            self.view_friends(store)
         } else if dm_call {
             column![self.view_call(store, true), self.view_chat(store)].into()
         } else {
             self.view_chat(store)
         };
-        row![self.view_rail(store), self.view_channels(store), main].into()
+        let app = row![self.view_rail(store), self.view_channels(store), main];
+        // A ring covers everything, as in Discord, until it's answered or declined.
+        match self.incoming_call(store) {
+            Some(call) => iced::widget::Stack::new().push(app).push(call).into(),
+            None => app.into(),
+        }
     }
 
     fn view_login(&self) -> Element<'_, Message> {
@@ -2023,7 +2123,7 @@ impl App {
                 .spacing(8)
                 .padding([12, 0])
                 .align_x(Alignment::Center);
-        col = col.push(container(Space::new().width(32).height(2)).style(|_| bg(HOVER)));
+        col = col.push(container(Space::new().width(32).height(2)).style(|_| bg(SELECTED)));
         for g in &store.guilds {
             let (unread, mentions) = store.guild_unread(g);
             col = col.push(self.rail_item(
@@ -2035,16 +2135,7 @@ impl App {
                 Message::SelectGuild(Some(g.id)),
             ));
         }
-        container(scrollable(col).width(72).height(Length::Fill).direction(thin_scroll()))
-            .style(|_| container::Style {
-                background: Some(Background::Gradient(iced::Gradient::Linear(
-                    iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
-                        .add_stop(0.0, surface(BG_RAIL))
-                        .add_stop(1.0, surface(Color::from_rgb8(0x1b, 0x1a, 0x2e))),
-                ))),
-                ..Default::default()
-            })
-            .into()
+        container(scrollable(col).width(72).height(Length::Fill).direction(thin_scroll())).style(|_| bg(surface(BG_RAIL))).into()
     }
 
     fn view_channels<'a>(&'a self, store: &'a Store) -> Element<'a, Message> {
@@ -2052,16 +2143,10 @@ impl App {
             Some(g) => (g.name.clone(), &g.channels),
             None => ("Direct Messages".into(), &store.dms),
         };
-        let mut col = column![].spacing(1).padding([8, 8]);
         if self.guild.is_none() {
-            col = col.push(self.quests_entry());
-            col = col.push(container(text("DIRECT MESSAGES").size(11).font(BOLD).color(FAINT)).padding(Padding {
-                top: 12.0,
-                right: 4.0,
-                bottom: 4.0,
-                left: 4.0,
-            }));
+            return self.side_column(store, self.dm_search(), self.dm_list(store));
         }
+        let mut col = column![].spacing(1).padding([8, 8]);
         for id in ids {
             let Some(c) = store.channels.get(id) else {
                 continue;
@@ -2164,12 +2249,26 @@ impl App {
                 }
             }
         }
+        let top =
+            container(text(title).size(16).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None))
+                .padding([16, 16])
+                .height(56)
+                .width(Length::Fill);
+        self.side_column(store, top.into(), col)
+    }
+
+    /// The side list's frame: its top (server name or DM search), the list,
+    /// then the call panel and the account panel pinned to the bottom.
+    fn side_column<'a>(
+        &'a self,
+        store: &'a Store,
+        top: Element<'a, Message>,
+        list: iced::widget::Column<'a, Message>,
+    ) -> Element<'a, Message> {
         let mut side = column![
-            container(text(title).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None))
-                .padding([14, 16])
-                .width(Length::Fill),
-            container(Space::new().height(1)).width(Length::Fill).style(|_| bg(Color::from_rgba8(0, 0, 0, 0.35))),
-            scrollable(col).height(Length::Fill).direction(thin_scroll()),
+            top,
+            container(Space::new().height(1)).width(Length::Fill).style(|_| bg(LINE)),
+            scrollable(list).height(Length::Fill).direction(thin_scroll()),
         ];
         if let Some(panel) = self.voice_panel(store) {
             side = side.push(panel);
@@ -2178,7 +2277,7 @@ impl App {
             side = side.push(container(menu).padding([0, 8]));
         }
         side = side.push(self.user_panel(store));
-        container(side).width(240).height(Length::Fill).style(|_| bg(surface(BG_SIDE))).into()
+        container(side).width(250).height(Length::Fill).style(|_| bg(surface(BG_SIDE))).into()
     }
 
     /// Someone's screen share, filling the main area.
@@ -2260,69 +2359,7 @@ impl App {
         let ch = store.channels.get(&cid);
         let name = ch.map(|c| c.name.clone()).unwrap_or_default();
         let guild = ch.and_then(|c| c.guild);
-        let mut head = row![
-            text(if guild.is_some() { "#" } else { "@" }).size(18).color(FAINT),
-            text(name.clone()).size(16).font(BOLD).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        if guild.is_none() {
-            let in_call = self.voice.as_ref().is_some_and(|v| v.channel == cid);
-            head = head.push(Space::new().width(Length::Fill));
-            // Who's in this DM's call right now.
-            for (user, _) in store.voice_members(cid) {
-                let n = store.users.get(&user).map(|n| n.to_string()).unwrap_or_default();
-                let talking = in_call && self.speaking.contains(&user);
-                head =
-                    head.push(container(self.face(user, store.avatars.get(&user).map(|a| &**a), &n, 24.0)).center(28).style(move |_| {
-                        container::Style {
-                            border: Border { color: if talking { GREEN } else { Color::TRANSPARENT }, width: 2.0, radius: 14.0.into() },
-                            ..Default::default()
-                        }
-                    }));
-            }
-            head = head.push(if in_call {
-                button(
-                    row![
-                        image(crate::icons::get(crate::icons::Icon::Phone, crate::icons::Tint::Light)).width(18).height(18),
-                        text("Leave").size(13)
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
-                .style(|_, s| call_style(RED, s))
-                .on_press(Message::LeaveVoice)
-            } else if store.voice_members(cid).is_empty() {
-                button(
-                    row![
-                        image(crate::icons::get(crate::icons::Icon::Phone, crate::icons::Tint::Light)).width(18).height(18),
-                        text("Call").size(13)
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
-                .style(|_, s| call_style(GREEN, s))
-                .on_press(Message::StartCall(cid))
-            } else {
-                button(
-                    row![
-                        image(crate::icons::get(crate::icons::Icon::Phone, crate::icons::Tint::Light)).width(18).height(18),
-                        text("Join call").size(13)
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
-                .style(|_, s| call_style(GREEN, s))
-                .on_press(Message::JoinVoice(cid))
-            });
-        }
-        let header = container(head)
-            .padding([14, 16])
-            .width(Length::Fill)
-            .style(|_| container::Style { border: Border { color: BG_RAIL, width: 0.0, radius: 0.0.into() }, ..bg(BG) });
+        let header = self.chat_header(store, cid);
 
         let mut col = column![].spacing(0).padding([8, 0]);
         if self.loading.contains(&cid) {
@@ -2337,12 +2374,27 @@ impl App {
         if let Some(e) = self.errors.get(&cid) {
             col = col.push(container(text(format!("Couldn't load messages: {e}")).color(RED)).padding(16));
         }
+        if self.no_more.contains(&cid) {
+            col = col.push(self.chat_beginning(store, cid));
+        }
         if let Some(list) = store.messages.get(&cid) {
+            let new_after = self.home.unread_from.filter(|(c, _)| *c == cid).map(|(_, last)| last);
             let mut prev: Option<&Msg> = None;
             for m in list {
-                let grouped = prev.is_some_and(|p| {
-                    p.author_id == m.author_id && m.reply.is_none() && p.time.get(..13) == m.time.get(..13) && p.kind == 0
-                });
+                let day = model::local_day(m.id);
+                let new_day = prev.is_none_or(|p| model::local_day(p.id) != day);
+                if new_day && let Some(d) = day {
+                    col = col.push(day_line(&model::day_label(d)));
+                }
+                let first_new = new_after.is_some_and(|last| m.id > last && prev.is_none_or(|p| p.id <= last));
+                if first_new && m.author_id != store.me {
+                    col = col.push(new_line());
+                }
+                let grouped = !new_day
+                    && !first_new
+                    && prev.is_some_and(|p| {
+                        p.author_id == m.author_id && m.reply.is_none() && p.time.get(..13) == m.time.get(..13) && p.kind == 0
+                    });
                 col = col.push(self.view_message(store, m, guild, grouped));
                 prev = Some(m);
             }
@@ -2375,6 +2427,16 @@ impl App {
         if len > MAX_MESSAGE - 200 {
             composer =
                 composer.push(text(format!("{}", MAX_MESSAGE as i64 - len as i64)).color(if len > MAX_MESSAGE { RED } else { MUTED }));
+        }
+        {
+            use crate::icons::{Icon, Tint};
+            let emoji_on = self.home.emoji_open;
+            composer = composer
+                .push(ui::with_tip(
+                    icon_button(Icon::Smile, if emoji_on { Tint::Light } else { Tint::Muted }, false, Message::Home(HomeMsg::ToggleEmoji)),
+                    "Emoji",
+                ))
+                .push(ui::with_tip(icon_button(Icon::Send, Tint::Muted, false, Message::Send), "Send"));
         }
         let mut bottom = column![].spacing(8);
         if let Some(p) = &self.pasted {
@@ -2430,12 +2492,56 @@ impl App {
         if let Some(r) = self.reply_bar() {
             bottom = bottom.push(r);
         }
+        if let Some(picker) = self.emoji_picker() {
+            bottom = bottom.push(container(picker).align_right(Length::Fill));
+        }
         bottom = bottom.push(column![composer, self.under_composer(cid)]);
-        container(column![header, messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 4.0, left: 16.0 })])
+        let chat = column![messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 4.0, left: 16.0 })];
+        // Pinned messages float over the top right of the chat.
+        let chat: Element<'a, Message> = match self.pins_popup(store, cid) {
+            Some(p) => iced::widget::Stack::new().push(chat).push(container(p).align_right(Length::Fill).padding([8, 16])).into(),
+            None => chat.into(),
+        };
+        let mut body = row![container(chat).width(Length::Fill).height(Length::Fill).style(|_| bg(surface(BG)))];
+        if let Some(panel) = self.side_panel(store, cid) {
+            body = body.push(panel);
+        }
+        column![header, container(Space::new().height(1)).width(Length::Fill).style(|_| bg(LINE)), body]
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| bg(surface(BG)))
             .into()
+    }
+
+    /// "This is the beginning…", over the oldest message once there's
+    /// nothing older to load.
+    fn chat_beginning<'a>(&'a self, store: &'a Store, cid: u64) -> Element<'a, Message> {
+        let Some(c) = store.channels.get(&cid) else { return Space::new().into() };
+        let (big, title, line): (Element<'a, Message>, String, String) = match c.kind {
+            1 => (
+                match c.dm_user {
+                    Some(u) => self.dressed_face(store, u, store.avatars.get(&u).map(|a| &**a), &c.name, 80.0),
+                    None => face_placeholder(c.id, &c.name, 80.0),
+                },
+                c.name.clone(),
+                format!("This is the beginning of your direct message history with {}.", c.name),
+            ),
+            3 => (face_placeholder(c.id, &c.name, 80.0), c.name.clone(), format!("Welcome to the beginning of the {} group.", c.name)),
+            _ => (
+                container(text("#").size(44).color(Color::WHITE)).center(68).style(|_| rounded(BG_INPUT, 34.0)).into(),
+                format!("Welcome to #{}!", c.name),
+                format!("This is the start of the #{} channel.", c.name),
+            ),
+        };
+        container(
+            column![
+                big,
+                text(title).size(28).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced),
+                text(line).size(15).color(MUTED).shaping(text::Shaping::Advanced),
+            ]
+            .spacing(8),
+        )
+        .padding(Padding { top: 24.0, right: 16.0, bottom: 12.0, left: 16.0 })
+        .into()
     }
 
     fn view_message<'a>(&'a self, store: &'a Store, m: &'a Msg, guild: Option<u64>, grouped: bool) -> Element<'a, Message> {
@@ -2576,8 +2682,9 @@ fn hot(s: button::Status) -> bool {
     matches!(s, button::Status::Hovered | button::Status::Pressed)
 }
 
+/// The composer has no focus edge: like Discord's, it is always the place you type.
 fn input_style(_: &Theme, status: text_input::Status) -> text_input::Style {
-    field_style(status, BG_INPUT, ACCENT, 8.0)
+    field_style(status, BG_INPUT, BG_INPUT, 8.0)
 }
 
 /// The sign-in fields follow Discord's login page: darker, squarer, blue when focused.
@@ -2612,8 +2719,10 @@ fn item_style(selected: bool, s: button::Status) -> button::Style {
 
 /// Stand-in for the rusdcord logo, which is still being designed; the one
 /// place to swap for the picture later. `side` is the square's size in pixels.
+/// The rusdcord mark, painted at twice its size so it stays sharp on HiDPI.
 fn logo<'a>(side: f32) -> Element<'a, Message> {
-    container(text("rd").size(side * 0.4).font(BOLD).color(Color::WHITE)).center(side).style(move |_| rounded(ACCENT, side * 0.3)).into()
+    let px = (side * 2.0) as u32;
+    image(image::Handle::from_rgba(px, px, crate::logo::rgba(px))).width(side).height(side).into()
 }
 
 fn primary_style(s: button::Status) -> button::Style {
@@ -2628,6 +2737,25 @@ fn primary_style(s: button::Status) -> button::Style {
 
 fn thin_scroll() -> scrollable::Direction {
     scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(6).scroller_width(6).margin(1))
+}
+
+/// The thin rule with the date on it between days in a chat.
+fn day_line<'a>(label: &str) -> Element<'a, Message> {
+    let rule = || container(Space::new().height(1)).width(Length::Fill).style(|_| bg(LINE));
+    container(row![rule(), text(label.to_owned()).size(12).font(BOLD).color(FAINT), rule()].spacing(8).align_y(Alignment::Center))
+        .padding([12, 16])
+        .into()
+}
+
+/// The red line over the first message that arrived since we last read here.
+fn new_line<'a>() -> Element<'a, Message> {
+    let rule = || container(Space::new().height(1)).width(Length::Fill).style(|_| bg(NEW));
+    container(
+        row![rule(), container(text("NEW").size(10).font(BOLD).color(Color::WHITE)).padding([1, 5]).style(|_| rounded(NEW, 4.0))]
+            .align_y(Alignment::Center),
+    )
+    .padding(Padding { top: 6.0, right: 16.0, bottom: 6.0, left: 16.0 })
+    .into()
 }
 
 fn badge<'a>(n: u32) -> Element<'a, Message> {
@@ -2756,7 +2884,7 @@ impl App {
         if let Some(v) = &self.voice {
             let (state, color) = match v.connected {
                 Some(_) => ("Voice connected", GREEN),
-                None => ("Connecting…", Color::from_rgb8(0xf0, 0xb2, 0x32)),
+                None => ("Connecting…", IDLE),
             };
             let place = match store.channels.get(&v.channel) {
                 Some(c) => match c.guild.and_then(|g| store.guilds.iter().find(|x| x.id == g)) {
@@ -2776,7 +2904,7 @@ impl App {
                 None => {}
             }
             if let Some(p) = &v.problem {
-                info = info.push(text(p.clone()).size(11).color(Color::from_rgb8(0xf0, 0xb2, 0x32)));
+                info = info.push(text(p.clone()).size(11).color(IDLE));
             }
             if let Some(sh) = &self.sharing {
                 let detail = match (sh.connected, sh.size) {
@@ -2788,7 +2916,7 @@ impl App {
                 };
                 info = info.push(row![live_pill(), text(detail).size(11).color(Color::WHITE)].spacing(6).align_y(Alignment::Center));
                 if let Some(p) = &sh.problem {
-                    info = info.push(text(p.clone()).size(11).color(Color::from_rgb8(0xf0, 0xb2, 0x32)));
+                    info = info.push(text(p.clone()).size(11).color(IDLE));
                 }
             } else if self.picking {
                 info = info.push(text("Choose a screen or window to share…").size(11).color(MUTED));

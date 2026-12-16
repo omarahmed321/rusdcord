@@ -239,6 +239,8 @@ pub struct ChannelRaw {
     pub recipients: Vec<UserRaw>,
     #[serde(default, deserialize_with = "snowflakes")]
     pub recipient_ids: Vec<u64>,
+    #[serde(default)]
+    pub topic: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -429,6 +431,113 @@ pub struct ReadyRaw {
     pub merged_members: Vec<Vec<MemberRaw>>,
     #[serde(default)]
     pub user_settings: Option<UserSettingsRaw>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub relationships: Vec<RelationshipRaw>,
+}
+
+/// A friend, a block or a pending request, as READY and RELATIONSHIP_ADD send it.
+#[derive(Deserialize, Default)]
+pub struct RelationshipRaw {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+    /// Sent instead of `user` when READY dedupes user objects.
+    #[serde(default)]
+    pub user: Option<UserRaw>,
+}
+
+/// How things stand between us and someone: Discord's relationship types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relation {
+    Friend,
+    Blocked,
+    /// They asked to be friends.
+    Incoming,
+    /// We asked them.
+    Outgoing,
+}
+
+impl Relation {
+    pub fn from_kind(kind: u8) -> Option<Self> {
+        Some(match kind {
+            1 => Relation::Friend,
+            2 => Relation::Blocked,
+            3 => Relation::Incoming,
+            4 => Relation::Outgoing,
+            _ => return None,
+        })
+    }
+}
+
+/// Someone's online status and what they're up to.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Presence {
+    /// "online", "idle", "dnd" or "offline". Static so a few thousand
+    /// presences cost no string allocations.
+    pub status: &'static str,
+    /// One line for under their name: their custom status, or the game,
+    /// music or stream they're on.
+    pub activity: Option<Arc<str>>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct PresenceRaw {
+    #[serde(default, deserialize_with = "opt_snowflake")]
+    pub user_id: Option<u64>,
+    #[serde(default)]
+    pub user: Option<IdOnlyUser>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub activities: Vec<ActivityRaw>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct IdOnlyUser {
+    #[serde(deserialize_with = "snowflake")]
+    pub id: u64,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ActivityRaw {
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub details: Option<String>,
+}
+
+impl PresenceRaw {
+    pub fn user(&self) -> Option<u64> {
+        self.user_id.or(self.user.as_ref().map(|u| u.id))
+    }
+
+    pub fn into_presence(self) -> Presence {
+        let status = match self.status.as_str() {
+            "online" => "online",
+            "idle" => "idle",
+            "dnd" => "dnd",
+            _ => "offline",
+        };
+        // A custom status wins, as in Discord's lists; otherwise the first
+        // activity, worded the way Discord words it.
+        let custom = self.activities.iter().find(|a| a.kind == 4).and_then(|a| a.state.clone()).filter(|s| !s.is_empty());
+        let activity = custom.or_else(|| {
+            let a = self.activities.iter().find(|a| a.kind != 4)?;
+            Some(match a.kind {
+                1 => format!("Streaming {}", a.details.as_deref().unwrap_or(&a.name)),
+                2 => format!("Listening to {}", a.name),
+                3 => format!("Watching {}", a.name),
+                5 => format!("Competing in {}", a.name),
+                _ => format!("Playing {}", a.name),
+            })
+        });
+        Presence { status, activity: activity.map(Arc::from) }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -700,6 +809,19 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
 }
 
+/// The local day something was created, read from its snowflake id (the top
+/// bits are milliseconds since Discord's epoch, the start of 2015).
+pub fn local_day(id: u64) -> Option<chrono::NaiveDate> {
+    use chrono::{Local, TimeZone};
+    let ms = (id >> 22) as i64 + 1_420_070_400_000;
+    Local.timestamp_millis_opt(ms).single().map(|t| t.date_naive())
+}
+
+/// "16 December 2026", for the line between days in a chat.
+pub fn day_label(day: chrono::NaiveDate) -> String {
+    day.format("%-d %B %Y").to_string()
+}
+
 pub fn local_time(ts: &str) -> String {
     use chrono::{DateTime, Local};
     match DateTime::parse_from_rfc3339(ts) {
@@ -799,6 +921,10 @@ pub struct Channel {
     pub muted: bool,
     /// The other person in a one-to-one DM, for their picture.
     pub dm_user: Option<u64>,
+    /// Everyone else in a DM or group DM, for the member list.
+    pub recipients: Vec<u64>,
+    /// A server channel's topic, shown in the header.
+    pub topic: Option<Box<str>>,
 }
 
 impl Channel {
@@ -861,6 +987,9 @@ pub struct Store {
     pub session_id: String,
     /// (guild id, or 0 for DM calls; user) to where they are in voice.
     pub voice: HashMap<(u64, u64), VoiceState>,
+    pub relations: HashMap<u64, Relation>,
+    /// Statuses we've been told about; anyone missing is offline.
+    pub presence: HashMap<u64, Presence>,
 }
 
 /// A Discord Quest: play or watch something to earn a reward.
@@ -983,6 +1112,9 @@ impl Store {
         for u in &r.users {
             s.learn_user(u);
         }
+        for rel in r.relationships {
+            s.set_relation(rel);
+        }
         for gs in r.user_guild_settings.into_vec() {
             match gs.guild_id {
                 Some(g) if gs.muted => {
@@ -1063,6 +1195,8 @@ impl Store {
                     visible,
                     muted: self.muted_channels.contains(&c.id),
                     dm_user: None,
+                    recipients: Vec::new(),
+                    topic: c.topic.filter(|t| !t.is_empty()).map(Box::from),
                 },
             );
         }
@@ -1113,6 +1247,8 @@ impl Store {
             }
             if names.is_empty() { "Unknown".into() } else { names.join(", ") }
         };
+        let mut recipients: Vec<u64> = c.recipients.iter().map(|u| u.id).collect();
+        recipients.extend(c.recipient_ids.iter().filter(|id| !recipients.contains(id)).collect::<Vec<_>>());
         if !self.dms.contains(&c.id) {
             self.dms.push(c.id);
         }
@@ -1129,6 +1265,8 @@ impl Store {
                 visible: true,
                 muted: self.muted_channels.contains(&c.id),
                 dm_user,
+                recipients,
+                topic: None,
             },
         );
     }
@@ -1174,6 +1312,8 @@ impl Store {
                         visible,
                         muted: self.muted_channels.contains(&c.id),
                         dm_user: None,
+                        recipients: Vec::new(),
+                        topic: c.topic.filter(|t| !t.is_empty()).map(Box::from),
                     },
                 );
                 self.sort_guild(gid);
@@ -1288,6 +1428,38 @@ impl Store {
                 self.messages.remove(&old);
             }
         }
+    }
+
+    /// Records a friend, block or request; type 0 (or unknown) forgets it.
+    pub fn set_relation(&mut self, rel: RelationshipRaw) {
+        if let Some(u) = &rel.user {
+            self.learn_user(u);
+        }
+        match Relation::from_kind(rel.kind) {
+            Some(r) => self.relations.insert(rel.id, r),
+            None => self.relations.remove(&rel.id),
+        };
+    }
+
+    pub fn status(&self, user: u64) -> &'static str {
+        // Discord never sends our own presence back, so ours comes from the
+        // status we picked. Invisible shows as offline, as others see it.
+        if user == self.me {
+            return match self.my_status.as_deref() {
+                Some("idle") => "idle",
+                Some("dnd") => "dnd",
+                Some("invisible") => "offline",
+                _ => "online",
+            };
+        }
+        self.presence.get(&user).map_or("offline", |p| p.status)
+    }
+
+    /// Friends, then requests, by name: what the Friends page lists.
+    pub fn people(&self, want: impl Fn(Relation) -> bool) -> Vec<u64> {
+        let mut v: Vec<u64> = self.relations.iter().filter(|(_, r)| want(**r)).map(|(id, _)| *id).collect();
+        v.sort_by_cached_key(|id| self.name(*id).to_lowercase());
+        v
     }
 
     /// Remembers who someone is: name, picture and what they wear.
