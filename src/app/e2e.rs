@@ -327,6 +327,15 @@ fn whole_app_against_fake_discord() {
     h.until("edit saved", |h| !h.logged("rest_edit").is_empty());
     assert_eq!(h.logged("rest_edit")[0]["body"]["content"], "hello **there** again");
     h.until("edit shown", |h| h.mine("hello **there** again").is_some_and(|m| m.edited));
+    // Up arrow in the empty box edits our last message; with words in the
+    // box it leaves them alone.
+    h.send(Message::Composer("draft".into()));
+    h.send(Message::EditLast);
+    assert!(h.app.chat.editing.is_none());
+    h.send(Message::Composer(String::new()));
+    h.send(Message::EditLast);
+    assert_eq!(h.app.chat.editing.as_ref().map(|e| e.0), Some(id));
+    h.send(Message::Chat(ChatMsg::CancelEdit));
 
     // React from the picker; the gateway's echo doesn't count it twice.
     h.hover(id);

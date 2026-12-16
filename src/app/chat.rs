@@ -34,7 +34,7 @@ pub struct Chat {
     hover: Option<u64>,
     /// The message the next one answers, with its author's name for the bar.
     pub(super) replying: Option<(u64, Arc<str>)>,
-    editing: Option<(u64, String)>,
+    pub(super) editing: Option<(u64, String)>,
     confirm_delete: Option<u64>,
     picker: Option<u64>,
     /// Spoilers clicked open: (message, spoiler number).
@@ -410,6 +410,9 @@ impl App {
                     Seg::Mention(t) if rtl => styled(span(t).color(MENTION_FG), style | markdown::BOLD, rtl),
                     Seg::Mention(t) => styled(span(t).color(MENTION_FG).background(MENTION_BG), style, rtl),
                     Seg::Link(u) => styled(span(u.clone()).color(LINK).underline(!rtl), style, rtl).link(Tap::Url(u)),
+                    // Discord sets timestamps on a faint grey patch.
+                    Seg::Time(t) if rtl => styled(span(t).color(color), style, rtl),
+                    Seg::Time(t) => styled(span(t).color(color).background(Color::from_rgba8(0xff, 0xff, 0xff, 0.06)), style, rtl),
                 });
             }
         }

@@ -1832,7 +1832,7 @@ impl Store {
         self.resolve_mentions(&crate::markdown::plain(&m.content), guild)
             .into_iter()
             .map(|s| match s {
-                Seg::Text(t) | Seg::Mention(t) | Seg::Link(t) => t,
+                Seg::Text(t) | Seg::Mention(t) | Seg::Link(t) | Seg::Time(t) => t,
             })
             .collect()
     }
@@ -2177,6 +2177,43 @@ pub enum Seg {
     Text(String),
     Mention(String),
     Link(String),
+    /// A `<t:unix:style>` timestamp, already written in local time.
+    Time(String),
+}
+
+/// Writes the inside of a `<t:…>` tag ("1700000000" or "1700000000:R") the
+/// way Discord does for each style letter, in the reader's own time zone.
+/// `now` is passed in so relative times can be tested.
+pub fn stamp<Tz: chrono::TimeZone>(inner: &str, now: chrono::DateTime<Tz>) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let (secs, style) = inner.split_once(':').unwrap_or((inner, "f"));
+    let at = chrono::DateTime::from_timestamp(secs.parse().ok()?, 0)?.with_timezone(&now.timezone());
+    Some(match style {
+        "t" => at.format("%H:%M").to_string(),
+        "T" => at.format("%H:%M:%S").to_string(),
+        "d" => at.format("%d/%m/%Y").to_string(),
+        "D" => at.format("%-d %B %Y").to_string(),
+        "F" => at.format("%A, %-d %B %Y %H:%M").to_string(),
+        "R" => relative(at.signed_duration_since(&now).num_seconds()),
+        _ => at.format("%-d %B %Y %H:%M").to_string(),
+    })
+}
+
+/// "in 3 days", "5 minutes ago": the largest whole unit, as Discord words it.
+fn relative(secs: i64) -> String {
+    let n = secs.unsigned_abs();
+    let (count, unit) = match n {
+        0..60 => (n, "second"),
+        60..3600 => (n / 60, "minute"),
+        3600..86_400 => (n / 3600, "hour"),
+        86_400..2_592_000 => (n / 86_400, "day"),
+        2_592_000..31_536_000 => (n / 2_592_000, "month"),
+        _ => (n / 31_536_000, "year"),
+    };
+    let words = if count == 1 { format!("{} {unit}", if unit == "hour" { "an" } else { "a" }) } else { format!("{count} {unit}s") };
+    if secs < 0 { format!("{words} ago") } else { format!("in {words}") }
 }
 
 /// Splits message text into plain text, mentions (`<@id>`, `<@!id>`, `<@&id>`,
@@ -2198,6 +2235,8 @@ pub fn segment(text: &str, name: impl Fn(char, u64) -> String) -> Vec<Seg> {
                 id.parse().ok().map(|id| Seg::Mention(name('#', id)))
             } else if let Some(e) = inner.strip_prefix(':').or_else(|| inner.strip_prefix("a:")) {
                 e.split(':').next().map(|n| Seg::Text(format!(":{n}:")))
+            } else if let Some(t) = inner.strip_prefix("t:") {
+                stamp(t, chrono::Local::now()).map(Seg::Time)
             } else if inner.starts_with("http://") || inner.starts_with("https://") {
                 Some(Seg::Link(inner.to_owned()))
             } else {
@@ -2305,6 +2344,20 @@ mod tests {
         assert!(c.visible && s.is_unread(c));
         assert_eq!(s.mentions(10), 2);
         assert_eq!(s.channels[&20].name, "Bob");
+    }
+
+    #[test]
+    fn timestamps() {
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        assert_eq!(stamp("1700000000:t", now).as_deref(), Some("22:13"));
+        assert_eq!(stamp("1700000000", now).as_deref(), Some("14 November 2023 22:13"));
+        assert_eq!(stamp("1700000000:F", now).as_deref(), Some("Tuesday, 14 November 2023 22:13"));
+        assert_eq!(stamp("1700007200:R", now).as_deref(), Some("in 2 hours"));
+        assert_eq!(stamp("1699999940:R", now).as_deref(), Some("a minute ago"));
+        assert_eq!(stamp("1699654400:R", now).as_deref(), Some("4 days ago"));
+        assert_eq!(stamp("soon", now), None);
+        let s = segment("ends <t:1700000000:d>!", |_, _| String::new());
+        assert!(matches!(&s[1], Seg::Time(_)));
     }
 
     #[test]

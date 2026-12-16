@@ -348,6 +348,8 @@ pub enum Message {
     Logout,
     Done,
     JoinVoice(u64),
+    /// Up arrow in an empty message box: edit our last message, as in Discord.
+    EditLast,
     /// Open a thread seen under a message: (thread, parent channel, name).
     OpenThread(u64, u64, String),
     /// Start a call in a DM: join it, then ring the others.
@@ -424,6 +426,11 @@ fn listen(ev: iced::Event) -> Option<Message> {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
             ..
         }) => Some(Message::Ui(UiMsg::Escape)),
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp),
+            modifiers,
+            ..
+        }) if modifiers.is_empty() => Some(Message::EditLast),
         iced::Event::Window(iced::window::Event::Focused) => Some(Message::Focus(true)),
         iced::Event::Window(iced::window::Event::Unfocused) => {
             // A key held when the window lost focus never sends its release here.
@@ -1070,6 +1077,20 @@ impl App {
             Message::Switch(m) => return self.update_switcher(m),
             Message::Menu(m) => return self.update_menu(m),
             Message::Gifs(m) => return self.update_gifs(m),
+            Message::EditLast => {
+                // Only from an empty box with nothing else open, so arrows
+                // still move through text, menus and the switcher.
+                let busy = !self.composer.is_empty() || self.chat.editing.is_some() || self.switcher.is_some() || self.menu.is_some();
+                let (Some(store), Some(channel)) = (&self.store, self.channel) else {
+                    return Task::none();
+                };
+                let last = store.messages.get(&channel).and_then(|l| {
+                    l.iter().rev().find(|m| m.author_id == store.me && m.id != 0 && m.pending.is_none() && matches!(m.kind, 0 | 19))
+                });
+                if let (false, Some(m)) = (busy, last) {
+                    return self.update(Message::Chat(ChatMsg::Edit(m.id)));
+                }
+            }
             Message::OpenThread(thread, parent, name) => {
                 if let Some(store) = &mut self.store {
                     store.ensure_thread(thread, parent, &name);
