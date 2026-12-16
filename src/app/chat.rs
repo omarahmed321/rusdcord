@@ -34,6 +34,8 @@ pub struct Chat {
     hover: Option<u64>,
     /// The message the next one answers, with its author's name for the bar.
     pub(super) replying: Option<(u64, Arc<str>)>,
+    /// Whether the reply being written pings its author; on for each new reply.
+    reply_ping: bool,
     pub(super) editing: Option<(u64, String)>,
     confirm_delete: Option<u64>,
     picker: Option<u64>,
@@ -60,6 +62,8 @@ pub enum ChatMsg {
     Hover(u64, u64, bool),
     Reply(u64),
     CancelReply,
+    /// Turn pinging the replied-to author on or off.
+    ReplyPing,
     Edit(u64),
     EditText(String),
     SaveEdit,
@@ -115,10 +119,11 @@ impl Chat {
         self.revealed.retain(|(id, _)| *id != message);
     }
 
-    /// The message our next one answers; taken when it's sent.
-    pub fn take_reply(&mut self) -> Option<u64> {
+    /// The message our next one answers, and whether to ping its author;
+    /// taken when it's sent.
+    pub fn take_reply(&mut self) -> (Option<u64>, bool) {
         self.typing_sent = None;
-        self.replying.take().map(|(id, _)| id)
+        (self.replying.take().map(|(id, _)| id), self.reply_ping)
     }
 }
 
@@ -146,9 +151,11 @@ impl App {
                     return Task::none();
                 };
                 self.chat.replying = Some((id, m.author.clone()));
+                self.chat.reply_ping = true;
                 return operation::focus(self.input.clone());
             }
             ChatMsg::CancelReply => self.chat.replying = None,
+            ChatMsg::ReplyPing => self.chat.reply_ping = !self.chat.reply_ping,
             ChatMsg::Edit(id) => {
                 let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else {
                     return Task::none();
@@ -648,6 +655,14 @@ impl App {
                     text("Replying to ").size(13).color(MUTED),
                     text(name.to_string()).size(13).font(BOLD).color(TEXT).shaping(text::Shaping::Advanced),
                     Space::new().width(Length::Fill),
+                    button(text(if self.chat.reply_ping { "@ ON" } else { "@ OFF" }).size(13).font(BOLD).color(if self.chat.reply_ping {
+                        LINK
+                    } else {
+                        MUTED
+                    }))
+                    .padding([0, 8])
+                    .style(|_, s| item_style(false, s))
+                    .on_press(Message::Chat(ChatMsg::ReplyPing)),
                     button(text("✕").size(13).color(MUTED))
                         .padding([0, 6])
                         .style(|_, s| item_style(false, s))

@@ -393,6 +393,16 @@ fn whole_app_against_fake_discord() {
     let posted = h.logged("rest").into_iter().find(|e| e["body"]["content"] == "a reply").unwrap();
     assert_eq!(posted["body"]["message_reference"]["message_id"], id.to_string());
     assert!(h.app.chat.replying.is_none(), "the reply bar closed after sending");
+    assert!(posted["body"]["allowed_mentions"].is_null(), "a reply pings its author by default");
+    // "@ ON" turns the ping off for this reply only.
+    h.hover(id);
+    h.click_id("tool-reply");
+    h.click("@ ON");
+    assert!(h.shows("@ OFF"));
+    h.say("quiet reply");
+    h.until("quiet reply sent", |h| h.logged("rest").iter().any(|e| e["body"]["content"] == "quiet reply"));
+    let quiet = h.logged("rest").into_iter().find(|e| e["body"]["content"] == "quiet reply").unwrap();
+    assert_eq!(quiet["body"]["allowed_mentions"]["replied_user"], false);
 
     // Delete the reply, after confirming.
     let reply = h.mine("a reply").unwrap().id;

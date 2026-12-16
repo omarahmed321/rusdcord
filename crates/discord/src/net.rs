@@ -174,6 +174,8 @@ pub struct Outgoing {
     /// With this the one file goes out as a voice message.
     pub voice: Option<VoiceNote>,
     pub reply: Option<u64>,
+    /// With a reply: whether its author gets pinged (Discord's "@ ON").
+    pub ping: bool,
 }
 
 /// Sends a message. With files it's multipart with payload_json, the way
@@ -198,6 +200,10 @@ pub async fn send(token: String, out: Outgoing) -> Result<(), String> {
     if let Some(id) = out.reply {
         // Like Discord, a reply mentions its author; the author's client decides whether to ping.
         payload["message_reference"] = json!({ "message_id": id.to_string(), "channel_id": out.channel.to_string() });
+        if !out.ping {
+            // Everything else in the text still mentions as usual.
+            payload["allowed_mentions"] = json!({ "parse": ["users", "roles", "everyone"], "replied_user": false });
+        }
     }
     let req = api(reqwest::Method::POST, &format!("/channels/{}/messages", out.channel), &token);
     let req = if out.files.is_empty() {

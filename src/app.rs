@@ -1797,7 +1797,7 @@ impl App {
     /// ends here, so replies and the dimmed preview work the same for all.
     fn send_out(&mut self, mut out: net::Outgoing, voice: Option<(f32, std::sync::Arc<[f32]>)>) -> Task<Message> {
         out.nonce = self.next_nonce();
-        out.reply = self.chat.take_reply();
+        (out.reply, out.ping) = self.chat.take_reply();
         let attachments = out
             .files
             .iter()
