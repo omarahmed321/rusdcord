@@ -39,6 +39,16 @@ pub fn request_members(guild: u64, users: &[u64]) {
     }
 }
 
+/// Subscribes to a server channel's member list (op 37), the way Discord's
+/// client does when the channel is opened: the first 100 rows, headings
+/// included, then GUILD_MEMBER_LIST_UPDATE as people come and go. Bots and
+/// the old op 8 can't list a whole server; this is the only way a user
+/// account sees who is in it.
+pub fn subscribe_member_list(guild: u64, channel: u64) {
+    let sub = json!({"typing": true, "activities": true, "threads": true, "channels": {channel.to_string(): [[0, 99]]}});
+    command(json!({"op": 37, "d": {"subscriptions": {guild.to_string(): sub}}}));
+}
+
 /// Our status: "online", "idle", "dnd" or "invisible". Sent in identify too,
 /// so it holds across reconnects.
 static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -163,6 +173,8 @@ pub enum Event {
     Members(Shared<(u64, Vec<crate::model::MemberRaw>)>),
     /// Statuses in bulk (READY_SUPPLEMENTAL) or one at a time (PRESENCE_UPDATE).
     Presences(Vec<(u64, crate::model::Presence)>),
+    /// Rows of the subscribed member list changed.
+    MemberList(Shared<crate::model::MemberListRaw>),
     /// A friend added or removed, or a request sent or received.
     Relationship(Shared<crate::model::RelationshipRaw>),
     VoiceState(Box<VoiceStateRaw>),
@@ -215,6 +227,7 @@ impl std::fmt::Debug for Event {
             Event::Members(_) => f.write_str("Members"),
             Event::Presences(p) => write!(f, "Presences({})", p.len()),
             Event::Relationship(_) => f.write_str("Relationship"),
+            Event::MemberList(_) => f.write_str("MemberList"),
             Event::VoiceState(v) => write!(f, "VoiceState({}: {:?})", v.user_id, v.channel_id),
             Event::VoiceServer { server, .. } => write!(f, "VoiceServer({server})"),
             Event::StreamCreate { key, .. } => write!(f, "StreamCreate({key})"),
@@ -647,6 +660,7 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
             let p: crate::model::PresenceRaw = serde_json::from_str(d).ok()?;
             Event::Presences(vec![(p.user()?, p.into_presence())])
         }
+        "GUILD_MEMBER_LIST_UPDATE" => Event::MemberList(wrap(serde_json::from_str(d).ok()?)),
         "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => Event::Relationship(wrap(serde_json::from_str(d).ok()?)),
         "RELATIONSHIP_REMOVE" => {
             // Only the id matters: type 0 makes the store forget them.

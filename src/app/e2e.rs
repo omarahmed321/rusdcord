@@ -246,6 +246,12 @@ fn whole_app_against_fake_discord() {
     assert!(h.shows("fn main() {}"), "code block");
     assert!(h.shows("2"), "reaction count");
 
+    // The member list streams in, grouped under the hoisted role first.
+    h.until("member list", |h| h.store().member_list.get(&SERVER).is_some_and(|l| l.len() == 7));
+    assert!(h.shows("MODS — 1"), "role heading");
+    assert!(h.shows("OFFLINE — 1"), "offline heading");
+    assert_eq!(h.store().status(4), "idle", "presence learned from the list");
+
     // Someone types: the line under the box says so, then it expires.
     h.control("/control/dispatch", r#"{"t":"TYPING_START","d":{"channel_id":"112","user_id":"4","timestamp":1}}"#);
     h.until("typing note", |h| h.app.chat.ticking());
@@ -366,7 +372,8 @@ fn whole_app_against_fake_discord() {
     h.click("Add Friend");
     h.send(Message::Home(HomeMsg::AddName("@Sara".into())));
     h.click("Send Friend Request");
-    h.until("request sent", |h| h.logged("rest_relationship").iter().any(|e| e["body"]["username"] == "sara"));
+    h.until("request sent", |h| h.app.home.add_result.is_some());
+    assert!(h.logged("rest_relationship").iter().any(|e| e["body"]["username"] == "sara"));
     assert!(h.shows("Success! Your friend request to sara was sent."));
 
     // Someone rings us: the call screen comes up over everything, and

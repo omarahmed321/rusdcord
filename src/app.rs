@@ -715,16 +715,15 @@ impl App {
                 if self.channel != Some(id) {
                     self.pasted = None;
                     self.paste_error = None;
-                }
-                if self.channel != Some(id) {
                     // Where the "New" line goes: after the last message we'd read.
                     self.home.unread_from = self.store.as_ref().and_then(|s| {
                         let c = s.channels.get(&id)?;
                         s.is_unread(c).then(|| (id, s.read.get(&id).map_or(0, |r| r.last_read)))
                     });
                     self.home.emoji_open = false;
+                    self.channel = Some(id);
+                    self.subscribe_member_list();
                 }
-                self.channel = Some(id);
                 self.img_window = IMAGE_WINDOW;
                 self.composer.clear();
                 let mut tasks = vec![operation::focus(self.input.clone())];
@@ -1348,6 +1347,8 @@ impl App {
                     if store.channels.contains_key(&c) {
                         store.touch(c);
                         self.store = Some(store);
+                        // Subscriptions die with the old session.
+                        self.subscribe_member_list();
                         self.loading.insert(c);
                         return Task::perform(net::fetch_messages(self.tok(), c, None), move |r| Message::Loaded {
                             channel: c,
@@ -1469,6 +1470,15 @@ impl App {
                         }
                     }
                 }
+            }
+            Event::MemberList(cell) => {
+                let Some(raw) = cell.lock().ok().and_then(|mut c| c.take()) else {
+                    return Task::none();
+                };
+                if let Some(store) = &mut self.store {
+                    store.apply_member_list(raw);
+                }
+                return self.load_faces();
             }
             Event::Relationship(cell) => {
                 let Some(rel) = cell.lock().ok().and_then(|mut c| c.take()) else {
@@ -1854,6 +1864,18 @@ impl App {
             Some(Img::Ready(h, _)) => Some(h.clone()),
             _ => None,
         }
+    }
+
+    /// Subscribes to the open server channel's member list. Discord answers
+    /// with the whole first range, so the rows we held for that server (from
+    /// another channel) are dropped rather than shown under the wrong one.
+    fn subscribe_member_list(&mut self) {
+        let Some(store) = &mut self.store else { return };
+        let Some((guild, channel)) = self.channel.and_then(|c| Some((store.channels.get(&c)?.guild?, c))) else {
+            return;
+        };
+        store.member_list.remove(&guild);
+        crate::gateway::subscribe_member_list(guild, channel);
     }
 
     /// Asks for the roles of message authors we don't know yet, so their

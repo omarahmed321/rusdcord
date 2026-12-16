@@ -187,6 +187,23 @@ async def gateway(request):
                 ss = sessions[c.session]
                 ss["seq"] += 1
                 await c.send({"op": 0, "t": "GUILD_MEMBERS_CHUNK", "s": ss["seq"], "d": {"guild_id": "100", "members": members, "chunk_index": 0, "chunk_count": 1}})
+            elif op == 37:
+                # The member list of the channel asked for: a hoisted role,
+                # then online, then offline, as Discord groups it.
+                # Presences match READY_SUPPLEMENTAL's, as Discord's would.
+                acts = {p["user_id"]: p["activities"] for p in PRESENCES["friends"]}
+                def m(u, roles, status):
+                    return {"member": {"user": u, "roles": roles, "presence": {"status": status, "activities": acts.get(u["id"], [])}}}
+                items = [{"group": {"id": "200", "count": 1}}, m(A, ["200", "201"], "online"),
+                         {"group": {"id": "online", "count": 2}}, m(ME, [], "online"), m(S, ["201"], "idle"),
+                         {"group": {"id": "offline", "count": 1}}, m(LINA, [], "offline")]
+                for gid in p["d"].get("subscriptions", {}):
+                    ss = sessions[c.session]
+                    ss["seq"] += 1
+                    await c.send({"op": 0, "t": "GUILD_MEMBER_LIST_UPDATE", "s": ss["seq"], "d": {
+                        "guild_id": gid, "id": "everyone", "member_count": 4, "online_count": 3,
+                        "groups": [{"id": "200", "count": 1}, {"id": "online", "count": 2}, {"id": "offline", "count": 1}],
+                        "ops": [{"op": "SYNC", "range": [0, 99], "items": items}]}})
             elif op == 4:
                 d = p["d"]
                 ss = sessions[c.session]

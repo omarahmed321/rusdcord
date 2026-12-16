@@ -493,6 +493,73 @@ pub struct PresenceRaw {
     pub activities: Vec<ActivityRaw>,
 }
 
+/// GUILD_MEMBER_LIST_UPDATE: edits to the rows of a channel's member list.
+/// Discord only sends the rows a client asked for with op 37, and keeps
+/// them current with SYNC (a whole range), INSERT, UPDATE and DELETE.
+#[derive(Deserialize, Default)]
+pub struct MemberListRaw {
+    #[serde(deserialize_with = "snowflake")]
+    pub guild_id: u64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub ops: Vec<ListOpRaw>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListOpRaw {
+    #[serde(default)]
+    pub op: String,
+    #[serde(default)]
+    pub range: Option<[usize; 2]>,
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub items: Vec<ListItemRaw>,
+    #[serde(default)]
+    pub item: Option<ListItemRaw>,
+}
+
+/// A row: either a heading (a hoisted role, "online" or "offline") or a member.
+#[derive(Deserialize, Default)]
+pub struct ListItemRaw {
+    #[serde(default)]
+    pub group: Option<ListGroupRaw>,
+    #[serde(default)]
+    pub member: Option<ListMemberRaw>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListGroupRaw {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub count: u32,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListMemberRaw {
+    #[serde(default)]
+    pub user: Option<UserRaw>,
+    #[serde(default, deserialize_with = "snowflakes")]
+    pub roles: Vec<u64>,
+    #[serde(default)]
+    pub presence: Option<PresenceRaw>,
+}
+
+/// One row of a member list, ready to draw.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListRow {
+    /// A group's heading: its title as shown ("Online", a role name) and size.
+    Heading {
+        title: Arc<str>,
+        count: u32,
+        offline: bool,
+    },
+    Member {
+        user: u64,
+        offline: bool,
+    },
+}
+
 #[derive(Deserialize, Default)]
 pub struct IdOnlyUser {
     #[serde(deserialize_with = "snowflake")]
@@ -990,6 +1057,9 @@ pub struct Store {
     pub relations: HashMap<u64, Relation>,
     /// Statuses we've been told about; anyone missing is offline.
     pub presence: HashMap<u64, Presence>,
+    /// The member list of the server channel on screen, per server, as
+    /// Discord streams it after we subscribe (see `apply_member_list`).
+    pub member_list: HashMap<u64, Vec<ListRow>>,
 }
 
 /// A Discord Quest: play or watch something to earn a reward.
@@ -1507,6 +1577,81 @@ impl Store {
         self.guilds.iter().find(|g| g.id == guild).is_some_and(|g| g.member_colors.contains_key(&user))
     }
 
+    /// Applies a GUILD_MEMBER_LIST_UPDATE. Members in it also teach us their
+    /// names, role colours and presence, so the rest of the app shows them
+    /// the same way the list does.
+    pub fn apply_member_list(&mut self, raw: MemberListRaw) {
+        let guild = raw.guild_id;
+        for op in raw.ops {
+            let mut rows: Vec<ListRow> = Vec::new();
+            for item in op.items.into_iter().chain(op.item) {
+                rows.extend(self.list_row(guild, item));
+            }
+            let list = self.member_list.entry(guild).or_default();
+            match (op.op.as_str(), op.range, op.index) {
+                ("SYNC", Some([from, to]), _) => {
+                    // Clamped, so a range past what we hold (after rows
+                    // were deleted) appends instead of panicking.
+                    let from = from.min(list.len());
+                    let to = (to + 1).min(list.len()).max(from);
+                    list.splice(from..to, rows);
+                }
+                ("INSERT", _, Some(i)) => {
+                    let i = i.min(list.len());
+                    list.splice(i..i, rows);
+                }
+                ("UPDATE", _, Some(i)) => {
+                    if let (Some(slot), Some(row)) = (list.get_mut(i), rows.pop()) {
+                        *slot = row;
+                    }
+                }
+                ("DELETE", _, Some(i)) if i < list.len() => {
+                    list.remove(i);
+                }
+                // INVALIDATE: Discord stops updating a range we scrolled
+                // away from. We ask for one range only, so nothing to drop.
+                _ => {}
+            }
+        }
+        // Members under a heading take its offline flag, so they can be
+        // drawn faded without looking back up the list.
+        if let Some(list) = self.member_list.get_mut(&guild) {
+            let mut offline = false;
+            for row in list.iter_mut() {
+                match row {
+                    ListRow::Heading { offline: o, .. } => offline = *o,
+                    ListRow::Member { offline: o, .. } => *o = offline,
+                }
+            }
+        }
+    }
+
+    fn list_row(&mut self, guild: u64, item: ListItemRaw) -> Option<ListRow> {
+        if let Some(g) = item.group {
+            let offline = g.id == "offline";
+            let title: Arc<str> = match g.id.as_str() {
+                "online" => "Online".into(),
+                "offline" => "Offline".into(),
+                id => id
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|r| self.guilds.iter().find(|x| x.id == guild)?.role_names.get(&r).cloned())
+                    .unwrap_or_else(|| "Members".into()),
+            };
+            return Some(ListRow::Heading { title, count: g.count, offline });
+        }
+        let m = item.member?;
+        let u = m.user?;
+        self.learn_user(&u);
+        if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild) {
+            g.member_colors.insert(u.id, name_color(&g.role_colors, &m.roles));
+        }
+        if let Some(p) = m.presence {
+            self.presence.insert(u.id, p.into_presence());
+        }
+        Some(ListRow::Member { user: u.id, offline: false })
+    }
+
     /// Records a voice state change (from READY, GUILD_CREATE, CALL_CREATE or VOICE_STATE_UPDATE).
     pub fn voice_state(&mut self, v: VoiceStateRaw) {
         if let Some(u) = v.member.as_ref().and_then(|m| m.user.as_ref()) {
@@ -1750,5 +1895,38 @@ mod tests {
         assert!(c.visible && s.is_unread(c));
         assert_eq!(s.mentions(10), 2);
         assert_eq!(s.channels[&20].name, "Bob");
+    }
+
+    #[test]
+    fn member_list_follows_sync_insert_update_delete() {
+        let mut store = Store::default();
+        let row = |json: &str| -> MemberListRaw { serde_json::from_str(json).unwrap() };
+        let member = |id: u32, status: &str| {
+            format!(
+                r#"{{"member":{{"user":{{"id":"{id}","username":"u{id}"}},"roles":[],"presence":{{"status":"{status}","activities":[]}}}}}}"#
+            )
+        };
+        let sync = format!(
+            r#"{{"guild_id":"9","ops":[{{"op":"SYNC","range":[0,99],"items":[{{"group":{{"id":"online","count":2}}}},{},{},{{"group":{{"id":"offline","count":1}}}},{}]}}]}}"#,
+            member(1, "online"),
+            member(2, "idle"),
+            member(3, "offline")
+        );
+        store.apply_member_list(row(&sync));
+        let list = &store.member_list[&9];
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[4], ListRow::Member { user: 3, offline: true });
+        assert_eq!(store.status(2), "idle");
+        assert_eq!(&*store.users[&1], "u1");
+
+        let ops = format!(
+            r#"{{"guild_id":"9","ops":[{{"op":"DELETE","index":2}},{{"op":"INSERT","index":3,"item":{}}},{{"op":"UPDATE","index":0,"item":{{"group":{{"id":"online","count":1}}}}}}]}}"#,
+            member(4, "offline")
+        );
+        store.apply_member_list(row(&ops));
+        let list = &store.member_list[&9];
+        let users: Vec<u64> = list.iter().filter_map(|r| if let ListRow::Member { user, .. } = r { Some(*user) } else { None }).collect();
+        assert_eq!(users, [1, 4, 3]);
+        assert_eq!(list[0], ListRow::Heading { title: "Online".into(), count: 1, offline: false });
     }
 }

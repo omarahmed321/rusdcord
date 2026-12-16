@@ -7,7 +7,7 @@ use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding,
 
 use super::*;
 use crate::icons::{Icon, Tint};
-use crate::model::{Presence, Relation};
+use crate::model::{ListRow, Presence, Relation};
 
 /// Which people the Friends page lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -573,8 +573,11 @@ impl App {
             return None;
         }
         let ch = store.channels.get(&cid)?;
+        let streamed = ch.guild.and_then(|g| store.member_list.get(&g)).filter(|l| !l.is_empty());
         let body: Element<'a, Message> = if ch.kind == 1 {
             self.profile_panel(store, ch.dm_user?)
+        } else if let Some(rows) = streamed {
+            self.member_list(store, ch.guild, rows)
         } else {
             let mut people: Vec<u64> = match ch.guild {
                 None => std::iter::once(store.me).chain(ch.recipients.iter().copied()).collect(),
@@ -602,10 +605,7 @@ impl App {
                 if list.is_empty() {
                     continue;
                 }
-                col = col.push(
-                    container(text(format!("{} — {}", label.to_uppercase(), list.len())).size(12).font(BOLD).color(FAINT))
-                        .padding(Padding { top: 8.0, right: 8.0, bottom: 4.0, left: 8.0 }),
-                );
+                col = col.push(list_heading(label, list.len()));
                 for u in list {
                     col = col.push(self.member_row(store, ch.guild, u, label == "Offline"));
                 }
@@ -613,6 +613,19 @@ impl App {
             scrollable(col).height(Length::Fill).direction(thin_scroll()).into()
         };
         Some(container(body).width(240).height(Length::Fill).style(|_| bg(surface(BG_SIDE))).into())
+    }
+
+    /// A server channel's members as Discord groups them: hoisted roles,
+    /// then online, then offline, each under its heading and count.
+    fn member_list<'a>(&'a self, store: &'a Store, guild: Option<u64>, rows: &'a [ListRow]) -> Element<'a, Message> {
+        let mut col = column![].spacing(2).padding(Padding { top: 16.0, right: 8.0, bottom: 16.0, left: 8.0 });
+        for row in rows {
+            col = col.push(match row {
+                ListRow::Heading { title, count, .. } => list_heading(title, *count as usize),
+                ListRow::Member { user, offline } => self.member_row(store, guild, *user, *offline),
+            });
+        }
+        scrollable(col).height(Length::Fill).direction(thin_scroll()).into()
     }
 
     fn member_row<'a>(&'a self, store: &'a Store, guild: Option<u64>, user: u64, faded: bool) -> Element<'a, Message> {
@@ -804,4 +817,11 @@ impl App {
             .into(),
         )
     }
+}
+
+/// "ONLINE — 3": the heading over a group in a member list.
+fn list_heading<'a>(title: &str, count: usize) -> Element<'a, Message> {
+    container(text(format!("{} — {count}", title.to_uppercase())).size(12).font(BOLD).color(FAINT).shaping(text::Shaping::Advanced))
+        .padding(Padding { top: 8.0, right: 8.0, bottom: 4.0, left: 8.0 })
+        .into()
 }
