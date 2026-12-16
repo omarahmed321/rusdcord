@@ -1521,6 +1521,50 @@ impl Store {
         }
     }
 
+    /// Mutes or unmutes a whole server, the same way the gateway's settings
+    /// do, so its unread dot and the channel badges go quiet at once.
+    pub fn set_guild_muted(&mut self, guild: u64, on: bool) {
+        if on {
+            self.muted_guilds.insert(guild);
+        } else {
+            self.muted_guilds.remove(&guild);
+        }
+        if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild) {
+            g.muted = on;
+        }
+    }
+
+    /// Mutes or unmutes one channel or DM.
+    pub fn set_channel_muted(&mut self, channel: u64, on: bool) {
+        if on {
+            self.muted_channels.insert(channel);
+        } else {
+            self.muted_channels.remove(&channel);
+        }
+        if let Some(c) = self.channels.get_mut(&channel) {
+            c.muted = on;
+        }
+    }
+
+    /// Marks the given channels read up to their newest message and clears
+    /// their mentions. Gives back (channel, newest message) for each one that
+    /// changed, which is what Discord's bulk acknowledge wants.
+    pub fn mark_read(&mut self, channels: &[u64]) -> Vec<(u64, u64)> {
+        let mut changed = Vec::new();
+        for id in channels {
+            let Some(last) = self.channels.get(id).filter(|c| c.is_text() && c.last_message_id != 0).map(|c| c.last_message_id) else {
+                continue;
+            };
+            let r = self.read.entry(*id).or_default();
+            if last > r.last_read || r.mentions > 0 {
+                r.last_read = r.last_read.max(last);
+                r.mentions = 0;
+                changed.push((*id, last));
+            }
+        }
+        changed
+    }
+
     pub fn remove_channel(&mut self, id: u64) {
         if let Some(c) = self.channels.remove(&id) {
             match c.guild.and_then(|gid| self.guilds.iter_mut().find(|g| g.id == gid)) {

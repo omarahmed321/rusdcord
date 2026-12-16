@@ -472,6 +472,25 @@ async def ack(request):
     await dispatch_all("MESSAGE_ACK", {"channel_id": request.match_info["ch"], "message_id": request.match_info["mid"], "mention_count": 0, "version": 1})
     return web.json_response({"token": None})
 
+async def ack_bulk(request):
+    auth(request)
+    body = await request.json()
+    log("rest_ack_bulk", read=[s["channel_id"] for s in body.get("read_states", [])])
+    return web.Response(status=204)
+
+async def guild_settings(request):
+    auth(request)
+    body = await request.json()
+    log("rest_guild_settings", guild=request.match_info["g"], body=body)
+    return web.json_response({"guild_id": None, "muted": body.get("muted", False), "channel_overrides": []})
+
+async def close_channel(request):
+    auth(request)
+    ch = request.match_info["ch"]
+    log("rest_close_dm", channel=ch)
+    await dispatch_all("CHANNEL_DELETE", {"id": ch, "type": 1})
+    return web.json_response({"id": ch, "type": 1})
+
 async def login(request):
     body = await request.json()
     log("rest", path=request.path, login=body.get("login"))
@@ -704,6 +723,9 @@ app.router.add_delete("/api/v9/users/@me/relationships/{uid}", relationship)
 app.router.add_post("/api/v9/users/@me/channels", open_dm)
 app.router.add_post("/api/v9/users/@me/relationships", relationship)
 app.router.add_post("/api/v9/auth/login", login)
+app.router.add_post("/api/v9/read-states/ack-bulk", ack_bulk)
+app.router.add_patch("/api/v9/users/@me/guilds/{g}/settings", guild_settings)
+app.router.add_delete("/api/v9/channels/{ch}", close_channel)
 app.router.add_post("/api/v9/auth/mfa/totp", mfa)
 app.router.add_get("/img/{name}", img)
 app.router.add_get("/file/{name}", uploaded_file)

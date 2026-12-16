@@ -308,6 +308,7 @@ impl App {
             .padding(0)
             .style(move |_, s| item_style(selected, s))
             .on_press(Message::SelectChannel(c.id));
+        let b = mouse_area(b).on_right_press(Message::Menu(super::menu::MenuMsg::Open(super::menu::Target::Channel(c.id))));
         match c.dm_user {
             Some(u) => self.hover_zone(u, b),
             None => b.into(),

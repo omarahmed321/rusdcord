@@ -276,6 +276,41 @@ pub async fn ack(token: String, channel: u64, message: u64) {
     fire(api(reqwest::Method::POST, &format!("/channels/{channel}/messages/{message}/ack"), &token).json(&json!({ "token": null }))).await
 }
 
+/// Marks many channels read in one request, as Discord does for "Mark As
+/// Read" on a server.
+pub async fn ack_bulk(token: String, read: Vec<(u64, u64)>) {
+    let states: Vec<_> =
+        read.iter().map(|(c, m)| json!({ "channel_id": c.to_string(), "message_id": m.to_string(), "read_state_type": 0 })).collect();
+    fire(api(reqwest::Method::POST, "/read-states/ack-bulk", &token).json(&json!({ "read_states": states }))).await
+}
+
+/// What a mute applies to: a whole server, or one channel (or DM, whose
+/// settings live under `@me`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuteTarget {
+    Guild(u64),
+    Channel { guild: Option<u64>, channel: u64 },
+}
+
+/// Mutes or unmutes notifications for a server or a channel. Discord keeps
+/// these in the per-server notification settings.
+pub async fn set_muted(token: String, target: MuteTarget, on: bool) -> Result<(), String> {
+    let (guild, body) = match target {
+        MuteTarget::Guild(g) => (g.to_string(), json!({ "muted": on })),
+        MuteTarget::Channel { guild, channel } => (
+            guild.map_or_else(|| "@me".to_owned(), |g| g.to_string()),
+            json!({ "channel_overrides": { channel.to_string(): { "muted": on } } }),
+        ),
+    };
+    call(api(reqwest::Method::PATCH, &format!("/users/@me/guilds/{guild}/settings"), &token).json(&body)).await.map(|_| ())
+}
+
+/// Closes a one-to-one DM. It only leaves our list; the messages stay and
+/// it comes back when either side writes again.
+pub async fn close_dm(token: String, channel: u64) -> Result<(), String> {
+    call(api(reqwest::Method::DELETE, &format!("/channels/{channel}"), &token)).await.map(|_| ())
+}
+
 /// Rings the other people in a DM or group DM once we've joined its call.
 pub async fn ring(token: String, channel: u64) -> Result<(), String> {
     call(api(reqwest::Method::POST, &format!("/channels/{channel}/call/ring"), &token).json(&json!({ "recipients": null }))).await.map(drop)

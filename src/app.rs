@@ -17,6 +17,7 @@ mod chat;
 mod e2e;
 mod home;
 mod jump;
+mod menu;
 mod switcher;
 mod theme;
 mod ui;
@@ -277,6 +278,8 @@ pub struct App {
     home: Home,
     /// What's typed in the Quick Switcher (Ctrl+K), while it's open.
     switcher: Option<String>,
+    /// The right-click menu that's open, if any.
+    menu: Option<menu::Menu>,
     /// A jump to a message waiting for its page to load.
     jump: Option<jump::Jump>,
     /// The message just jumped to and when, so it can light up and fade.
@@ -362,6 +365,7 @@ pub enum Message {
     Chat(ChatMsg),
     Home(HomeMsg),
     Switch(switcher::SwitchMsg),
+    Menu(menu::MenuMsg),
     /// Go to a message: (channel, message).
     Jump(u64, u64),
 }
@@ -515,6 +519,7 @@ impl App {
             chat: Chat::default(),
             home: Home::default(),
             switcher: None,
+            menu: None,
             jump: None,
             flash: None,
             ringtone: None,
@@ -592,6 +597,14 @@ impl App {
                         None
                     }
                     iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::Ui(UiMsg::Dropped(path))),
+                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                        menu::track_cursor(position);
+                        None
+                    }
+                    iced::Event::Window(iced::window::Event::Resized(size)) => {
+                        menu::track_window(size);
+                        None
+                    }
                     iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                         key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                         ..
@@ -1025,6 +1038,7 @@ impl App {
             Message::Chat(m) => return self.update_chat(m),
             Message::Home(m) => return self.update_home(m),
             Message::Switch(m) => return self.update_switcher(m),
+            Message::Menu(m) => return self.update_menu(m),
             Message::Jump(channel, message) => {
                 // The inbox and pins are lists to leave; search stays open
                 // so the next result is a click away, as in Discord.
@@ -2050,6 +2064,9 @@ impl App {
         if let Some(s) = self.switcher_view(store) {
             layers = layers.push(s);
         }
+        if let Some(m) = self.menu_view(store) {
+            layers = layers.push(m);
+        }
         if let Some(call) = self.incoming_call(store) {
             layers = layers.push(call);
         }
@@ -2218,14 +2235,15 @@ impl App {
         col = col.push(container(Space::new().width(32).height(2)).style(|_| bg(SELECTED)));
         for g in &store.guilds {
             let (unread, mentions) = store.guild_unread(g);
-            col = col.push(self.rail_item(
+            let item = self.rail_item(
                 g.id,
                 &g.name,
                 g.icon.as_deref(),
                 self.guild == Some(g.id),
                 (unread, mentions),
                 Message::SelectGuild(Some(g.id)),
-            ));
+            );
+            col = col.push(mouse_area(item).on_right_press(Message::Menu(menu::MenuMsg::Open(menu::Target::Guild(g.id)))));
         }
         container(scrollable(col).width(72).height(Length::Fill).direction(thin_scroll())).style(|_| bg(surface(BG_RAIL))).into()
     }
@@ -2331,6 +2349,7 @@ impl App {
             } else {
                 b
             };
+            let b = mouse_area(b).on_right_press(Message::Menu(menu::MenuMsg::Open(menu::Target::Channel(c.id))));
             col = col.push(match c.dm_user {
                 Some(u) => self.hover_zone(u, b),
                 None => b.into(),

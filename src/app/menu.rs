@@ -1,0 +1,254 @@
+//! Right-click menus on servers, channels and DMs, as in Discord: mark
+//! everything read, mute, copy a link, or close a DM.
+//!
+//! iced tells a widget that it was right-clicked but not where, and a
+//! message for every pointer move would rebuild the whole view each time.
+//! So the pointer's last position is kept in a pair of atomics, written
+//! straight from the event listener, and read once when a menu opens.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use iced::widget::{Space, button, column, container, mouse_area, text};
+use iced::{Background, Border, Color, Element, Length, Padding, Point, Task};
+
+use super::*;
+use crate::net::MuteTarget;
+
+/// Width of the menu, about Discord's.
+const WIDTH: f32 = 188.0;
+/// Height of one item, used to keep the menu inside the window.
+const ITEM: f32 = 32.0;
+
+static CURSOR_X: AtomicU32 = AtomicU32::new(0);
+static CURSOR_Y: AtomicU32 = AtomicU32::new(0);
+static WINDOW_W: AtomicU32 = AtomicU32::new(0);
+static WINDOW_H: AtomicU32 = AtomicU32::new(0);
+
+/// Remembers where the pointer is; called for every move.
+pub fn track_cursor(p: Point) {
+    CURSOR_X.store(p.x.to_bits(), Ordering::Relaxed);
+    CURSOR_Y.store(p.y.to_bits(), Ordering::Relaxed);
+}
+
+/// Remembers the window size, so a menu opened near an edge stays on screen.
+pub fn track_window(size: iced::Size) {
+    WINDOW_W.store(size.width.to_bits(), Ordering::Relaxed);
+    WINDOW_H.store(size.height.to_bits(), Ordering::Relaxed);
+}
+
+fn load(a: &AtomicU32) -> f32 {
+    f32::from_bits(a.load(Ordering::Relaxed))
+}
+
+/// What was right-clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    Guild(u64),
+    /// A server channel, a DM or a group DM.
+    Channel(u64),
+}
+
+#[derive(Debug, Clone)]
+pub enum MenuMsg {
+    Open(Target),
+    Close,
+    MarkRead,
+    Mute(bool),
+    CopyLink,
+    CloseDm,
+    /// A request to Discord failed; undo what we showed and say why.
+    Failed(Target, bool, String),
+}
+
+pub struct Menu {
+    at: Point,
+    target: Target,
+}
+
+/// One entry: its label, what it does, and whether it's red (Discord colours
+/// the ones that remove something).
+struct Item {
+    label: &'static str,
+    msg: MenuMsg,
+    danger: bool,
+}
+
+impl App {
+    pub(super) fn update_menu(&mut self, m: MenuMsg) -> Task<Message> {
+        let token = self.token.clone().unwrap_or_default();
+        match m {
+            MenuMsg::Open(target) => {
+                self.menu = Some(Menu { at: Point::new(load(&CURSOR_X), load(&CURSOR_Y)), target });
+                return Task::none();
+            }
+            MenuMsg::Failed(target, was, why) => {
+                if let Some(store) = &mut self.store {
+                    match target {
+                        Target::Guild(g) => store.set_guild_muted(g, was),
+                        Target::Channel(c) => store.set_channel_muted(c, was),
+                    }
+                }
+                self.home.error = Some(why);
+                return Task::none();
+            }
+            _ => {}
+        }
+        let (Some(menu), Some(store)) = (self.menu.take(), &mut self.store) else {
+            return Task::none();
+        };
+        match m {
+            MenuMsg::MarkRead => {
+                let channels: Vec<u64> = match menu.target {
+                    Target::Guild(g) => store.guilds.iter().find(|x| x.id == g).map(|g| g.channels.clone()).unwrap_or_default(),
+                    Target::Channel(c) => vec![c],
+                };
+                let read = store.mark_read(&channels);
+                match read.as_slice() {
+                    [] => Task::none(),
+                    [(c, m)] => Task::perform(net::ack(token, *c, *m), |_| Message::Done),
+                    _ => Task::perform(net::ack_bulk(token, read), |_| Message::Done),
+                }
+            }
+            MenuMsg::Mute(on) => {
+                let target = menu.target;
+                let net_target = match target {
+                    Target::Guild(g) => {
+                        store.set_guild_muted(g, on);
+                        MuteTarget::Guild(g)
+                    }
+                    Target::Channel(c) => {
+                        store.set_channel_muted(c, on);
+                        MuteTarget::Channel { guild: store.channels.get(&c).and_then(|c| c.guild), channel: c }
+                    }
+                };
+                Task::perform(net::set_muted(token, net_target, on), move |r| match r {
+                    Ok(()) => Message::Done,
+                    Err(e) => Message::Menu(MenuMsg::Failed(target, !on, format!("Couldn't change notifications: {e}"))),
+                })
+            }
+            MenuMsg::CopyLink => {
+                let link = match menu.target {
+                    Target::Guild(g) => format!("https://discord.com/channels/{g}"),
+                    Target::Channel(c) => {
+                        let place = store.channels.get(&c).and_then(|c| c.guild).map_or_else(|| "@me".to_owned(), |g| g.to_string());
+                        format!("https://discord.com/channels/{place}/{c}")
+                    }
+                };
+                iced::clipboard::write(link)
+            }
+            MenuMsg::CloseDm => {
+                let Target::Channel(c) = menu.target else {
+                    return Task::none();
+                };
+                // The gateway would remove it too, but closing it here at
+                // once is what the click should feel like.
+                store.remove_channel(c);
+                if self.channel == Some(c) {
+                    self.channel = None;
+                }
+                Task::perform(net::close_dm(token, c), |r| match r {
+                    Ok(()) => Message::Done,
+                    Err(e) => Message::Home(HomeMsg::Done(Err(format!("Couldn't close the DM: {e}")))),
+                })
+            }
+            MenuMsg::Open(_) | MenuMsg::Close | MenuMsg::Failed(..) => Task::none(),
+        }
+    }
+
+    /// The menu that's open, if any, as a layer over the whole window. A
+    /// click anywhere outside it closes it.
+    pub(super) fn menu_view<'a>(&'a self, store: &'a Store) -> Option<Element<'a, Message>> {
+        let menu = self.menu.as_ref()?;
+        let items = items(store, menu.target);
+        let n = items.len() as f32;
+        let mut col = column![].spacing(2);
+        for it in items {
+            col = col.push(
+                button(text(it.label).size(14))
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .style(move |_, s| menu_item_style(it.danger, s))
+                    .on_press(Message::Menu(it.msg)),
+            );
+        }
+        let card = container(col).padding(6).width(WIDTH).style(|_| container::Style {
+            background: Some(Background::Color(PANEL)),
+            border: Border { radius: 6.0.into(), width: 1.0, color: LINE },
+            shadow: iced::Shadow { color: Color::from_rgba8(0, 0, 0, 0.5), offset: iced::Vector::new(0.0, 6.0), blur_radius: 18.0 },
+            ..Default::default()
+        });
+        let at = keep_inside(menu.at, iced::Size::new(WIDTH + 12.0, n * ITEM + 12.0));
+        let placed = container(card).padding(Padding { top: at.y, left: at.x, right: 0.0, bottom: 0.0 });
+        let backdrop = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill))
+            .on_press(Message::Menu(MenuMsg::Close))
+            .on_right_press(Message::Menu(MenuMsg::Close));
+        Some(iced::widget::Stack::new().push(backdrop).push(placed).width(Length::Fill).height(Length::Fill).into())
+    }
+}
+
+/// Moves a menu of `size` opened at `at` left or up just enough that it
+/// fits the window, as Discord's menus flip near the edges.
+fn keep_inside(at: Point, size: iced::Size) -> Point {
+    let (w, h) = (load(&WINDOW_W), load(&WINDOW_H));
+    let x = if w > 0.0 && at.x + size.width > w { (at.x - size.width).max(0.0) } else { at.x };
+    let y = if h > 0.0 && at.y + size.height > h { (h - size.height).max(0.0) } else { at.y };
+    Point::new(x, y)
+}
+
+/// The entries for what was clicked, in Discord's order.
+fn items(store: &Store, target: Target) -> Vec<Item> {
+    let mut out = Vec::new();
+    let (unread, muted, kind) = match target {
+        Target::Guild(g) => {
+            let g = store.guilds.iter().find(|x| x.id == g);
+            let unread = g.is_some_and(|g| store.guild_unread(g) != (false, 0));
+            (unread, g.is_some_and(|g| g.muted), "Server")
+        }
+        Target::Channel(c) => {
+            let ch = store.channels.get(&c);
+            let unread = ch.is_some_and(|ch| store.is_unread(ch)) || store.mentions(c) > 0;
+            let kind = match ch {
+                Some(ch) if ch.guild.is_some() => "Channel",
+                _ => "Conversation",
+            };
+            (unread, ch.is_some_and(|ch| ch.muted), kind)
+        }
+    };
+    if unread {
+        out.push(Item { label: "Mark As Read", msg: MenuMsg::MarkRead, danger: false });
+    }
+    let label = match (muted, kind) {
+        (false, "Server") => "Mute Server",
+        (true, "Server") => "Unmute Server",
+        (false, "Channel") => "Mute Channel",
+        (true, "Channel") => "Unmute Channel",
+        (false, _) => "Mute Conversation",
+        (true, _) => "Unmute Conversation",
+    };
+    out.push(Item { label, msg: MenuMsg::Mute(!muted), danger: false });
+    out.push(Item { label: "Copy Link", msg: MenuMsg::CopyLink, danger: false });
+    // Only one-to-one DMs close; leaving a group is a bigger step that
+    // Discord asks about, so it isn't offered here.
+    if let Target::Channel(c) = target
+        && store.channels.get(&c).is_some_and(|c| c.dm_user.is_some())
+    {
+        out.push(Item { label: "Close DM", msg: MenuMsg::CloseDm, danger: true });
+    }
+    out
+}
+
+fn menu_item_style(danger: bool, s: button::Status) -> button::Style {
+    let hot = matches!(s, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: hot.then_some(Background::Color(if danger { RED } else { ACCENT })),
+        text_color: if hot {
+            Color::WHITE
+        } else if danger {
+            RED
+        } else {
+            TEXT
+        },
+        border: Border { radius: 3.0.into(), ..Border::default() },
+        ..Default::default()
+    }
+}

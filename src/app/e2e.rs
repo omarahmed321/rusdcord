@@ -147,7 +147,9 @@ impl Harness {
         let Some(dir) = std::env::var_os("RUSDCORD_E2E_SHOTS") else { return };
         self.ui(|sim| {
             let snap = sim.snapshot(&iced::Theme::Dark).expect("draw");
-            let _ = std::fs::remove_file(PathBuf::from(&dir).join(format!("{name}.png")));
+            // matches_image saves only when the file isn't there yet, under
+            // the renderer's name, so clear last run's picture first.
+            let _ = std::fs::remove_file(PathBuf::from(&dir).join(format!("{name}-tiny-skia.png")));
             snap.matches_image(PathBuf::from(&dir).join(name)).expect("save shot");
         });
     }
@@ -182,6 +184,22 @@ impl Harness {
     fn click_id(&mut self, id: &'static str) {
         self.ui(|s| {
             s.click(Id::new(id)).unwrap_or_else(|e| panic!("couldn't click #{id}: {e}"));
+        });
+    }
+
+    /// Points at the element showing `text` and presses the right button.
+    fn right_click(&mut self, text: &'static str) {
+        self.ui(|s| {
+            let target = s.find(text).unwrap_or_else(|e| panic!("couldn't find {text:?}: {e}"));
+            let at = iced_test::selector::Bounded::visible_bounds(&target).expect("visible").center();
+            s.point_at(at);
+            // The simulator moves no real pointer, so tell the menu where it is.
+            super::menu::track_cursor(at);
+            let b = iced::mouse::Button::Right;
+            s.simulate([
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(b)),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(b)),
+            ]);
         });
     }
 
@@ -447,6 +465,24 @@ fn whole_app_against_fake_discord() {
     h.send(Message::Switch(switcher::SwitchMsg::Go));
     assert_eq!((h.app.guild, h.app.channel, h.app.switcher.is_none()), (Some(SERVER), Some(CHAT), true));
 
+    // Right-click a channel: mute it, and the setting goes to Discord.
+    h.right_click("general-english");
+    assert!(h.shows("Mute Channel") && h.shows("Copy Link") && !h.shows("Close DM"));
+    h.shot("menu");
+    h.click("Mute Channel");
+    h.until("channel muted", |h| {
+        h.logged("rest_guild_settings").iter().any(|e| e["guild"] == "100" && e["body"]["channel_overrides"]["112"]["muted"] == true)
+    });
+    assert!(h.store().channels[&CHAT].muted && h.app.menu.is_none());
+    // A new message elsewhere in the server: Mark As Read clears it.
+    h.control("/control/post", r#"{"channel_id":"111","content":"unread here","author":"4"}"#);
+    h.until("server unread", |h| h.store().is_unread(&h.store().channels[&111]));
+    h.send(Message::Menu(menu::MenuMsg::Open(menu::Target::Guild(SERVER))));
+    assert!(h.shows("Mute Server"));
+    h.click("Mark As Read");
+    h.until("acked", |h| h.logged("rest").iter().any(|e| e["path"].as_str().is_some_and(|p| p.starts_with("/api/v9/channels/111/"))));
+    assert!(!h.store().is_unread(&h.store().channels[&111]));
+
     // The gateway drops; the app resumes and keeps getting messages.
     h.control("/control/close?code=4000", "");
     h.control("/control/post", r#"{"channel_id":"112","content":"after the drop","author":"4"}"#);
@@ -485,4 +521,10 @@ fn whole_app_against_fake_discord() {
     h.send(Message::DeclineCall(DM));
     h.until("declined", |h| h.app.ringtone.is_none());
     h.until("ringing stopped on the server", |h| !h.logged("rest_stop_ringing").is_empty());
+
+    // Close DM from its right-click menu takes it off the list.
+    h.send(Message::Menu(menu::MenuMsg::Open(menu::Target::Channel(DM))));
+    h.click("Close DM");
+    h.until("DM closed", |h| h.logged("rest_close_dm").iter().any(|e| e["channel"] == "200"));
+    assert!(!h.store().dms.contains(&DM));
 }
