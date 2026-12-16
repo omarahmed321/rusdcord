@@ -48,6 +48,8 @@ pub enum Icon {
     People,
     /// A push pin: pinned messages.
     Pin,
+    /// An open tray: the mentions inbox.
+    Inbox,
     /// A paper plane: send.
     Send,
 }
@@ -240,6 +242,14 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
                 1.2,
             ))
         }
+        Icon::Inbox => {
+            // A tray seen from the front: its outline, and the rim that dips
+            // in the middle where letters go.
+            let (x, y) = p;
+            let tray = cover((((x - 20.0).abs() - 11.0).max((y - 21.0).abs() - 9.0)).abs() - 1.4);
+            let rim = [(9.0, 22.0), (15.0, 22.0), (17.0, 26.0), (23.0, 26.0), (25.0, 22.0), (31.0, 22.0)];
+            rim.windows(2).map(|w| line(p, w[0], w[1], 1.4)).fold(tray, f32::max)
+        }
         Icon::Send => {
             // A paper plane pointing right, with a fold line.
             let (x, y) = p;
@@ -295,7 +305,7 @@ fn paint(icon: Icon, tint: Tint) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 26] = [
+    const ALL: [Icon; 27] = [
         Icon::Mic,
         Icon::MicOff,
         Icon::Headphones,
@@ -321,6 +331,7 @@ mod tests {
         Icon::Smile,
         Icon::People,
         Icon::Pin,
+        Icon::Inbox,
         Icon::Send,
     ];
 

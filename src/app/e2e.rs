@@ -398,6 +398,14 @@ fn whole_app_against_fake_discord() {
     let (title, body) = h.store().notification(h.messages(DM).last().unwrap());
     assert_eq!((title.as_str(), body.as_str()), ("أحمد", "@عمر شوف ده"));
 
+    // The inbox lists that mention, and a click on it goes to the DM.
+    h.send(Message::Home(HomeMsg::ToggleInbox));
+    h.until("inbox loaded", |h| h.app.home.inbox.as_ref().is_some_and(|i| i.is_some()));
+    assert!(h.shows("Mentions") && h.shows("@عمر شوف ده"), "the mention is in the inbox");
+    h.shot("inbox");
+    h.send(Message::Switch(switcher::SwitchMsg::Open(DM)));
+    assert!(h.app.home.inbox.is_none() && h.app.channel == Some(DM));
+
     // Back to the server through the Quick Switcher: it lists recent DMs
     // first, then finds the channel by part of its name, server and all.
     h.send(Message::Switch(switcher::SwitchMsg::Toggle));

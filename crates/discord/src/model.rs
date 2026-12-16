@@ -1436,20 +1436,25 @@ impl Store {
 
     /// Title and text of a desktop notification for a new message, the way
     /// Discord words them: the sender, and where it was sent in a server.
+    /// A message as one line of plain words, with mentions as @names: for
+    /// notifications, pins, search results and the inbox.
+    pub fn plain_text(&self, m: &Message) -> String {
+        let guild = self.channels.get(&m.channel_id).and_then(|c| c.guild);
+        self.resolve_mentions(&crate::markdown::plain(&m.content), guild)
+            .into_iter()
+            .map(|s| match s {
+                Seg::Text(t) | Seg::Mention(t) | Seg::Link(t) => t,
+            })
+            .collect()
+    }
+
     pub fn notification(&self, m: &Message) -> (String, String) {
         let place = self.channels.get(&m.channel_id).and_then(|c| Some((c, self.guilds.iter().find(|g| Some(g.id) == c.guild)?)));
         let title = match place {
             Some((c, g)) => format!("{} (#{}, {})", m.author, c.name, g.name),
             None => m.author.to_string(),
         };
-        let guild = place.map(|(_, g)| g.id);
-        let text: String = self
-            .resolve_mentions(&crate::markdown::plain(&m.content), guild)
-            .into_iter()
-            .map(|s| match s {
-                Seg::Text(t) | Seg::Mention(t) | Seg::Link(t) => t,
-            })
-            .collect();
+        let text = self.plain_text(m);
         let body = match (text.trim(), m.attachments.first()) {
             ("", Some(a)) if a.voice.is_some() => "Sent a voice message".to_owned(),
             ("", Some(a)) => format!("Sent {}", a.filename),

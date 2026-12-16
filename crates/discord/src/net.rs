@@ -328,6 +328,14 @@ pub async fn fetch_pins(token: String, channel: u64) -> Result<Vec<Message>, Str
     Ok(raw.into_iter().map(Message::from_raw).collect())
 }
 
+/// Discord's inbox: the latest messages that mention you, across every
+/// server and DM, newest first.
+pub async fn mentions(token: String) -> Result<Vec<Message>, String> {
+    let body = call(api(reqwest::Method::GET, "/users/@me/mentions?limit=25&roles=true&everyone=true", &token)).await?;
+    let raw: Vec<MessageRaw> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    Ok(raw.into_iter().map(Message::from_raw).collect())
+}
+
 /// Where a search looks: a whole server, or one DM or group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchIn {

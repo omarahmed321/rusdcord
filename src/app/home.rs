@@ -34,6 +34,8 @@ pub struct Home {
     pub search: String,
     /// The last search run, shown over the chat while you're where it looked.
     pub results: Option<Search>,
+    /// The mentions inbox, while open (nothing yet while it loads).
+    pub inbox: Option<Option<Result<Vec<Msg>, String>>>,
     pub emoji_open: bool,
     pub error: Option<String>,
     /// The username typed in the Add Friend box, and how the last request went.
@@ -53,6 +55,7 @@ impl Default for Home {
             pins: None,
             search: String::new(),
             results: None,
+            inbox: None,
             emoji_open: false,
             error: None,
             add_name: String::new(),
@@ -87,6 +90,8 @@ pub enum HomeMsg {
     Search,
     Searched(net::SearchIn, String, Result<(u32, Vec<Msg>), String>),
     CloseSearch,
+    ToggleInbox,
+    Inbox(Result<Vec<Msg>, String>),
     /// Open the channel a search result is in.
     OpenResult(u64),
     ToggleEmoji,
@@ -168,6 +173,17 @@ impl App {
                 }
             }
             HomeMsg::CloseSearch => self.home.results = None,
+            HomeMsg::ToggleInbox => {
+                if self.home.inbox.take().is_none() {
+                    self.home.inbox = Some(None);
+                    return Task::perform(net::mentions(self.tok()), |r| Message::Home(HomeMsg::Inbox(r)));
+                }
+            }
+            HomeMsg::Inbox(r) => {
+                if let Some(slot) = self.home.inbox.as_mut() {
+                    *slot = Some(r);
+                }
+            }
             HomeMsg::OpenResult(c) => {
                 if self.channel != Some(c) {
                     return self.update(Message::SelectChannel(c));
@@ -603,6 +619,11 @@ impl App {
         if let Some(c) = ch.filter(|c| c.kind == 3) {
             toggle = toggle.push(text(format!("{} members", c.recipients.len() + 1)).size(14).font(BOLD).color(TEXT));
         }
+        let inbox_on = self.home.inbox.is_some();
+        head = head.push(ui::with_tip(
+            icon_button(Icon::Inbox, if inbox_on { Tint::Light } else { Tint::Muted }, false, Message::Home(HomeMsg::ToggleInbox)),
+            "Inbox",
+        ));
         head = head.push(ui::with_tip(
             button(container(toggle).center_y(32).padding([0, 6]))
                 .padding(0)
@@ -745,6 +766,9 @@ impl App {
 
     /// Search results or pinned messages, over the top right of the chat.
     pub(super) fn chat_popup<'a>(&'a self, store: &'a Store, cid: u64) -> Option<Element<'a, Message>> {
+        if let Some(inbox) = &self.home.inbox {
+            return Some(inbox_popup(store, inbox.as_ref()));
+        }
         if let Some(s) = self.home.results.as_ref().filter(|s| Some(s.scope) == self.search_scope()) {
             return Some(self.results_popup(store, s));
         }
@@ -760,7 +784,7 @@ impl App {
             }
             Ok(list) => {
                 for m in list {
-                    col = col.push(message_card(m, None, None));
+                    col = col.push(message_card(store, m, None, None));
                 }
             }
         }
@@ -796,7 +820,7 @@ impl App {
                 let in_server = matches!(s.scope, net::SearchIn::Guild(_));
                 for m in hits {
                     let place = in_server.then(|| store.channels.get(&m.channel_id).map(|c| format!("#{}", c.name))).flatten();
-                    col = col.push(message_card(m, place, Some(Message::Home(HomeMsg::OpenResult(m.channel_id)))));
+                    col = col.push(message_card(store, m, place, Some(Message::Home(HomeMsg::OpenResult(m.channel_id)))));
                 }
             }
         }
@@ -901,7 +925,7 @@ fn list_heading<'a>(title: &str, count: usize) -> Element<'a, Message> {
 
 /// A message as Discord lists it in pins and search: name, time, plain text,
 /// and where it was said when that isn't obvious.
-fn message_card<'a>(m: &'a Msg, place: Option<String>, open: Option<Message>) -> Element<'a, Message> {
+fn message_card<'a>(store: &Store, m: &'a Msg, place: Option<String>, open: Option<Message>) -> Element<'a, Message> {
     let mut top = row![text(m.author.to_string()).size(14).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced)]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -909,7 +933,7 @@ fn message_card<'a>(m: &'a Msg, place: Option<String>, open: Option<Message>) ->
         top = top.push(text(p).size(12).color(MUTED).shaping(text::Shaping::Advanced));
     }
     top = top.push(text(m.time.clone()).size(11).color(FAINT));
-    let body = column![top, text(crate::markdown::plain(&m.content)).size(14).color(TEXT).shaping(text::Shaping::Advanced)].spacing(2);
+    let body = column![top, text(store.plain_text(m)).size(14).color(TEXT).shaping(text::Shaping::Advanced)].spacing(2);
     let card = button(body).padding(10).width(Length::Fill).style(|_, st| button::Style {
         background: Some(Background::Color(if hot(st) { HOVER } else { BG })),
         border: Border { radius: 8.0.into(), ..Border::default() },
@@ -919,6 +943,39 @@ fn message_card<'a>(m: &'a Msg, place: Option<String>, open: Option<Message>) ->
         Some(msg) => card.on_press(msg).into(),
         None => card.into(),
     }
+}
+
+/// Discord's inbox: recent mentions from everywhere, each saying where it
+/// was; a click goes there.
+fn inbox_popup<'a>(store: &'a Store, inbox: Option<&'a Result<Vec<Msg>, String>>) -> Element<'a, Message> {
+    let close = button(text("✕").size(14).color(MUTED)).padding([2, 6]).style(|_, _| button::Style::default());
+    let mut col = column![
+        row![
+            text("Mentions").size(16).font(BOLD).color(Color::WHITE),
+            Space::new().width(Length::Fill),
+            close.on_press(Message::Home(HomeMsg::ToggleInbox))
+        ]
+        .align_y(Alignment::Center)
+    ]
+    .spacing(8);
+    match inbox {
+        None => col = col.push(text("Loading…").size(13).color(MUTED)),
+        Some(Err(e)) => col = col.push(text(format!("Couldn't load mentions: {e}")).size(13).color(RED)),
+        Some(Ok(list)) if list.is_empty() => col = col.push(text("Nobody has mentioned you lately.").size(13).color(MUTED)),
+        Some(Ok(list)) => {
+            for m in list {
+                let place = store.channels.get(&m.channel_id).map(|c| {
+                    let server = c.guild.and_then(|g| store.guilds.iter().find(|x| x.id == g));
+                    match server {
+                        Some(g) => format!("#{} · {}", c.name, g.name),
+                        None => c.name.to_string(),
+                    }
+                });
+                col = col.push(message_card(store, m, place, Some(Message::Switch(super::switcher::SwitchMsg::Open(m.channel_id)))));
+            }
+        }
+    }
+    popup(col)
 }
 
 /// The floating panel pins and search results sit in.

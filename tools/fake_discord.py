@@ -306,6 +306,13 @@ async def search(request):
     log("rest_search", path=request.path, content=q, n=len(hits))
     return web.json_response({"total_results": len(hits), "messages": [[m] for m in hits[:25]]})
 
+async def mentions(request):
+    auth(request)
+    hits = [m for lst in history.values() for m in lst if any(u.get("id") == "2" for u in m.get("mentions", [])) or "<@2>" in m.get("content", "")]
+    hits.sort(key=lambda m: int(m["id"]), reverse=True)
+    log("rest_mentions", n=len(hits))
+    return web.json_response(hits[:25])
+
 async def relationship(request):
     auth(request)
     body = await request.json() if request.can_read_body else None
@@ -660,6 +667,7 @@ app.router.add_delete("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}/@m
 app.router.add_post("/api/v9/channels/{ch}/typing", typing)
 app.router.add_get("/api/v9/channels/{ch}/pins", get_pins)
 app.router.add_get("/api/v9/guilds/{g}/messages/search", search)
+app.router.add_get("/api/v9/users/@me/mentions", mentions)
 app.router.add_get("/api/v9/channels/{ch}/messages/search", search)
 app.router.add_put("/api/v9/channels/{ch}/pins/{mid}", pin)
 app.router.add_delete("/api/v9/channels/{ch}/pins/{mid}", pin)
