@@ -24,7 +24,7 @@ pub enum KeyMsg {
 }
 
 /// What the help list shows, in Discord's own words where it has them.
-const SHORTCUTS: [(&str, &str); 19] = [
+const SHORTCUTS: [(&str, &str); 20] = [
     ("Ctrl + K", "Find or start a conversation"),
     ("Alt + ↑ / ↓", "Previous or next channel"),
     ("Alt + Shift + ↑ / ↓", "Previous or next unread channel"),
@@ -33,6 +33,7 @@ const SHORTCUTS: [(&str, &str); 19] = [
     ("Esc", "Close what's open, cancel a reply or edit"),
     ("↑", "Edit your last message"),
     ("Alt + Click", "Mark a message unread"),
+    ("Shift + Delete", "Delete a message without asking"),
     ("Tab", "Take the first suggestion"),
     ("Ctrl + V", "Paste a picture or file"),
     ("Ctrl + Shift + M", "Mute or unmute"),

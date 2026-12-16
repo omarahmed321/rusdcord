@@ -499,6 +499,16 @@ fn whole_app_against_fake_discord() {
     h.until("delete sent", |h| !h.logged("rest_delete").is_empty());
     h.settle();
     assert!(h.mine("a reply").is_none());
+    // With Shift held, Delete skips the question.
+    h.say("gone soon");
+    h.until("sent", |h| h.mine("gone soon").is_some_and(|m| m.id != 0));
+    let gone = h.mine("gone soon").unwrap().id;
+    let deletes = h.logged("rest_delete").len();
+    h.send(Message::Held(iced::keyboard::Modifiers::SHIFT));
+    h.send(Message::Chat(ChatMsg::AskDelete(gone)));
+    h.send(Message::Held(iced::keyboard::Modifiers::empty()));
+    assert!(h.mine("gone soon").is_none() && !h.shows("Delete"));
+    h.until("second delete sent", |h| h.logged("rest_delete").len() > deletes);
 
     // Escape backs out of a reply without sending it.
     h.hover(id);
@@ -764,9 +774,9 @@ fn whole_app_against_fake_discord() {
     // A plain click does nothing; Alt+click is Discord's quick Mark Unread.
     h.send(Message::Menu(menu::MenuMsg::AltClick(111, guess)));
     assert!(!h.store().is_unread(&h.store().channels[&111]));
-    h.send(Message::Alt(true));
+    h.send(Message::Held(iced::keyboard::Modifiers::ALT));
     h.send(Message::Menu(menu::MenuMsg::AltClick(111, guess)));
-    h.send(Message::Alt(false));
+    h.send(Message::Held(iced::keyboard::Modifiers::empty()));
     assert!(h.store().is_unread(&h.store().channels[&111]) && h.shows("NEW"));
     h.send(Message::Ui(UiMsg::Escape));
 

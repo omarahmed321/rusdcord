@@ -147,7 +147,7 @@ impl App {
                 ]);
             }
             MenuMsg::AltClick(c, id) => {
-                if !self.alt {
+                if !self.keys.alt() {
                     return Task::none();
                 }
                 self.menu = Some(Menu { at: Point::ORIGIN, target: Target::Message(c, id) });

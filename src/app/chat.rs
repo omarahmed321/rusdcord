@@ -213,6 +213,8 @@ impl App {
                     operation::focus(self.input.clone()),
                 ]);
             }
+            // Shift skips the question, as Discord's Shift+delete does.
+            ChatMsg::AskDelete(id) if self.keys.shift() => return self.update(Message::Chat(ChatMsg::Delete(id))),
             ChatMsg::AskDelete(id) => self.chat.confirm_delete = Some(id),
             ChatMsg::CancelDelete => self.chat.confirm_delete = None,
             ChatMsg::Delete(id) => {
