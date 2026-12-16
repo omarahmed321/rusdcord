@@ -249,6 +249,17 @@ fn whole_app_against_fake_discord() {
     assert!(next.store.as_ref().is_some_and(|s| s.channels.contains_key(&CHAT)), "servers from the cache");
     drop(next);
 
+    // "Open rusdcord when you sign in" writes a login entry that starts in
+    // the tray, and unticking it removes the entry again.
+    if cfg!(target_os = "linux") {
+        let entry = std::env::temp_dir().join(format!("rusdcord-e2e-{}", std::process::id())).join("autostart/rusdcord.desktop");
+        h.send(Message::Window(WindowMsg::Autostart(true)));
+        assert!(h.app.bg.autostart, "autostart on");
+        assert!(std::fs::read_to_string(&entry).is_ok_and(|e| e.contains("--minimized")), "login entry starts minimized");
+        h.send(Message::Window(WindowMsg::Autostart(false)));
+        assert!(!h.app.bg.autostart && !entry.exists(), "autostart off");
+    }
+
     // Formatting, reactions and code blocks show.
     assert!(h.shows("fn main() {}"), "code block");
     assert!(h.shows("2"), "reaction count");

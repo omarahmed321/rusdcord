@@ -515,7 +515,11 @@ impl App {
             Some(store) => app.update(Message::Gateway(Event::Ready(std::sync::Arc::new(std::sync::Mutex::new(Some(store)))))),
             None => Task::none(),
         };
-        (app, Task::batch([background::open_window(), backdrop, cached]))
+        // Started at login: wait in the tray. Only once signed in, though;
+        // the sign-in screen needs a window.
+        let minimized = app.token.is_some() && std::env::args().any(|a| a == crate::autostart::MINIMIZED);
+        let window = if minimized { Task::none() } else { background::open_window() };
+        (app, Task::batch([window, backdrop, cached]))
     }
 
     pub fn title(&self) -> String {

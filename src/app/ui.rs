@@ -988,6 +988,32 @@ impl App {
         .into()
     }
 
+    /// Discord's "Open Discord" setting. It starts in the tray, so signing in
+    /// to your computer doesn't throw a window at you. Hidden where we don't
+    /// know how to register a login item.
+    fn startup_setting<'a>(&'a self) -> Element<'a, Message> {
+        if !crate::autostart::supported() {
+            return Space::new().into();
+        }
+        let note = match &self.bg.autostart_error {
+            Some(e) => text(format!("Couldn't change that: {e}")).size(13).color(theme::RED),
+            None => text("Starts in the tray when you sign in to your computer, so you're online without a window in the way.")
+                .size(13)
+                .color(FAINT),
+        };
+        column![
+            text("STARTUP").size(12).font(BOLD).color(MUTED),
+            iced::widget::checkbox(self.bg.autostart)
+                .label("Open rusdcord when you sign in")
+                .on_toggle(|on| Message::Window(WindowMsg::Autostart(on)))
+                .size(18)
+                .text_size(15),
+            note,
+        ]
+        .spacing(8)
+        .into()
+    }
+
     /// Discord's "Input Sensitivity": automatic, or a slider in dB with the
     /// mic's live level under it while in a call, so the right spot is easy
     /// to find by talking.
@@ -1095,6 +1121,7 @@ impl App {
                 .color(FAINT),
             ]
             .spacing(8),
+            self.startup_setting(),
         ]
         .spacing(28)
         .into()

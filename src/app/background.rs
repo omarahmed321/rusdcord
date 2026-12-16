@@ -15,6 +15,7 @@ pub enum WindowMsg {
     Closed(window::Id),
     Tray(TrayEvent),
     CloseToTray(bool),
+    Autostart(bool),
 }
 
 #[derive(Default)]
@@ -25,11 +26,16 @@ pub struct Running {
     pub tray: bool,
     /// Keep running in the tray when the window is closed (Settings, on by default).
     pub close_to_tray: bool,
+    /// Whether rusdcord starts when you sign in; read from the system, not
+    /// our settings, so it stays right if you remove the entry by hand.
+    pub autostart: bool,
+    /// Why the last change to that failed, shown under the checkbox.
+    pub autostart_error: Option<String>,
 }
 
 impl Running {
     pub fn load() -> Self {
-        Running { window: None, tray: false, close_to_tray: setting("tray").as_deref() != Some("0") }
+        Running { close_to_tray: setting("tray").as_deref() != Some("0"), autostart: crate::autostart::enabled(), ..Running::default() }
     }
 }
 
@@ -70,7 +76,14 @@ impl App {
                 self.anim_shown.clear();
                 rusdcord_discord::mem::trim_heap();
             }
-            WindowMsg::Tray(TrayEvent::Ready(ok)) => self.bg.tray = ok,
+            WindowMsg::Tray(TrayEvent::Ready(ok)) => {
+                self.bg.tray = ok;
+                // Started minimized but there's no tray to come back from:
+                // show the window, or rusdcord would run with no way in.
+                if !ok && self.bg.window.is_none() {
+                    return Task::batch([open_window(), self.load_faces(), self.load_images()]);
+                }
+            }
             WindowMsg::Tray(TrayEvent::Open) => {
                 return match self.bg.window {
                     Some(id) => Task::batch([window::minimize(id, false), window::gain_focus(id)]),
@@ -81,6 +94,10 @@ impl App {
             WindowMsg::CloseToTray(on) => {
                 self.bg.close_to_tray = on;
                 save_setting("tray", if on { "1" } else { "0" });
+            }
+            WindowMsg::Autostart(on) => {
+                self.bg.autostart_error = crate::autostart::set(on).err();
+                self.bg.autostart = crate::autostart::enabled();
             }
         }
         Task::none()

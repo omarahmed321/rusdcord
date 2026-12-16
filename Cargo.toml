@@ -67,7 +67,7 @@ tauri-winrt-notification = "0.8"
 # The icon in the notification area.
 tray-icon = { version = "0.21", default-features = false }
 # The tray's thread waits on its window messages directly.
-windows-sys = { version = "0.60", features = ["Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.60", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_Foundation"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }
