@@ -79,6 +79,8 @@ pub struct Ui {
     playing: Option<Playing>,
     pub quests: Option<Result<Vec<Quest>, String>>,
     pub quests_open: bool,
+    /// The Ctrl+/ list of keyboard shortcuts is showing.
+    pub shortcuts: bool,
     quest_note: Option<String>,
     reveal_email: bool,
     /// Desktop notifications for DMs and mentions.
@@ -194,6 +196,7 @@ impl Ui {
             sounds: setting("sounds").as_deref() != Some("0"),
             quests: None,
             quests_open: false,
+            shortcuts: false,
             quest_note: None,
             reveal_email: false,
         }
@@ -615,6 +618,7 @@ impl App {
             }
             UiMsg::Escape => {
                 if self.viewer.take().is_some()
+                    || std::mem::take(&mut self.ui.shortcuts)
                     || self.menu.take().is_some()
                     || self.gifs.take().is_some()
                     || self.switcher.take().is_some()

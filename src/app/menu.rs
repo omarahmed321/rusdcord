@@ -102,12 +102,7 @@ impl App {
                     Target::Guild(g) => store.guilds.iter().find(|x| x.id == g).map(|g| g.channels.clone()).unwrap_or_default(),
                     Target::Channel(c) => vec![c],
                 };
-                let read = store.mark_read(&channels);
-                match read.as_slice() {
-                    [] => Task::none(),
-                    [(c, m)] => Task::perform(net::ack(token, *c, *m), |_| Message::Done),
-                    _ => Task::perform(net::ack_bulk(token, read), |_| Message::Done),
-                }
+                ack_all(token, store.mark_read(&channels))
             }
             MenuMsg::Mute(on) => {
                 let target = menu.target;
@@ -250,5 +245,15 @@ fn menu_item_style(danger: bool, s: button::Status) -> button::Style {
         },
         border: Border { radius: 3.0.into(), ..Border::default() },
         ..Default::default()
+    }
+}
+
+/// Tells Discord about channels just marked read: one request for one
+/// channel, the bulk one for more.
+pub(super) fn ack_all(token: String, read: Vec<(u64, u64)>) -> Task<Message> {
+    match read.as_slice() {
+        [] => Task::none(),
+        [(c, m)] => Task::perform(net::ack(token, *c, *m), |_| Message::Done),
+        _ => Task::perform(net::ack_bulk(token, read), |_| Message::Done),
     }
 }

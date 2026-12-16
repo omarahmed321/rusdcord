@@ -20,6 +20,7 @@ mod forum;
 mod gifs;
 mod home;
 mod jump;
+mod keys;
 mod menu;
 mod ptt;
 mod switcher;
@@ -291,6 +292,9 @@ pub struct App {
     forum: Option<forum::Forum>,
     /// Suggestions picked while writing the message in the box.
     picked: Vec<complete::Suggestion>,
+    /// What was left unsent in each channel, kept while the app runs, as
+    /// Discord does when you switch away mid-sentence.
+    drafts: HashMap<u64, (String, Vec<complete::Suggestion>)>,
     /// A jump to a message waiting for its page to load.
     jump: Option<jump::Jump>,
     /// The message just jumped to and when, so it can light up and fade.
@@ -380,6 +384,7 @@ pub enum Message {
     Chat(ChatMsg),
     Home(HomeMsg),
     Switch(switcher::SwitchMsg),
+    Keys(keys::KeyMsg),
     Menu(menu::MenuMsg),
     Gifs(gifs::GifMsg),
     View(viewer::ViewMsg),
@@ -437,8 +442,9 @@ fn listen(ev: iced::Event) -> Option<Message> {
         }
         iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            modifiers,
             ..
-        }) => Some(Message::Ui(UiMsg::Escape)),
+        }) if !modifiers.shift() => Some(Message::Ui(UiMsg::Escape)),
         iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp),
             modifiers,
@@ -465,6 +471,37 @@ fn listen(ev: iced::Event) -> Option<Message> {
         {
             Some(Message::Switch(switcher::SwitchMsg::Toggle))
         }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => shortcut(&key, modifiers),
+        _ => None,
+    }
+}
+
+/// Discord's other shortcuts, with the keys it uses for them.
+fn shortcut(key: &iced::keyboard::Key, m: iced::keyboard::Modifiers) -> Option<Message> {
+    use iced::keyboard::{Key, key::Named};
+    let step = match key {
+        Key::Named(Named::ArrowUp) => -1,
+        Key::Named(Named::ArrowDown) => 1,
+        _ => 0,
+    };
+    if step != 0 {
+        return match (m.command(), m.alt(), m.shift()) {
+            (false, true, false) => Some(Message::Keys(keys::KeyMsg::Channel(step))),
+            (false, true, true) => Some(Message::Keys(keys::KeyMsg::Unread(step))),
+            (true, true, false) => Some(Message::Keys(keys::KeyMsg::Server(step))),
+            _ => None,
+        };
+    }
+    if matches!(key, Key::Named(Named::Escape)) && m.shift() {
+        return Some(Message::Keys(keys::KeyMsg::MarkServerRead));
+    }
+    let Key::Character(c) = key else { return None };
+    match (m.command(), m.shift(), c.to_lowercase().as_str()) {
+        (true, _, "/") => Some(Message::Keys(keys::KeyMsg::Help)),
+        (true, true, "m") => Some(Message::ToggleMute),
+        (true, true, "d") => Some(Message::ToggleDeafen),
+        (true, false, "e") => Some(Message::Home(HomeMsg::ToggleEmoji)),
+        (true, false, "g") => Some(Message::Gifs(gifs::GifMsg::Toggle)),
         _ => None,
     }
 }
@@ -598,6 +635,7 @@ impl App {
             viewer: None,
             forum: None,
             picked: Vec::new(),
+            drafts: HashMap::new(),
             jump: None,
             flash: None,
             ringtone: None,
@@ -821,6 +859,13 @@ impl App {
                 if self.channel != Some(id) {
                     self.pasted = None;
                     self.paste_error = None;
+                    // Keep what was being written here, and bring back what
+                    // was left in the channel we're opening.
+                    let left = (std::mem::take(&mut self.composer), std::mem::take(&mut self.picked));
+                    if let Some(old) = self.channel.filter(|_| !left.0.trim().is_empty()) {
+                        self.drafts.insert(old, left);
+                    }
+                    (self.composer, self.picked) = self.drafts.remove(&id).unwrap_or_default();
                     // Where the "New" line goes: after the last message we'd read.
                     self.home.unread_from = self.store.as_ref().and_then(|s| {
                         let c = s.channels.get(&id)?;
@@ -831,9 +876,7 @@ impl App {
                     self.subscribe_member_list();
                 }
                 self.img_window = IMAGE_WINDOW;
-                self.composer.clear();
-                self.picked.clear();
-                let mut tasks = vec![operation::focus(self.input.clone())];
+                let mut tasks = vec![operation::focus(self.input.clone()), operation::move_cursor_to_end(self.input.clone())];
                 if let Some(store) = &mut self.store {
                     store.touch(id);
                     if !store.messages.contains_key(&id) && !self.loading.contains(&id) {
@@ -1106,6 +1149,7 @@ impl App {
             Message::Chat(m) => return self.update_chat(m),
             Message::Home(m) => return self.update_home(m),
             Message::Switch(m) => return self.update_switcher(m),
+            Message::Keys(m) => return self.update_keys(m),
             Message::Menu(m) => return self.update_menu(m),
             Message::Gifs(m) => return self.update_gifs(m),
             Message::View(m) => return self.update_viewer(m),
@@ -2190,6 +2234,9 @@ impl App {
         }
         if let Some(v) = self.viewer_view() {
             layers = layers.push(v);
+        }
+        if let Some(k) = self.shortcuts_view() {
+            layers = layers.push(k);
         }
         if let Some(call) = self.incoming_call(store) {
             layers = layers.push(call);

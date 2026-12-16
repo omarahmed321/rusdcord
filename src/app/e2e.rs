@@ -431,6 +431,23 @@ fn whole_app_against_fake_discord() {
     h.send(Message::Send);
     h.until("emoji sent", |h| h.logged("rest").iter().any(|e| e["body"]["content"] == "so <a:fire_dance:778> and 🎉"));
 
+    // Alt+Down moves to the next channel and keeps the unsent words here;
+    // Alt+Up comes back to them. The thread under this channel is next.
+    h.send(Message::Composer("half written".into()));
+    h.send(Message::Keys(keys::KeyMsg::Channel(1)));
+    assert_eq!(h.app.channel, Some(115));
+    assert_eq!(h.app.composer, "");
+    h.send(Message::Keys(keys::KeyMsg::Channel(-1)));
+    assert_eq!(h.app.channel, Some(CHAT));
+    assert_eq!(h.app.composer, "half written");
+    h.send(Message::Composer(String::new()));
+    // Ctrl+/ lists the shortcuts; Escape closes the list.
+    h.send(Message::Keys(keys::KeyMsg::Help));
+    assert!(h.shows("Keyboard Shortcuts"));
+    h.shot("shortcuts");
+    h.send(Message::Ui(UiMsg::Escape));
+    assert!(!h.app.ui.shortcuts);
+
     // Delete the reply, after confirming.
     let reply = h.mine("a reply").unwrap().id;
     h.hover(reply);
