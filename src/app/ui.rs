@@ -270,7 +270,7 @@ fn call_button<'a>(icon: Icon, tint: Tint, on: bool, tip: &'static str, msg: Opt
     with_tip(b, tip)
 }
 
-fn tip_style(_: &Theme) -> container::Style {
+pub(super) fn tip_style(_: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Color::from_rgb8(0x11, 0x12, 0x14))),
         text_color: Some(TEXT),

@@ -501,6 +501,19 @@ async def reaction(request):
                        {"user_id": ME["id"], "channel_id": ch, "message_id": mid, "emoji": emoji})
     return web.Response(status=204)
 
+async def reactors(request):
+    """Who reacted: ME first when the message says so, then the other fake users up to the count."""
+    auth(request)
+    ch, mid, raw = request.match_info["ch"], request.match_info["mid"], request.match_info["emoji"]
+    log("rest_reactors", path=request.path, emoji=raw)
+    name, _, eid = raw.partition(":")
+    m = find(ch, mid)
+    r = m and next((r for r in m.get("reactions", []) if (r["emoji"].get("id") or r["emoji"]["name"]) == (eid or name)), None)
+    if not r:
+        return web.json_response([])
+    who = ([ME] if r["me"] else []) + USERS
+    return web.json_response(who[: min(r["count"], int(request.query.get("limit", "3")))])
+
 async def typing(request):
     auth(request)
     log("rest_typing", path=request.path)
@@ -784,6 +797,7 @@ app.router.add_patch("/api/v9/channels/{ch}/messages/{mid}", edit_message)
 app.router.add_delete("/api/v9/channels/{ch}/messages/{mid}", delete_message)
 app.router.add_put("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}/@me", reaction)
 app.router.add_delete("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}/@me", reaction)
+app.router.add_get("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}", reactors)
 app.router.add_post("/api/v9/channels/{ch}/typing", typing)
 app.router.add_get("/api/v9/channels/{ch}/pins", get_pins)
 app.router.add_get("/api/v9/guilds/{g}/messages/search", search)

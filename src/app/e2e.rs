@@ -345,8 +345,14 @@ fn whole_app_against_fake_discord() {
     h.settle();
     let r = &h.mine("hello **there** again").unwrap().reactions;
     assert_eq!((r.len(), r[0].count, r[0].me), (1, 1, true));
-    // A second click takes it back.
+    // Hovering the pill asks who reacted and keeps the names for the tooltip.
     let fire = r[0].emoji.clone();
+    let key = (id, fire.api_key(), 1);
+    h.send(Message::Chat(ChatMsg::ReactHover(id, fire.clone(), 1)));
+    h.until("reactors asked", |h| !h.logged("rest_reactors").is_empty());
+    h.until("reactors kept", |h| h.app.chat.reactors.get(&key).is_some_and(Option::is_some));
+    assert_eq!(h.app.chat.reactors[&key], Some(vec!["عمر".to_owned()]));
+    // A second click takes it back.
     h.send(Message::Chat(ChatMsg::React(id, fire)));
     h.until("reaction removed", |h| h.mine("hello **there** again").is_some_and(|m| m.reactions.is_empty()));
 

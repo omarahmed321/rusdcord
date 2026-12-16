@@ -47,6 +47,9 @@ pub struct Chat {
     typing_sent: Option<(u64, Instant)>,
     /// Why the last edit, delete or reaction failed.
     error: Option<String>,
+    /// Who reacted, by (message, emoji, count): a new count asks again.
+    /// `None` while the names are on their way.
+    pub(super) reactors: HashMap<(u64, String, u32), Option<Vec<String>>>,
 }
 
 /// What a click on a piece of message text does.
@@ -73,6 +76,10 @@ pub enum ChatMsg {
     Delete(u64),
     Picker(u64),
     React(u64, Emoji),
+    /// The pointer is on a reaction: (message, emoji, its count). Asks who
+    /// reacted, once per count.
+    ReactHover(u64, Emoji, u32),
+    Reactors((u64, String, u32), Result<Vec<String>, String>),
     Pin(u64, bool),
     /// Picks or unpicks a poll answer: (message, answer).
     Vote(u64, u32),
@@ -131,7 +138,7 @@ impl Chat {
 
 impl App {
     pub(super) fn update_chat(&mut self, msg: ChatMsg) -> Task<Message> {
-        if !matches!(msg, ChatMsg::Hover(..) | ChatMsg::TypingTick | ChatMsg::Done(_)) {
+        if !matches!(msg, ChatMsg::Hover(..) | ChatMsg::TypingTick | ChatMsg::Done(_) | ChatMsg::ReactHover(..) | ChatMsg::Reactors(..)) {
             self.chat.error = None;
         }
         let channel = self.channel.unwrap_or(0);
@@ -255,6 +262,23 @@ impl App {
                 self.forwarding = Some((channel, id));
                 self.switcher = Some(String::new());
                 return operation::focus(switcher::FIELD_ID);
+            }
+            ChatMsg::ReactHover(id, emoji, count) => {
+                let key = (id, emoji.api_key(), count);
+                if self.chat.reactors.contains_key(&key) {
+                    return Task::none();
+                }
+                // Only the open channel's names are kept; they're cheap to ask again.
+                self.chat.reactors.retain(|(m, ..), _| {
+                    self.store.as_ref().and_then(|s| s.messages.get(&channel)).is_some_and(|l| l.iter().any(|x| x.id == *m))
+                });
+                self.chat.reactors.insert(key.clone(), None);
+                let ask = net::reactors(self.tok(), channel, id, key.1.clone());
+                return Task::perform(ask, move |r| Message::Chat(ChatMsg::Reactors(key.clone(), r)));
+            }
+            ChatMsg::Reactors(key, r) => {
+                // A failed ask leaves the tip as the bare emoji.
+                self.chat.reactors.insert(key, Some(r.unwrap_or_default()));
             }
             ChatMsg::Picker(id) => self.chat.picker = if self.chat.picker == Some(id) { None } else { Some(id) },
             ChatMsg::React(id, emoji) => {
@@ -571,20 +595,26 @@ impl App {
             ]
             .spacing(5)
             .align_y(Alignment::Center);
-            r = r.push(
-                button(pill)
-                    .padding([2, 7])
-                    .style(move |_, s| button::Style {
-                        background: Some(Background::Color(match (me, s) {
-                            (true, _) => Color::from_rgba8(0x58, 0x65, 0xf2, 0.15),
-                            (false, button::Status::Hovered) => HOVER,
-                            _ => BG_SIDE,
-                        })),
-                        border: Border { color: if me { ACCENT } else { Color::TRANSPARENT }, width: 1.0, radius: 8.0.into() },
-                        ..Default::default()
-                    })
-                    .on_press(Message::Chat(ChatMsg::React(m.id, re.emoji.clone()))),
-            );
+            let key = (m.id, re.emoji.api_key(), re.count);
+            let tip = reacted_tip(self.chat.reactors.get(&key), re.count, &re.emoji);
+            let b = button(pill)
+                .padding([2, 7])
+                .style(move |_, s| button::Style {
+                    background: Some(Background::Color(match (me, s) {
+                        (true, _) => Color::from_rgba8(0x58, 0x65, 0xf2, 0.15),
+                        (false, button::Status::Hovered) => HOVER,
+                        _ => BG_SIDE,
+                    })),
+                    border: Border { color: if me { ACCENT } else { Color::TRANSPARENT }, width: 1.0, radius: 8.0.into() },
+                    ..Default::default()
+                })
+                .on_press(Message::Chat(ChatMsg::React(m.id, re.emoji.clone())));
+            let hover = mouse_area(b).on_enter(Message::Chat(ChatMsg::ReactHover(m.id, re.emoji.clone(), re.count)));
+            r = r.push(iced::widget::tooltip(
+                hover,
+                container(text(tip).size(13).shaping(text::Shaping::Advanced)).padding([6, 10]).max_width(260).style(ui::tip_style),
+                iced::widget::tooltip::Position::Top,
+            ));
         }
         Some(r.wrap().vertical_spacing(4).into())
     }
@@ -775,4 +805,42 @@ fn tool_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message
             ..Default::default()
         })
         .into()
+}
+
+/// Discord's tip on a reaction: "Sara, Lina and 3 others reacted with :fire:".
+fn reacted_tip(names: Option<&Option<Vec<String>>>, count: u32, emoji: &Emoji) -> String {
+    let what = if emoji.id.is_some() { format!(":{}:", emoji.name) } else { emoji.name.clone() };
+    let names = match names {
+        Some(Some(n)) if !n.is_empty() => n,
+        Some(None) => return "Loading…".into(),
+        _ => return format!("{count} reacted with {what}"),
+    };
+    let others = count.saturating_sub(names.len() as u32);
+    let who = match (names.as_slice(), others) {
+        ([one], 0) => one.clone(),
+        ([a, b], 0) => format!("{a} and {b}"),
+        (list, 0) => format!("{} and {}", list[..list.len() - 1].join(", "), list[list.len() - 1]),
+        (list, 1) => format!("{} and 1 other", list.join(", ")),
+        (list, n) => format!("{} and {n} others", list.join(", ")),
+    };
+    format!("{who} reacted with {what}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaction_tips() {
+        let fire = Emoji { name: "🔥".into(), id: None };
+        let names = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(reacted_tip(Some(&names(&["Sara"])), 1, &fire), "Sara reacted with 🔥");
+        assert_eq!(reacted_tip(Some(&names(&["Sara", "Lina"])), 2, &fire), "Sara and Lina reacted with 🔥");
+        assert_eq!(reacted_tip(Some(&names(&["A", "B", "C"])), 3, &fire), "A, B and C reacted with 🔥");
+        assert_eq!(reacted_tip(Some(&names(&["A", "B", "C"])), 4, &fire), "A, B, C and 1 other reacted with 🔥");
+        assert_eq!(reacted_tip(Some(&names(&["A", "B", "C"])), 9, &fire), "A, B, C and 6 others reacted with 🔥");
+        assert_eq!(reacted_tip(Some(&None), 2, &fire), "Loading…");
+        let party = Emoji { name: "party".into(), id: Some(777) };
+        assert_eq!(reacted_tip(None, 2, &party), "2 reacted with :party:");
+    }
 }

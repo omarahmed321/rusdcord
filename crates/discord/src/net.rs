@@ -303,6 +303,15 @@ pub async fn react(token: String, channel: u64, id: u64, emoji: String, add: boo
     call(api(method, &path, &token)).await.map(drop)
 }
 
+/// The first few people who reacted with `emoji`, by display name, for the
+/// "who reacted" tip. Three is all the tip names, as in Discord.
+pub async fn reactors(token: String, channel: u64, id: u64, emoji: String) -> Result<Vec<String>, String> {
+    let path = format!("/channels/{channel}/messages/{id}/reactions/{}?limit=3", percent_encode(&emoji));
+    let body = call(api(reqwest::Method::GET, &path, &token)).await?;
+    let users: Vec<crate::model::UserRaw> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    Ok(users.iter().map(|u| u.display().to_owned()).collect())
+}
+
 /// Shows "is typing…" to others for about 10 seconds.
 pub async fn typing(token: String, channel: u64) {
     fire(api(reqwest::Method::POST, &format!("/channels/{channel}/typing"), &token)).await
