@@ -665,6 +665,14 @@ fn whole_app_against_fake_discord() {
     h.send(Message::JumpToPresent);
     assert!(!h.app.reading_old);
 
+    // #rules can be read but not written in, so its box is Discord's
+    // "no permission" line; the chat next door still has a box.
+    assert!(h.store().channels[&117].read_only && !h.store().channels[&111].read_only);
+    h.send(Message::SelectChannel(117));
+    assert!(h.shows("You do not have permission to send messages in this channel."));
+    h.send(Message::SelectChannel(111));
+    assert!(!h.shows("You do not have permission to send messages in this channel."));
+
     // A discord.com link to a message we can see opens it here and lights
     // it up, rather than going to the browser; so does a reply's quote.
     let answered = h.messages(CHAT).iter().find_map(|m| m.reply.as_ref().map(|r| r.id)).expect("a reply in the chat");

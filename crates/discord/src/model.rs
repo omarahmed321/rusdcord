@@ -1429,6 +1429,7 @@ impl Message {
 }
 
 pub const VIEW_CHANNEL: u64 = 1 << 10;
+pub const SEND_MESSAGES: u64 = 1 << 11;
 pub const ADMINISTRATOR: u64 = 1 << 3;
 
 #[derive(Debug, Clone)]
@@ -1441,6 +1442,9 @@ pub struct Channel {
     pub guild: Option<u64>,
     pub last_message_id: u64,
     pub visible: bool,
+    /// A server channel I may read but not write in: the composer gives way
+    /// to Discord's "no permission" line.
+    pub read_only: bool,
     pub muted: bool,
     /// The other person in a one-to-one DM, for their picture.
     pub dm_user: Option<u64>,
@@ -1466,6 +1470,7 @@ impl Channel {
             guild: Some(guild),
             last_message_id: t.last_message_id.unwrap_or(0),
             visible,
+            read_only: false,
             muted,
             dm_user: None,
             recipients: Vec::new(),
@@ -1650,16 +1655,19 @@ pub fn name_color(role_colors: &HashMap<u64, (i32, u32)>, roles: &[u64]) -> u32 
     roles.iter().filter_map(|r| role_colors.get(r)).max_by_key(|(pos, _)| *pos).map(|(_, c)| *c).unwrap_or(0)
 }
 
-fn compute_view(owner: u64, me: u64, guild_id: u64, roles: &HashMap<u64, u64>, my_roles: &[u64], ow: &[OverwriteRaw]) -> bool {
+/// What I may do in a server channel, worked out the way Discord's docs
+/// lay it out: @everyone, then my roles, then the channel's overwrites for
+/// @everyone, my roles and me. Owners and administrators may do everything.
+fn my_permissions(owner: u64, me: u64, guild_id: u64, roles: &HashMap<u64, u64>, my_roles: &[u64], ow: &[OverwriteRaw]) -> u64 {
     if owner == me {
-        return true;
+        return u64::MAX;
     }
     let mut perms = roles.get(&guild_id).copied().unwrap_or(0);
     for r in my_roles {
         perms |= roles.get(r).copied().unwrap_or(0);
     }
     if perms & ADMINISTRATOR != 0 {
-        return true;
+        return u64::MAX;
     }
     if let Some(o) = ow.iter().find(|o| o.id == guild_id) {
         perms = (perms & !o.deny) | o.allow;
@@ -1673,7 +1681,7 @@ fn compute_view(owner: u64, me: u64, guild_id: u64, roles: &HashMap<u64, u64>, m
     if let Some(o) = ow.iter().find(|o| o.kind == 1 && o.id == me) {
         perms = (perms & !o.deny) | o.allow;
     }
-    perms & VIEW_CHANNEL != 0
+    perms
 }
 
 impl Store {
@@ -1773,7 +1781,8 @@ impl Store {
         let muted = self.muted_guilds.contains(&g.id);
         let mut ids = Vec::new();
         for c in g.channels {
-            let visible = c.kind == 4 || compute_view(owner, self.me, g.id, &roles, &my_roles, &c.permission_overwrites);
+            let perms = my_permissions(owner, self.me, g.id, &roles, &my_roles, &c.permission_overwrites);
+            let visible = c.kind == 4 || perms & VIEW_CHANNEL != 0;
             ids.push(c.id);
             self.channels.insert(
                 c.id,
@@ -1786,6 +1795,7 @@ impl Store {
                     guild: Some(g.id),
                     last_message_id: c.last_message_id.unwrap_or(0),
                     visible,
+                    read_only: perms & SEND_MESSAGES == 0,
                     muted: self.muted_channels.contains(&c.id),
                     dm_user: None,
                     recipients: Vec::new(),
@@ -1904,6 +1914,7 @@ impl Store {
                 guild: None,
                 last_message_id: c.last_message_id.unwrap_or(0),
                 visible: true,
+                read_only: false,
                 muted: self.muted_channels.contains(&c.id),
                 dm_user,
                 recipients,
@@ -1935,10 +1946,12 @@ impl Store {
                 let Some(g) = self.guilds.iter_mut().find(|g| g.id == gid) else {
                     return;
                 };
-                let visible = if matches!(c.kind, 10..=12) {
+                let perms = my_permissions(g.owner_id, self.me, gid, &g.roles, &g.my_roles, &c.permission_overwrites);
+                let thread = matches!(c.kind, 10..=12);
+                let visible = if thread {
                     c.parent_id.and_then(|p| self.channels.get(&p)).is_some_and(|p| p.visible)
                 } else {
-                    c.kind == 4 || compute_view(g.owner_id, self.me, gid, &g.roles, &g.my_roles, &c.permission_overwrites)
+                    c.kind == 4 || perms & VIEW_CHANNEL != 0
                 };
                 if !g.channels.contains(&c.id) {
                     g.channels.push(c.id);
@@ -1955,6 +1968,7 @@ impl Store {
                         guild: Some(gid),
                         last_message_id: c.last_message_id.unwrap_or(last),
                         visible,
+                        read_only: !thread && perms & SEND_MESSAGES == 0,
                         muted: self.muted_channels.contains(&c.id),
                         dm_user: None,
                         recipients: Vec::new(),
@@ -2568,13 +2582,13 @@ mod tests {
         roles.insert(1, VIEW_CHANNEL); // @everyone, guild id 1
         roles.insert(7, 0);
         let deny_everyone = vec![OverwriteRaw { id: 1, kind: 0, allow: 0, deny: VIEW_CHANNEL }];
-        assert!(!compute_view(9, 2, 1, &roles, &[], &deny_everyone));
+        assert!(my_permissions(9, 2, 1, &roles, &[], &deny_everyone) & VIEW_CHANNEL == 0);
         let allow_role = vec![
             OverwriteRaw { id: 1, kind: 0, allow: 0, deny: VIEW_CHANNEL },
             OverwriteRaw { id: 7, kind: 0, allow: VIEW_CHANNEL, deny: 0 },
         ];
-        assert!(compute_view(9, 2, 1, &roles, &[7], &allow_role));
-        assert!(compute_view(2, 2, 1, &roles, &[], &deny_everyone));
+        assert!(my_permissions(9, 2, 1, &roles, &[7], &allow_role) & VIEW_CHANNEL != 0);
+        assert!(my_permissions(2, 2, 1, &roles, &[], &deny_everyone) & VIEW_CHANNEL != 0);
     }
 
     #[test]

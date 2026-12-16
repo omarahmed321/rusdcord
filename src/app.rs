@@ -2866,6 +2866,17 @@ impl App {
         if let Some(picker) = self.emoji_picker().or_else(|| self.gif_picker()) {
             bottom = bottom.push(container(picker).align_right(Length::Fill));
         }
+        // A channel I can read but not write in, such as #rules, shows
+        // Discord's own line where the box would be.
+        let composer: Element<'_, Message> = if store.channels.get(&cid).is_some_and(|c| c.read_only) {
+            container(text("You do not have permission to send messages in this channel.").size(15).color(FAINT))
+                .padding([12, 14])
+                .width(Length::Fill)
+                .style(|_| rounded(BG_INPUT, 8.0))
+                .into()
+        } else {
+            composer.into()
+        };
         bottom = bottom.push(column![composer, self.under_composer(cid)]);
         let chat = column![messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 4.0, left: 16.0 })];
         // Search results and pinned messages float over the top right of the chat.
