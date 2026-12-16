@@ -593,6 +593,9 @@ fn whole_app_against_fake_discord() {
     h.until("sticker messages", |h| h.messages(111).iter().any(|m| m.attachments.iter().any(|a| a.filename == "Wave")));
     h.until("sticker picture fetched", |h| h.logged("cdn").iter().any(|e| e["path"] == "/stickers/888.png"));
     assert!(h.messages(111).iter().any(|m| m.embeds.iter().any(|e| e.0.as_deref() == Some("Dancing"))));
+    // A forwarded message shows the copy's text under a "Forwarded" line.
+    assert!(h.messages(111).iter().any(|m| m.forwarded && m.content == "a forwarded **tip**"));
+    assert!(h.shows("↪  Forwarded"));
     h.shot("sticker");
 
     // A picture opens in the viewer at screen size, and Escape closes it.

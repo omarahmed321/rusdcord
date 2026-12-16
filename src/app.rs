@@ -1950,6 +1950,7 @@ impl App {
             pinned: false,
             poll: None,
             thread: None,
+            forwarded: false,
         });
     }
 
@@ -2905,6 +2906,9 @@ impl App {
             body = body.push(head);
         }
         let content = if m.kind != 0 && m.kind != 19 && m.content.is_empty() { system_text(m.kind) } else { m.content.clone() };
+        if m.forwarded {
+            body = body.push(text("↪  Forwarded").size(13).font(Font { style: font::Style::Italic, ..Font::DEFAULT }).color(FAINT));
+        }
         if let Some(t) = self.message_text(store, m, guild, content) {
             body = body.push(t);
         }

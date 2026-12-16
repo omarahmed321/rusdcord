@@ -808,6 +808,30 @@ pub struct MessageRaw {
     pub thread: Option<Box<ChannelRaw>>,
     #[serde(default)]
     pub sticker_items: Vec<StickerRaw>,
+    /// A forwarded message: a copy of the original, which has no text of
+    /// its own outside this list.
+    #[serde(default, deserialize_with = "null_default")]
+    pub message_snapshots: Vec<SnapshotRaw>,
+}
+
+/// One forwarded message, as Discord copies it into the new one.
+#[derive(Deserialize, Default)]
+pub struct SnapshotRaw {
+    #[serde(default)]
+    pub message: SnapshotMessage,
+}
+
+/// The parts of a forwarded message that are copied: never its author.
+#[derive(Deserialize, Default)]
+pub struct SnapshotMessage {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub attachments: Option<Vec<AttachmentRaw>>,
+    #[serde(default)]
+    pub embeds: Option<Vec<EmbedRaw>>,
+    #[serde(default)]
+    pub sticker_items: Vec<StickerRaw>,
 }
 
 /// A sticker as a message carries it: just enough to fetch its picture.
@@ -1154,6 +1178,8 @@ pub struct Message {
     pub poll: Option<Box<Poll>>,
     /// The thread started from this message: its id, name and message count.
     pub thread: Option<Box<(u64, String, u32)>>,
+    /// It is a copy of a message forwarded from elsewhere.
+    pub forwarded: bool,
 }
 
 /// The local day something was created, read from its snowflake id (the top
@@ -1182,7 +1208,20 @@ pub fn local_time(ts: &str) -> String {
 }
 
 impl Message {
-    pub fn from_raw(m: MessageRaw) -> Self {
+    pub fn from_raw(mut m: MessageRaw) -> Self {
+        // A forward shows the copied message as its own body, under a
+        // "Forwarded" line; any comment sent with it comes first.
+        let forwarded = !m.message_snapshots.is_empty();
+        for snap in std::mem::take(&mut m.message_snapshots).into_iter().map(|s| s.message) {
+            let copied = snap.content.unwrap_or_default();
+            if !copied.is_empty() {
+                let own = m.content.take().unwrap_or_default();
+                m.content = Some(if own.is_empty() { copied } else { format!("{own}\n{copied}") });
+            }
+            m.attachments.get_or_insert_default().extend(snap.attachments.unwrap_or_default());
+            m.embeds.get_or_insert_default().extend(snap.embeds.unwrap_or_default());
+            m.sticker_items.extend(snap.sticker_items);
+        }
         let author = m.author.unwrap_or_default();
         let member_roles = m.member.as_ref().map(|mm| mm.roles.clone());
         let name: Arc<str> =
@@ -1259,6 +1298,7 @@ impl Message {
             pinned: m.pinned,
             poll: m.poll.map(|p| Box::new(Poll::from_raw(p))),
             thread: m.thread.map(|t| Box::new((t.id, t.name, t.message_count.unwrap_or(0)))),
+            forwarded,
         }
     }
 }

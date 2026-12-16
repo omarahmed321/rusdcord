@@ -96,6 +96,8 @@ history["111"] += [
     msg("111", A, "مختلط: Rust هو أسرع language جربتها 100%", embeds=[{"title": "عنوان الـ embed", "description": "وصف بالعربي and English", "url": "https://example.com"}]),
     msg("111", S, "", sticker_items=[{"id": "888", "name": "Wave", "format_type": 1}]),
     msg("111", S, "", sticker_items=[{"id": "889", "name": "Dancing", "format_type": 3}]),
+    msg("111", S, "", message_reference={"type": 1, "channel_id": "112", "message_id": "1"},
+        message_snapshots=[{"message": {"content": "a forwarded **tip**", "attachments": [], "embeds": []}}]),
 ]
 for i in range(60):
     history["112"].append(msg("112", S, f"older english message number {i}"))
