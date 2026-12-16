@@ -1266,6 +1266,8 @@ fn is_video(name: &str, ct: Option<&str>) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct Reply {
+    /// The message replied to, so clicking the quote can jump there.
+    pub id: u64,
     pub author: Arc<str>,
     pub snippet: String,
 }
@@ -1392,6 +1394,7 @@ impl Message {
         let reply = m.referenced_message.map(|r| {
             let a = r.author.unwrap_or_default();
             Reply {
+                id: r.id,
                 author: a.display().to_owned().into(),
                 snippet: crate::markdown::plain(&r.content.unwrap_or_default()).chars().take(80).collect(),
             }

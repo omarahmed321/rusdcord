@@ -665,6 +665,13 @@ fn whole_app_against_fake_discord() {
     h.send(Message::JumpToPresent);
     assert!(!h.app.reading_old);
 
+    // A discord.com link to a message we can see opens it here and lights
+    // it up, rather than going to the browser; so does a reply's quote.
+    let answered = h.messages(CHAT).iter().find_map(|m| m.reply.as_ref().map(|r| r.id)).expect("a reply in the chat");
+    h.send(Message::Open(format!("https://discord.com/channels/{SERVER}/{CHAT}/{answered}")));
+    h.until("jumped to the linked message", |h| h.app.channel == Some(CHAT) && h.app.flash.is_some_and(|(id, _)| id == answered));
+    h.send(Message::SelectChannel(111));
+
     // A picture opens in the viewer at screen size, and Escape closes it.
     let cat = h.messages(111).iter().flat_map(|m| m.attachments.clone()).find(|a| a.filename == "cat.png").unwrap();
     h.send(Message::View(viewer::ViewMsg::Open {

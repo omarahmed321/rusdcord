@@ -1096,6 +1096,16 @@ impl App {
             Message::ImageLoaded(url, r) => self.images.insert(url, Img::loaded(r)),
             Message::FaceLoaded(url, r) | Message::ExtraLoaded(url, r) => self.faces.insert(url, Img::loaded(r)),
             Message::Open(url) => {
+                // A link to a channel or message we can see opens here, not in
+                // the browser, the way Discord's own app treats its links.
+                if let Some((channel, message)) = discord_link(&url)
+                    && self.store.as_ref().is_some_and(|s| s.channels.contains_key(&channel))
+                {
+                    return match message {
+                        Some(message) => self.update(Message::Jump(channel, message)),
+                        None => self.update(Message::SelectChannel(channel)),
+                    };
+                }
                 if url.starts_with("https://") || url.starts_with("http://") {
                     let _ = open::that_detached(url);
                 }
@@ -1954,10 +1964,11 @@ impl App {
         let Some(list) = store.messages.get_mut(&out.channel) else {
             return;
         };
-        let reply = out
-            .reply
-            .and_then(|id| list.iter().find(|m| m.id == id))
-            .map(|m| model::Reply { author: m.author.clone(), snippet: crate::markdown::plain(&m.content).chars().take(80).collect() });
+        let reply = out.reply.and_then(|id| list.iter().find(|m| m.id == id)).map(|m| model::Reply {
+            id: m.id,
+            author: m.author.clone(),
+            snippet: crate::markdown::plain(&m.content).chars().take(80).collect(),
+        });
         list.push_back(Msg {
             id: 0,
             channel_id: out.channel,
@@ -2918,19 +2929,20 @@ impl App {
         if !grouped {
             if let Some(r) = &m.reply {
                 // Separate pieces, so an Arabic name doesn't turn the whole line right to left.
-                body = body.push(
-                    row![
-                        text("↱").size(12).color(FAINT),
-                        text(r.author.to_string())
-                            .size(12)
-                            .font(BOLD)
-                            .color(MUTED)
-                            .shaping(text::Shaping::Advanced)
-                            .wrapping(text::Wrapping::None),
-                        text(r.snippet.clone()).size(12).color(FAINT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
-                    ]
-                    .spacing(6),
-                );
+                let quote = row![
+                    text("↱").size(12).color(FAINT),
+                    text(r.author.to_string())
+                        .size(12)
+                        .font(BOLD)
+                        .color(MUTED)
+                        .shaping(text::Shaping::Advanced)
+                        .wrapping(text::Wrapping::None),
+                    text(r.snippet.clone()).size(12).color(FAINT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
+                ]
+                .spacing(6);
+                // Clicking the quote jumps up to the message it answers, as in Discord.
+                let to = Message::Jump(m.channel_id, r.id);
+                body = body.push(mouse_area(quote).on_press(to).interaction(iced::mouse::Interaction::Pointer));
             }
             let name_color = store.name_color(guild, m.author_id).map(rgb).unwrap_or(Color::WHITE);
             let mut head = row![text(m.author.to_string()).font(BOLD).color(name_color).shaping(text::Shaping::Advanced)]
@@ -3596,9 +3608,41 @@ fn embed_view(e: &model::Embed) -> Element<'_, Message> {
         .into()
 }
 
+/// The channel and maybe message a discord.com link points at:
+/// `https://discord.com/channels/<server or @me>/<channel>[/<message>]`,
+/// also from the ptb, canary and old discordapp.com hosts.
+fn discord_link(url: &str) -> Option<(u64, Option<u64>)> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let ok = ["discord.com", "ptb.discord.com", "canary.discord.com", "discordapp.com"].contains(&host);
+    let mut parts = path.split(['?', '#']).next()?.trim_end_matches('/').split('/');
+    if !ok || parts.next()? != "channels" {
+        return None;
+    }
+    let _place = parts.next()?;
+    let channel = parts.next()?.parse().ok()?;
+    let message = match parts.next() {
+        Some(m) => Some(m.parse().ok()?),
+        None => None,
+    };
+    parts.next().is_none().then_some((channel, message))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discord_links() {
+        assert_eq!(discord_link("https://discord.com/channels/100/112/9"), Some((112, Some(9))));
+        assert_eq!(discord_link("https://ptb.discord.com/channels/@me/200"), Some((200, None)));
+        assert_eq!(discord_link("https://discordapp.com/channels/1/2/3?x=1"), Some((2, Some(3))));
+        assert_eq!(discord_link("https://discord.com/channels/1/2/3/4"), None);
+        assert_eq!(discord_link("https://evil.com/channels/1/2"), None);
+        assert_eq!(discord_link("https://discord.com.evil.com/channels/1/2"), None);
+        assert_eq!(discord_link("https://discord.com/invite/abc"), None);
+    }
 
     #[test]
     fn paragraph_direction() {
