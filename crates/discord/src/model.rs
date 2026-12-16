@@ -776,6 +776,81 @@ pub struct EmbedRaw {
     pub image: Option<EmbedMedia>,
     #[serde(default)]
     pub thumbnail: Option<EmbedMedia>,
+    /// The stripe down the left side, as 0xRRGGBB.
+    #[serde(default)]
+    pub color: Option<u32>,
+    #[serde(default)]
+    pub author: Option<EmbedName>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub fields: Vec<EmbedFieldRaw>,
+    #[serde(default)]
+    pub footer: Option<EmbedFooter>,
+    /// Who made the page a link preview is of, such as "YouTube".
+    #[serde(default)]
+    pub provider: Option<EmbedName>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct EmbedName {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct EmbedFooter {
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct EmbedFieldRaw {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub inline: bool,
+}
+
+/// The longest embed text we keep. Discord allows 4096 in a description;
+/// a chat line rarely needs more than this, and it keeps memory flat.
+const EMBED_TEXT: usize = 1000;
+
+/// A box under a message: a link preview, or what a bot built.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Embed {
+    /// The small line on top: who or what it's from.
+    pub author: Option<String>,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub description: Option<String>,
+    /// (name, value, whether it may sit beside the one before it).
+    pub fields: Vec<(String, String, bool)>,
+    pub footer: Option<String>,
+    pub color: Option<u32>,
+}
+
+impl Embed {
+    /// A plain box with a title and a line, for notes the app makes itself.
+    pub fn note(title: impl Into<String>, line: impl Into<String>) -> Self {
+        Embed { title: Some(title.into()), description: Some(line.into()), ..Default::default() }
+    }
+
+    fn from_raw(e: EmbedRaw) -> Option<Self> {
+        let cut = |t: String| -> String { t.chars().take(EMBED_TEXT).collect() };
+        let out = Embed {
+            author: e.author.and_then(|a| a.name).or_else(|| e.provider.and_then(|p| p.name)),
+            title: e.title,
+            url: e.url,
+            description: e.description.map(cut),
+            fields: e.fields.into_iter().take(25).map(|f| (f.name, cut(f.value), f.inline)).collect(),
+            footer: e.footer.and_then(|f| f.text),
+            color: e.color,
+        };
+        // A preview that's only a picture shows as the picture alone.
+        let empty = out.title.is_none() && out.description.is_none() && out.fields.is_empty() && out.author.is_none();
+        (!empty).then_some(out)
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1194,7 +1269,7 @@ pub struct Message {
     pub time: String,
     pub edited: bool,
     pub attachments: Vec<Attachment>,
-    pub embeds: Vec<(Option<String>, Option<String>, Option<String>)>,
+    pub embeds: Vec<Embed>,
     pub mention_ids: Vec<u64>,
     pub mention_roles: Vec<u64>,
     pub mention_everyone: bool,
@@ -1270,8 +1345,8 @@ impl Message {
             attachments.push(Attachment { filename: a.filename, url: a.url, preview, width: w, height: h, size: a.size, voice });
         }
         let mut embeds = Vec::new();
-        for e in m.embeds.unwrap_or_default() {
-            let media = e.image.or(e.thumbnail);
+        for mut e in m.embeds.unwrap_or_default() {
+            let media = e.image.take().or(e.thumbnail.take());
             if let Some(media) = media {
                 let proxy = media.proxy_url.clone().unwrap_or_else(|| media.url.clone());
                 if !proxy.is_empty() {
@@ -1288,17 +1363,14 @@ impl Message {
                     });
                 }
             }
-            if e.title.is_some() || e.description.is_some() {
-                let desc = e.description.map(|d| d.chars().take(300).collect());
-                embeds.push((e.title, desc, e.url));
-            }
+            embeds.extend(Embed::from_raw(e));
         }
         for st in m.sticker_items {
             let name = st.name.clone();
             match st.picture() {
                 Some(pic) => attachments.push(pic),
                 // What the official app shows when it can't play one.
-                None => embeds.push((Some(name), Some("Sticker".to_owned()), None)),
+                None => embeds.push(Embed::note(name, "Sticker")),
             }
         }
         let reply = m.referenced_message.map(|r| {

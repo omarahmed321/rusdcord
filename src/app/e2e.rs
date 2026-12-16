@@ -620,10 +620,16 @@ fn whole_app_against_fake_discord() {
     h.send(Message::SelectChannel(111));
     h.until("sticker messages", |h| h.messages(111).iter().any(|m| m.attachments.iter().any(|a| a.filename == "Wave")));
     h.until("sticker picture fetched", |h| h.logged("cdn").iter().any(|e| e["path"] == "/stickers/888.png"));
-    assert!(h.messages(111).iter().any(|m| m.embeds.iter().any(|e| e.0.as_deref() == Some("Dancing"))));
+    assert!(h.messages(111).iter().any(|m| m.embeds.iter().any(|e| e.title.as_deref() == Some("Dancing"))));
     // A forwarded message shows the copy's text under a "Forwarded" line.
     assert!(h.messages(111).iter().any(|m| m.forwarded && m.content == "a forwarded **tip**"));
     assert!(h.shows("↪  Forwarded"));
+    // A bot's embed keeps its author, fields and footer, not only the title.
+    let build = h.messages(111).iter().flat_map(|m| m.embeds.clone()).find(|e| e.title.as_deref() == Some("Build passed"));
+    let build = build.expect("the bot's embed");
+    assert_eq!((build.author.as_deref(), build.footer.as_deref(), build.color), (Some("Build Bot"), Some("rusdcord CI"), Some(0x57F287)));
+    assert_eq!(build.fields.len(), 3);
+    assert!(h.shows("2m 10s") && h.shows("Build Bot") && h.shows("rusdcord CI"));
     h.shot("sticker");
     // A picture sent as a spoiler stays covered, and isn't even downloaded,
     // until it's clicked.

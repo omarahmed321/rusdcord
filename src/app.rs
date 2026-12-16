@@ -1090,7 +1090,7 @@ impl App {
                     && let Some(m) = list.iter_mut().find(|m| m.pending.is_some() && m.nonce.as_deref() == Some(&nonce))
                 {
                     m.pending = Some(true);
-                    m.embeds.push((Some("Not sent".into()), Some(e), None));
+                    m.embeds.push(model::Embed::note("Not sent", e));
                 }
             }
             Message::ImageLoaded(url, r) => self.images.insert(url, Img::loaded(r)),
@@ -3007,25 +3007,8 @@ impl App {
                 }
             }
         }
-        for (title, desc, url) in &m.embeds {
-            let mut e = column![].spacing(2);
-            if let Some(t) = title {
-                let t = text(t.clone()).font(BOLD).shaping(text::Shaping::Advanced);
-                e = e.push(match url {
-                    Some(u) => Element::from(
-                        mouse_area(t.color(LINK)).on_press(Message::Open(u.clone())).interaction(iced::mouse::Interaction::Pointer),
-                    ),
-                    None => t.into(),
-                });
-            }
-            if let Some(d) = desc {
-                e = e.push(text(d.clone()).size(13).color(MUTED).shaping(text::Shaping::Advanced));
-            }
-            body = body.push(container(e).padding([8, 12]).max_width(520).style(|_| container::Style {
-                background: Some(Background::Color(BG_SIDE)),
-                border: Border { color: ACCENT, width: 0.0, radius: 4.0.into() },
-                ..Default::default()
-            }));
+        for e in &m.embeds {
+            body = body.push(embed_view(e));
         }
         if let Some(p) = self.poll_view(m) {
             body = body.push(p);
@@ -3536,6 +3519,62 @@ fn spoiler_key(attachment: usize) -> u16 {
 /// hasn't been clicked open yet.
 fn spoiler_shut(revealed: &HashSet<(u64, u16)>, message: u64, attachment: usize, name: &str) -> bool {
     name.starts_with("SPOILER_") && !revealed.contains(&(message, spoiler_key(attachment)))
+}
+
+/// One embed card, drawn like Discord's: a coloured stripe on the left,
+/// then author, title, text, fields and footer, each only when present.
+fn embed_view(e: &model::Embed) -> Element<'_, Message> {
+    let shaped = |t: &str, size: f32, color: Color| text(t.to_owned()).size(size).color(color).shaping(text::Shaping::Advanced);
+    let mut card = column![].spacing(4);
+    if let Some(a) = &e.author {
+        card = card.push(shaped(a, 13.0, TEXT).font(BOLD));
+    }
+    if let Some(t) = &e.title {
+        let t = shaped(t, 15.0, if e.url.is_some() { LINK } else { TEXT }).font(BOLD);
+        card = card.push(match &e.url {
+            Some(u) => Element::from(mouse_area(t).on_press(Message::Open(u.clone())).interaction(iced::mouse::Interaction::Pointer)),
+            None => t.into(),
+        });
+    }
+    if let Some(d) = &e.description {
+        card = card.push(shaped(d, 13.0, MUTED));
+    }
+    // Inline fields share a row, up to three across, as Discord lays them out;
+    // a field that isn't inline always starts a row of its own.
+    let mut rows: Vec<Vec<&(String, String, bool)>> = Vec::new();
+    for f in &e.fields {
+        match rows.last_mut() {
+            Some(last) if f.2 && last.len() < 3 && last.iter().all(|g| g.2) => last.push(f),
+            _ => rows.push(vec![f]),
+        }
+    }
+    for fields in rows {
+        let mut line = row![].spacing(16);
+        for (name, value, _) in fields {
+            line = line.push(column![shaped(name, 13.0, TEXT).font(BOLD), shaped(value, 13.0, MUTED)].spacing(2).width(Length::Fill));
+        }
+        card = card.push(line);
+    }
+    if let Some(f) = &e.footer {
+        card = card.push(shaped(f, 11.0, FAINT));
+    }
+    let stripe = e.color.filter(|&c| c != 0).map_or(LINE, |c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8));
+    // The stripe is the outer box's own colour showing through a 4 px gap on
+    // the left, so it always runs the card's full height.
+    let inner = container(card).padding([8, 12]).width(Length::Fill).style(|_| container::Style {
+        background: Some(Background::Color(BG_SIDE)),
+        border: Border { radius: iced::border::right(4), ..Default::default() },
+        ..Default::default()
+    });
+    container(inner)
+        .padding(Padding { left: 4.0, ..Padding::ZERO })
+        .max_width(520)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(stripe)),
+            border: Border { radius: 4.0.into(), ..Default::default() },
+            ..Default::default()
+        })
+        .into()
 }
 
 #[cfg(test)]

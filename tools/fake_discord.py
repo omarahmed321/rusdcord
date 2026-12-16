@@ -100,6 +100,11 @@ history["111"] += [
         "proxy_url": f"{BASE}/img/ending.png", "width": 400, "height": 300, "size": len(IMG), "content_type": "image/png"}]),
     msg("111", S, "", message_reference={"type": 1, "channel_id": "112", "message_id": "1"},
         message_snapshots=[{"message": {"content": "a forwarded **tip**", "attachments": [], "embeds": []}}]),
+    # A bot's rich embed: colour stripe, author, fields side by side, footer.
+    msg("111", S, "", embeds=[{"color": 0x57F287, "author": {"name": "Build Bot"}, "title": "Build passed",
+        "description": "All checks are green.", "footer": {"text": "rusdcord CI"},
+        "fields": [{"name": "Branch", "value": "main", "inline": True}, {"name": "Time", "value": "2m 10s", "inline": True},
+                   {"name": "Notes", "value": "Nothing to report.", "inline": False}]}]),
 ]
 for i in range(60):
     history["112"].append(msg("112", S, f"older english message number {i}"))
