@@ -54,6 +54,8 @@ pub enum Icon {
     Send,
     /// A closed folder with a tab: an open server folder's header.
     Folder,
+    /// The reply arrow turned the other way: forward a message.
+    Forward,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -201,6 +203,8 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             .max(line(p, (11.0, 17.0), (23.0, 17.0), 1.6))
             .max(ring(p, (23.0, 25.0), 8.0, 1.6, |dx, dy| dx >= 0.0 && dy <= 0.0))
             .max(line(p, (31.0, 25.0), (31.0, 30.0), 1.6)),
+        // Discord draws forward as reply's mirror image.
+        Icon::Forward => shape(Icon::Reply, (SIZE as f32 - p.0, p.1)),
         Icon::Pencil => line(p, (13.0, 27.0), (27.0, 13.0), 3.4).max(line(p, (9.5, 30.5), (12.0, 28.0), 1.6)),
         Icon::Copy => {
             let sheet = |c: (f32, f32)| ((p.0 - c.0).abs() - 7.0).max((p.1 - c.1).abs() - 7.0);
@@ -317,7 +321,7 @@ fn paint(icon: Icon, tint: Tint) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 28] = [
+    const ALL: [Icon; 29] = [
         Icon::Mic,
         Icon::MicOff,
         Icon::Headphones,
@@ -346,6 +350,7 @@ mod tests {
         Icon::Inbox,
         Icon::Send,
         Icon::Folder,
+        Icon::Forward,
     ];
 
     #[test]

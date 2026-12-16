@@ -386,7 +386,12 @@ async def post_message(request):
         return web.json_response({"message": "Invalid Form Body", "code": 50035}, status=400)
     extra = {}
     ref = (body.get("message_reference") or {}).get("message_id")
-    if ref:
+    if ref and body["message_reference"].get("type") == 1:
+        # A forward: Discord copies the original into message_snapshots.
+        target = find(body["message_reference"]["channel_id"], ref) or {}
+        extra = {"message_reference": body["message_reference"], "message_snapshots": [{"message": {
+            "content": target.get("content", ""), "attachments": target.get("attachments", []), "embeds": []}}]}
+    elif ref:
         target = find(ch, ref)
         if target:
             extra = {"referenced_message": target, "message_reference": body["message_reference"], "type": 19}

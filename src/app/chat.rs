@@ -78,6 +78,8 @@ pub enum ChatMsg {
     Vote(u64, u32),
     /// Copies a message's text, or (CopyLink) its discord.com link.
     Copy(u64),
+    /// Opens the switcher to pick where to forward this message.
+    Forward(u64),
     CopyLink(u64),
     Done(Result<(), String>),
     Tap(Tap),
@@ -248,6 +250,11 @@ impl App {
                 let guild = self.store.as_ref().and_then(|s| s.channels.get(&channel)?.guild);
                 let place = guild.map_or_else(|| "@me".to_owned(), |g| g.to_string());
                 return iced::clipboard::write(format!("https://discord.com/channels/{place}/{channel}/{id}"));
+            }
+            ChatMsg::Forward(id) => {
+                self.forwarding = Some((channel, id));
+                self.switcher = Some(String::new());
+                return operation::focus(switcher::FIELD_ID);
             }
             ChatMsg::Picker(id) => self.chat.picker = if self.chat.picker == Some(id) { None } else { Some(id) },
             ChatMsg::React(id, emoji) => {
@@ -617,7 +624,8 @@ impl App {
         } else {
             let mut r = row![
                 tool(Icon::Smile, "tool-react", "Add Reaction", ChatMsg::Picker(id)),
-                tool(Icon::Reply, "tool-reply", "Reply", ChatMsg::Reply(id))
+                tool(Icon::Reply, "tool-reply", "Reply", ChatMsg::Reply(id)),
+                tool(Icon::Forward, "tool-forward", "Forward", ChatMsg::Forward(id))
             ]
             .spacing(2);
             // 19 is a reply; other kinds are system messages, which can't be edited.

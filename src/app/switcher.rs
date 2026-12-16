@@ -10,7 +10,7 @@ use crate::model::Channel;
 
 /// How many places the list shows; Discord shows about this many too.
 const SHOWN: usize = 8;
-const FIELD_ID: &str = "quick-switcher";
+pub(super) const FIELD_ID: &str = "quick-switcher";
 
 #[derive(Debug, Clone)]
 pub enum SwitchMsg {
@@ -33,6 +33,8 @@ impl App {
     pub(super) fn update_switcher(&mut self, m: SwitchMsg) -> Task<Message> {
         match m {
             SwitchMsg::Toggle => {
+                // Closing or reopening it drops a forward that wasn't sent.
+                self.forwarding = None;
                 if self.switcher.take().is_none() && self.store.is_some() {
                     self.switcher = Some(String::new());
                     return operation::focus(FIELD_ID);
@@ -46,6 +48,13 @@ impl App {
             }
             SwitchMsg::Open(c) => {
                 self.switcher = None;
+                // Picking a place for a forward sends it there, and opens it
+                // so the forward can be seen arriving.
+                if let Some((from, id)) = self.forwarding.take() {
+                    let nonce = self.next_nonce();
+                    let send = Task::perform(net::forward(self.tok(), c, from, id, nonce), |r| Message::Chat(ChatMsg::Done(r)));
+                    return Task::batch([send, self.update_switcher(SwitchMsg::Open(c))]);
+                }
                 // Picking a channel in another server moves the rail there too.
                 self.guild = self.store.as_ref().and_then(|s| s.channels.get(&c)).and_then(|ch| ch.guild);
                 return self.update(Message::SelectChannel(c));
@@ -90,7 +99,10 @@ impl App {
         }
         let card = container(
             column![
-                text("Search for servers, channels or DMs").size(12).font(BOLD).color(MUTED),
+                text(if self.forwarding.is_some() { "Forward to" } else { "Search for servers, channels or DMs" })
+                    .size(12)
+                    .font(BOLD)
+                    .color(MUTED),
                 field,
                 list,
                 text("Ctrl+K to open or close · Enter to go").size(12).color(FAINT)

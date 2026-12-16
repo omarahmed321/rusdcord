@@ -272,6 +272,20 @@ pub async fn send(token: String, out: Outgoing) -> Result<(), String> {
     call(req).await.map(drop)
 }
 
+/// Forwards a message into another channel, as Discord's Forward does: the
+/// new message carries a copy, and Discord fills it in from the reference.
+pub async fn forward(token: String, to: u64, from: u64, message: u64, nonce: String) -> Result<(), String> {
+    let payload = json!({
+        "content": "",
+        "nonce": nonce,
+        "tts": false,
+        "flags": 0,
+        // Type 1 is FORWARD; type 0 would be a reply.
+        "message_reference": { "type": 1, "message_id": message.to_string(), "channel_id": from.to_string() },
+    });
+    call(api(reqwest::Method::POST, &format!("/channels/{to}/messages"), &token).json(&payload)).await.map(drop)
+}
+
 pub async fn edit_message(token: String, channel: u64, id: u64, content: String) -> Result<(), String> {
     call(api(reqwest::Method::PATCH, &format!("/channels/{channel}/messages/{id}"), &token).json(&json!({ "content": content })))
         .await

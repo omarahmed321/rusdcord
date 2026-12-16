@@ -295,6 +295,9 @@ pub struct App {
     /// What was left unsent in each channel, kept while the app runs, as
     /// Discord does when you switch away mid-sentence.
     drafts: HashMap<u64, (String, Vec<complete::Suggestion>)>,
+    /// A message picked to forward, (its channel, its id), while the
+    /// switcher asks where to.
+    forwarding: Option<(u64, u64)>,
     /// A jump to a message waiting for its page to load.
     jump: Option<jump::Jump>,
     /// The message just jumped to and when, so it can light up and fade.
@@ -636,6 +639,7 @@ impl App {
             forum: None,
             picked: Vec::new(),
             drafts: HashMap::new(),
+            forwarding: None,
             jump: None,
             flash: None,
             ringtone: None,
@@ -1879,7 +1883,7 @@ impl App {
 
     /// A nonce in Discord's own shape, a snowflake for "now": the echo of a sent
     /// message carries it back, which is how the dimmed preview finds its real copy.
-    fn next_nonce(&mut self) -> String {
+    pub(super) fn next_nonce(&mut self) -> String {
         self.nonce += 1;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
         (((now.saturating_sub(1_420_070_400_000)) << 22) + self.nonce).to_string()

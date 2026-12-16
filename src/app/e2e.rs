@@ -441,6 +441,23 @@ fn whole_app_against_fake_discord() {
     assert_eq!(h.app.channel, Some(CHAT));
     assert_eq!(h.app.composer, "half written");
     h.send(Message::Composer(String::new()));
+    // Forward picks a place in the switcher, sends a copy there and opens it.
+    let quiet_id = h.mine("quiet reply").unwrap().id;
+    h.hover(quiet_id);
+    h.click_id("tool-forward");
+    assert!(h.shows("Forward to"));
+    let dm_name = h.store().channels[&DM].name.clone();
+    h.send(Message::Switch(switcher::SwitchMsg::Text(dm_name)));
+    h.shot("forward-pick");
+    h.send(Message::Switch(switcher::SwitchMsg::Go));
+    h.until("forward sent", |h| h.logged("rest").iter().any(|e| e["body"]["message_reference"]["type"] == 1));
+    let fwd = h.logged("rest").into_iter().find(|e| e["body"]["message_reference"]["type"] == 1).unwrap();
+    assert_eq!(fwd["path"], format!("/api/v9/channels/{DM}/messages"));
+    assert_eq!(fwd["body"]["message_reference"]["message_id"], quiet_id.to_string());
+    h.until("the copy arrives", |h| h.messages(DM).iter().any(|m| m.forwarded && m.content == "quiet reply"));
+    assert!(h.app.forwarding.is_none());
+    h.send(Message::SelectChannel(CHAT));
+
     // Ctrl+/ lists the shortcuts; Escape closes the list.
     h.send(Message::Keys(keys::KeyMsg::Help));
     assert!(h.shows("Keyboard Shortcuts"));
