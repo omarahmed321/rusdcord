@@ -1181,6 +1181,16 @@ pub fn only_emoji(text: &str) -> Option<Vec<(String, u64)>> {
     (!out.is_empty() && out.len() <= 27).then_some(out)
 }
 
+/// Every custom emoji in a message's text, wherever it stands, so their
+/// pictures can be fetched before the line is drawn.
+pub fn custom_emoji(text: &str) -> impl Iterator<Item = u64> + '_ {
+    text.split('<').skip(1).filter_map(|tail| {
+        let inner = tail.split_once('>')?.0;
+        let inner = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':'))?;
+        inner.split_once(':')?.1.parse().ok()
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Reaction {
     pub emoji: Emoji,
@@ -2145,6 +2155,7 @@ impl Store {
             .into_iter()
             .map(|s| match s {
                 Seg::Text(t) | Seg::Mention(t) | Seg::Link(t) | Seg::Time(t) => t,
+                Seg::Emoji(name, _) => format!(":{name}:"),
             })
             .collect()
     }
@@ -2489,6 +2500,8 @@ pub enum Seg {
     Link(String),
     /// A `<t:unix:style>` timestamp, already written in local time.
     Time(String),
+    /// A server's own emoji, `<:name:id>`, drawn as its picture in the line.
+    Emoji(String, u64),
 }
 
 /// Writes the inside of a `<t:…>` tag ("1700000000" or "1700000000:R") the
@@ -2544,7 +2557,7 @@ pub fn segment(text: &str, name: impl Fn(char, u64) -> String) -> Vec<Seg> {
             } else if let Some(id) = inner.strip_prefix('#') {
                 id.parse().ok().map(|id| Seg::Mention(name('#', id)))
             } else if let Some(e) = inner.strip_prefix(':').or_else(|| inner.strip_prefix("a:")) {
-                e.split(':').next().map(|n| Seg::Text(format!(":{n}:")))
+                e.split_once(':').and_then(|(n, id)| Some(Seg::Emoji(n.to_owned(), id.parse().ok()?)))
             } else if let Some(t) = inner.strip_prefix("t:") {
                 stamp(t, chrono::Local::now()).map(Seg::Time)
             } else if inner.starts_with("http://") || inner.starts_with("https://") {
@@ -2553,16 +2566,10 @@ pub fn segment(text: &str, name: impl Fn(char, u64) -> String) -> Vec<Seg> {
                 None
             };
             if let Some(seg) = seg {
-                match seg {
-                    // Emoji stay part of the surrounding text run.
-                    Seg::Text(t) => buf.push_str(&t),
-                    s => {
-                        if !buf.is_empty() {
-                            out.push(Seg::Text(std::mem::take(&mut buf)));
-                        }
-                        out.push(s);
-                    }
+                if !buf.is_empty() {
+                    out.push(Seg::Text(std::mem::take(&mut buf)));
                 }
+                out.push(seg);
                 rest = &rest[end + 1..];
                 continue;
             }
@@ -2609,7 +2616,9 @@ mod tests {
                 Seg::Link("https://x.y/z".into()),
                 Seg::Text(" and ".into()),
                 Seg::Mention("#5".into()),
-                Seg::Text(" :wave:!".into()),
+                Seg::Text(" ".into()),
+                Seg::Emoji("wave".into(), 99),
+                Seg::Text("!".into()),
             ]
         );
     }
@@ -2619,6 +2628,7 @@ mod tests {
         assert_eq!(only_emoji("<:wave:1> <a:dance:2>"), Some(vec![("wave".into(), 1), ("dance".into(), 2)]));
         assert_eq!(only_emoji("hi <:wave:1>"), None);
         assert_eq!(only_emoji(""), None);
+        assert_eq!(custom_emoji("hi <:wave:1>, <@5> and <a:dance:2>! <:bad:x>").collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

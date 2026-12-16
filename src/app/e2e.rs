@@ -436,6 +436,12 @@ fn whole_app_against_fake_discord() {
     h.send(Message::Composer("so :fire_dance: and :tada:".into()));
     h.send(Message::Send);
     h.until("emoji sent", |h| h.logged("rest").iter().any(|e| e["body"]["content"] == "so <a:fire_dance:778> and 🎉"));
+    // In the chat the emoji is its picture between the words, not its name.
+    h.until("emoji echoed", |h| h.mine("so <a:fire_dance:778> and 🎉").is_some_and(|m| m.id != 0));
+    h.until("emoji picture fetched", |h| h.logged("cdn").iter().any(|e| e["path"].as_str().is_some_and(|p| p.starts_with("/emojis/778"))));
+    h.settle();
+    h.shot("inline-emoji");
+    assert!(!h.shows("so :fire_dance: and 🎉"));
 
     // Alt+Down moves to the next channel and keeps the unsent words here;
     // Alt+Up comes back to them. The thread under this channel is next.

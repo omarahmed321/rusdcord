@@ -346,14 +346,12 @@ impl App {
     }
 
     /// Custom emoji pictures the open channel shows: in reactions and in
-    /// messages that are only emoji.
+    /// the text.
     pub(super) fn emoji_pictures(&self, list: &std::collections::VecDeque<Msg>, window: usize) -> Vec<String> {
         let mut out = Vec::new();
         for m in list.iter().rev().take(window) {
             out.extend(m.reactions.iter().filter_map(|r| r.emoji.picture()));
-            if let Some(big) = model::only_emoji(&m.content) {
-                out.extend(big.into_iter().map(|(_, id)| model::emoji_url(id)));
-            }
+            out.extend(model::custom_emoji(&m.content).map(model::emoji_url));
         }
         out
     }
@@ -422,7 +420,7 @@ impl App {
         rtl: bool,
         edited: bool,
     ) -> Element<'a, Message> {
-        let (size, line_style, color) = match line {
+        let (size, line_style, color): (f32, u8, Color) = match line {
             Line::Heading(1) => (24.0, markdown::BOLD, base),
             Line::Heading(2) => (20.0, markdown::BOLD, base),
             Line::Heading(_) => (17.0, markdown::BOLD, base),
@@ -430,26 +428,46 @@ impl App {
             _ => (15.0, 0, base),
         };
         let right = starts_rtl(runs.iter().map(|r| r.text.as_str()));
-        let mut spans: Vec<Span<'a, Tap>> = Vec::new();
+        // A line with a custom emoji is laid out word by word so the
+        // pictures can sit between the words; rich_text only holds text.
+        // Right-to-left lines keep the names, since a row of words would
+        // come out in the wrong order.
+        let flow = !rtl && runs.iter().any(|r| model::custom_emoji(&r.text).next().is_some());
+        let mut spans: Vec<Piece<'a>> = Vec::new();
         if line == Line::Bullet {
-            spans.push(span("•  ").color(color));
+            spans.push(Piece::Text(span("•  ").color(color)));
         }
         for run in runs {
             let style = run.style | line_style;
             if style & markdown::SPOILER != 0 && !self.chat.revealed.contains(&(id, run.spoiler)) {
-                spans.push(shut_spoiler(&run.text, rtl).link(Tap::Spoiler(id, run.spoiler)));
+                spans.push(Piece::Text(shut_spoiler(&run.text, rtl).link(Tap::Spoiler(id, run.spoiler))));
                 continue;
             }
             if style & markdown::CODE != 0 {
-                spans.push(styled(span(run.text).color(color), style, rtl));
+                spans.push(Piece::Text(styled(span(run.text).color(color), style, rtl)));
                 continue;
             }
             if let Some(url) = run.link {
-                spans.push(styled(span(run.text).color(LINK).underline(!rtl), style, rtl).link(Tap::Url(url)));
+                spans.push(Piece::Text(styled(span(run.text).color(LINK).underline(!rtl), style, rtl).link(Tap::Url(url))));
                 continue;
             }
             for seg in store.resolve_mentions(&run.text, guild) {
-                spans.push(match seg {
+                if let Seg::Emoji(name, eid) = &seg
+                    && flow
+                {
+                    spans.push(Piece::Emoji(name.clone(), *eid));
+                    continue;
+                }
+                if let Seg::Text(t) = &seg
+                    && flow
+                {
+                    for word in t.split_inclusive(' ') {
+                        spans.push(Piece::Text(styled(span(word.to_owned()).color(color), style, rtl)));
+                    }
+                    continue;
+                }
+                spans.push(Piece::Text(match seg {
+                    Seg::Emoji(name, _) => styled(span(format!(":{name}:")).color(color), style, rtl),
                     Seg::Text(t) => styled(span(t).color(color), style, rtl),
                     Seg::Mention(t) if rtl => styled(span(t).color(MENTION_FG), style | markdown::BOLD, rtl),
                     Seg::Mention(t) => styled(span(t).color(MENTION_FG).background(MENTION_BG), style, rtl),
@@ -457,15 +475,27 @@ impl App {
                     // Discord sets timestamps on a faint grey patch.
                     Seg::Time(t) if rtl => styled(span(t).color(color), style, rtl),
                     Seg::Time(t) => styled(span(t).color(color).background(Color::from_rgba8(0xff, 0xff, 0xff, 0.06)), style, rtl),
-                });
+                }));
             }
         }
         if edited {
-            spans.push(span(" (edited)").color(FAINT).size(11));
+            spans.push(Piece::Text(span(" (edited)").color(FAINT).size(11)));
         }
-        let rich = rich_text(spans).size(size).on_link_click(|t| Message::Chat(ChatMsg::Tap(t)));
-        // A container, not rich_text's own alignment: that draws past the edge in iced 0.14.
-        let el: Element<'a, Message> = if right { container(rich).align_right(Length::Fill).into() } else { rich.into() };
+        let tap = |t| Message::Chat(ChatMsg::Tap(t));
+        let el: Element<'a, Message> = if flow {
+            // Discord draws inline emoji about 1.4 times the text's height.
+            let side = (size * 1.45_f32).round();
+            let words = spans.into_iter().map(|p| match p {
+                Piece::Text(s) => rich_text([s]).size(size).on_link_click(tap).into(),
+                Piece::Emoji(name, eid) => self.emoji_image(&name, Some(eid), side),
+            });
+            row(words).align_y(Alignment::Center).wrap().into()
+        } else {
+            let spans: Vec<Span<'a, Tap>> = spans.into_iter().filter_map(|p| if let Piece::Text(s) = p { Some(s) } else { None }).collect();
+            let rich = rich_text(spans).size(size).on_link_click(tap);
+            // A container, not rich_text's own alignment: that draws past the edge in iced 0.14.
+            if right { container(rich).align_right(Length::Fill).into() } else { rich.into() }
+        };
         if line == Line::Quote {
             let bar = container(Space::new()).width(4).height(Length::Fill).style(|_| rounded(Color::from_rgb8(0x4e, 0x50, 0x58), 2.0));
             return row![bar, el].spacing(10).height(Length::Shrink).into();
@@ -824,6 +854,16 @@ fn reacted_tip(names: Option<&Option<Vec<String>>>, count: u32, emoji: &Emoji) -
         (list, n) => format!("{} and {n} others", list.join(", ")),
     };
     format!("{who} reacted with {what}")
+}
+
+/// One piece of a text line: a span of text, or a custom emoji drawn as
+/// its picture between the words. Nearly every piece is text and they live
+/// for one frame, so boxing the big variant would only add an allocation
+/// per span.
+#[allow(clippy::large_enum_variant)]
+enum Piece<'a> {
+    Text(Span<'a, Tap>),
+    Emoji(String, u64),
 }
 
 #[cfg(test)]
