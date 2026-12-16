@@ -543,8 +543,9 @@ impl App {
                 } else {
                     Subscription::none()
                 },
-                // The recording timer and a playing voice message's progress.
-                if self.ui.ticking() {
+                // The recording timer, a playing voice message's progress,
+                // and the mic meter in Voice settings during a call.
+                if self.ui.ticking() || (self.settings_open && self.ui.page == ui::Page::Voice && self.voice.is_some()) {
                     iced::time::every(std::time::Duration::from_millis(100)).map(|_| Message::Ui(UiMsg::Tick))
                 } else {
                     Subscription::none()

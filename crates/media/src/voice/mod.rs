@@ -8,6 +8,7 @@ pub mod audio;
 mod conn;
 mod crypto;
 pub mod denoise;
+pub mod gate;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

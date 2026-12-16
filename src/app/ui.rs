@@ -54,6 +54,8 @@ pub struct Ui {
     speaker: Option<String>,
     in_vol: f32,
     out_vol: f32,
+    /// Input sensitivity in dBFS; `None` is automatic.
+    gate: Option<f32>,
     opacity: f32,
     pub call_open: bool,
     pub uploads: Vec<Upload>,
@@ -108,6 +110,10 @@ pub enum UiMsg {
     Notify(bool),
     NoiseSuppression(bool),
     Sounds(bool),
+    /// "Automatically determine input sensitivity" ticked or not.
+    AutoGate(bool),
+    Gate(f32),
+    SaveGate,
 }
 
 /// The default microphone or speakers, as the first choice in the lists.
@@ -127,6 +133,8 @@ impl Ui {
         audio::choose_devices(mic.clone(), speaker.clone());
         audio::set_volumes(in_vol, out_vol);
         crate::voice::denoise::set_enabled(setting("noise").as_deref() != Some("0"));
+        let gate = setting("gate").and_then(|v| v.parse().ok()).filter(|v: &f32| (-100.0..=0.0).contains(v));
+        crate::voice::gate::set_sensitivity(gate);
         let status =
             setting("status").filter(|s| ["online", "idle", "dnd", "invisible"].contains(&s.as_str())).unwrap_or_else(|| "online".into());
         gateway::set_status(&status);
@@ -141,6 +149,7 @@ impl Ui {
             speaker,
             in_vol,
             out_vol,
+            gate,
             opacity: opacity(),
             call_open: false,
             uploads: Vec::new(),
@@ -550,6 +559,16 @@ impl App {
                 crate::voice::denoise::set_enabled(on);
                 save_setting("noise", if on { "1" } else { "0" });
             }
+            UiMsg::AutoGate(auto) => {
+                self.ui.gate = if auto { None } else { Some(crate::voice::gate::AUTO_DB) };
+                crate::voice::gate::set_sensitivity(self.ui.gate);
+                save_setting("gate", &self.ui.gate.map(|d| d.to_string()).unwrap_or_default());
+            }
+            UiMsg::Gate(db) => {
+                self.ui.gate = Some(db);
+                crate::voice::gate::set_sensitivity(self.ui.gate);
+            }
+            UiMsg::SaveGate => save_setting("gate", &self.ui.gate.map(|d| d.to_string()).unwrap_or_default()),
             UiMsg::Sounds(on) => {
                 self.ui.sounds = on;
                 save_setting("sounds", if on { "1" } else { "0" });
@@ -963,9 +982,46 @@ impl App {
                 text("A sound when someone joins or leaves your call, and when a message reaches you.").size(13).color(FAINT),
             ]
             .spacing(8),
+            self.input_sensitivity(),
         ]
         .spacing(20)
         .into()
+    }
+
+    /// Discord's "Input Sensitivity": automatic, or a slider in dB with the
+    /// mic's live level under it while in a call, so the right spot is easy
+    /// to find by talking.
+    fn input_sensitivity<'a>(&'a self) -> Element<'a, Message> {
+        let mut col = column![
+            text("INPUT SENSITIVITY").size(12).font(BOLD).color(MUTED),
+            iced::widget::checkbox(self.ui.gate.is_none())
+                .label("Automatically determine input sensitivity")
+                .on_toggle(|on| Message::Ui(UiMsg::AutoGate(on)))
+                .size(18)
+                .text_size(15),
+        ]
+        .spacing(8);
+        if let Some(db) = self.ui.gate {
+            col =
+                col.push(slider(-100.0..=0.0, db, |v| Message::Ui(UiMsg::Gate(v))).step(1.0_f32).on_release(Message::Ui(UiMsg::SaveGate)));
+            col = col.push(text(format!("Others hear you once your mic is louder than {db:.0} dB.")).size(12).color(FAINT));
+        }
+        if self.voice.is_some() {
+            // The bar fills to the mic's level, green once it opens the gate.
+            let level = crate::voice::gate::level_db();
+            let threshold = self.ui.gate.unwrap_or(crate::voice::gate::AUTO_DB);
+            let fill = ((level + 100.0) / 100.0).clamp(0.0, 1.0);
+            let color = if level > threshold { GREEN } else { Color::from_rgb8(0xf0, 0xb2, 0x32) };
+            let on = (fill * 1000.0) as u16 + 1;
+            let bar = container(row![
+                container(Space::new()).width(Length::FillPortion(on)).height(6).style(move |_| rounded(color, 3.0)),
+                Space::new().width(Length::FillPortion(1002 - on)).height(6),
+            ])
+            .width(Length::Fill)
+            .style(|_| rounded(BG_RAIL, 3.0));
+            col = col.push(bar);
+        }
+        col.into()
     }
 
     fn page_appearance<'a>(&'a self) -> Element<'a, Message> {

@@ -633,8 +633,6 @@ fn level(frame: &[f32]) -> f32 {
     (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt()
 }
 
-/// Above this level (about -46 dBFS) counts as talking.
-const VOICE_LEVEL: f32 = 0.005;
 /// Keep sending for 300 ms after the voice drops, so words aren't clipped.
 const HANGOVER: u32 = 15;
 
@@ -673,7 +671,7 @@ fn send_loop(s: Arc<Shared>, udp: UdpSocket, speak: UnboundedSender<bool>) {
         denoiser.process(&mut frame);
         ts = ts.wrapping_add(FRAME as u32);
         let quiet = s.controls.muted() || s.controls.deafened();
-        if !quiet && level(&frame) > VOICE_LEVEL {
+        if super::gate::open(level(&frame)) && !quiet {
             hang = HANGOVER;
         } else {
             hang = hang.saturating_sub(1);
