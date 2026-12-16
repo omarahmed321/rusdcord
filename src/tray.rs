@@ -92,7 +92,7 @@ async fn run(mut out: Sender<TrayEvent>) {
                 .map(|s| {
                     // ksni wants ARGB in network order; ours is RGBA.
                     let mut data = picture(s);
-                    data.chunks_exact_mut(4).for_each(|p| p.rotate_right(1));
+                    data.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.rotate_right(1));
                     ksni::Icon { width: s as i32, height: s as i32, data }
                 })
                 .collect()
