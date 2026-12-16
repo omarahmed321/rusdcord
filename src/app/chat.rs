@@ -69,6 +69,10 @@ pub enum ChatMsg {
     Delete(u64),
     Picker(u64),
     React(u64, Emoji),
+    Pin(u64, bool),
+    /// Copies a message's text, or (CopyLink) its discord.com link.
+    Copy(u64),
+    CopyLink(u64),
     Done(Result<(), String>),
     Tap(Tap),
     TypingTick,
@@ -188,6 +192,34 @@ impl App {
                 }
                 self.chat.forget(id);
                 return Task::perform(net::delete_message(self.tok(), channel, id), |r| Message::Chat(ChatMsg::Done(r)));
+            }
+            ChatMsg::Pin(id, on) => {
+                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else {
+                    return Task::none();
+                };
+                m.pinned = on;
+                let m = m.clone();
+                // Keep an open pins list in step, newest first like Discord's.
+                if let Some((c, Ok(list))) = &mut self.home.pins
+                    && *c == channel
+                {
+                    list.retain(|x| x.id != id);
+                    if on {
+                        list.insert(0, m);
+                    }
+                }
+                return Task::perform(net::pin(self.tok(), channel, id, on), |r| Message::Chat(ChatMsg::Done(r)));
+            }
+            ChatMsg::Copy(id) => {
+                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else {
+                    return Task::none();
+                };
+                return iced::clipboard::write(m.content.clone());
+            }
+            ChatMsg::CopyLink(id) => {
+                let guild = self.store.as_ref().and_then(|s| s.channels.get(&channel)?.guild);
+                let place = guild.map_or_else(|| "@me".to_owned(), |g| g.to_string());
+                return iced::clipboard::write(format!("https://discord.com/channels/{place}/{channel}/{id}"));
             }
             ChatMsg::Picker(id) => self.chat.picker = if self.chat.picker == Some(id) { None } else { Some(id) },
             ChatMsg::React(id, emoji) => {
@@ -483,13 +515,26 @@ impl App {
             }
             tool_bar(r)
         } else {
-            let mut r =
-                row![tool(Icon::Smile, "tool-react", ChatMsg::Picker(id)), tool(Icon::Reply, "tool-reply", ChatMsg::Reply(id))].spacing(2);
+            let mut r = row![
+                tool(Icon::Smile, "tool-react", "Add Reaction", ChatMsg::Picker(id)),
+                tool(Icon::Reply, "tool-reply", "Reply", ChatMsg::Reply(id))
+            ]
+            .spacing(2);
             // 19 is a reply; other kinds are system messages, which can't be edited.
+            if !m.content.is_empty() {
+                r = r.push(tool(Icon::Copy, "tool-copy", "Copy Text", ChatMsg::Copy(id)));
+            }
+            r = r.push(tool(Icon::Link, "tool-link", "Copy Message Link", ChatMsg::CopyLink(id))).push(tool(
+                Icon::Pin,
+                if m.pinned { "tool-unpin" } else { "tool-pin" },
+                if m.pinned { "Unpin Message" } else { "Pin Message" },
+                ChatMsg::Pin(id, !m.pinned),
+            ));
             if m.author_id == store.me && matches!(m.kind, 0 | 19) {
-                r = r.push(tool(Icon::Pencil, "tool-edit", ChatMsg::Edit(id))).push(tool(
+                r = r.push(tool(Icon::Pencil, "tool-edit", "Edit", ChatMsg::Edit(id))).push(tool(
                     Icon::Trash,
                     "tool-delete",
+                    "Delete Message",
                     ChatMsg::AskDelete(id),
                 ));
             }
@@ -591,12 +636,13 @@ fn link_button<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
 }
 
 /// `id` names the button for the end-to-end tests; only one bar shows at a time.
-fn tool<'a>(icon: Icon, id: &'static str, msg: ChatMsg) -> Element<'a, Message> {
-    button(container(image(crate::icons::get(icon, Tint::Light)).width(18).height(18)).center(28).id(id))
+/// One button of a message's hover tool bar, with its name on hover.
+fn tool<'a>(icon: Icon, id: &'static str, tip: &'static str, msg: ChatMsg) -> Element<'a, Message> {
+    let b = button(container(image(crate::icons::get(icon, Tint::Light)).width(18).height(18)).center(28).id(id))
         .padding(0)
         .style(|_, s| item_style(false, s))
-        .on_press(Message::Chat(msg))
-        .into()
+        .on_press(Message::Chat(msg));
+    ui::with_tip(b, tip)
 }
 
 fn tool_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {

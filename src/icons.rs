@@ -20,6 +20,10 @@ pub enum Icon {
     Phone,
     /// A phone handset held up: start, join or answer a call.
     Call,
+    /// Two sheets: copy text.
+    Copy,
+    /// Two chain links: copy a message's link.
+    Link,
     Speaker,
     Screen,
     Gear,
@@ -191,6 +195,17 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             .max(ring(p, (23.0, 25.0), 8.0, 1.6, |dx, dy| dx >= 0.0 && dy <= 0.0))
             .max(line(p, (31.0, 25.0), (31.0, 30.0), 1.6)),
         Icon::Pencil => line(p, (13.0, 27.0), (27.0, 13.0), 3.4).max(line(p, (9.5, 30.5), (12.0, 28.0), 1.6)),
+        Icon::Copy => {
+            let sheet = |c: (f32, f32)| ((p.0 - c.0).abs() - 7.0).max((p.1 - c.1).abs() - 7.0);
+            let front = sheet((17.0, 23.0));
+            // The back sheet shows only where the front one leaves a gap.
+            let back = if front < 2.6 { 0.0 } else { cover(sheet((23.0, 17.0)).abs() - 1.3) };
+            cover(front.abs() - 1.3).max(back)
+        }
+        Icon::Link => {
+            let link = |a, b| cover((seg(p, a, b) - 4.8).abs() - 1.4);
+            link((10.0, 30.0), (15.0, 25.0)).max(link((25.0, 15.0), (30.0, 10.0))).max(line(p, (15.0, 25.0), (25.0, 15.0), 1.4))
+        }
         Icon::Trash => {
             let (x, y) = p;
             let body = ((x - 20.0).abs() - 7.0).max((y - 23.0).abs() - 8.5);
@@ -280,13 +295,15 @@ fn paint(icon: Icon, tint: Tint) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 24] = [
+    const ALL: [Icon; 26] = [
         Icon::Mic,
         Icon::MicOff,
         Icon::Headphones,
         Icon::HeadphonesOff,
         Icon::Phone,
         Icon::Call,
+        Icon::Copy,
+        Icon::Link,
         Icon::Speaker,
         Icon::Screen,
         Icon::Gear,

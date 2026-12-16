@@ -1710,6 +1710,7 @@ impl App {
             member_roles: None,
             pending: Some(false),
             reactions: Vec::new(),
+            pinned: false,
         });
     }
 

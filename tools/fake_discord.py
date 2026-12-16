@@ -268,6 +268,16 @@ def auth(request):
     if not request.headers.get("X-Super-Properties"):
         raise web.HTTPBadRequest(text='{"message":"no super props"}')
 
+async def pin(request):
+    auth(request)
+    ch, mid = request.match_info["ch"], request.match_info["mid"]
+    log("rest_pin", method=request.method, channel=ch, message=mid)
+    for m in history.get(ch, []):
+        if m["id"] == mid:
+            m["pinned"] = request.method == "PUT"
+    return web.Response(status=204)
+
+
 async def get_messages(request):
     auth(request)
     ch = request.match_info["ch"]
@@ -639,6 +649,8 @@ app.router.add_put("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}/@me",
 app.router.add_delete("/api/v9/channels/{ch}/messages/{mid}/reactions/{emoji}/@me", reaction)
 app.router.add_post("/api/v9/channels/{ch}/typing", typing)
 app.router.add_get("/api/v9/channels/{ch}/pins", get_pins)
+app.router.add_put("/api/v9/channels/{ch}/pins/{mid}", pin)
+app.router.add_delete("/api/v9/channels/{ch}/pins/{mid}", pin)
 app.router.add_put("/api/v9/users/@me/relationships/{uid}", relationship)
 app.router.add_delete("/api/v9/users/@me/relationships/{uid}", relationship)
 app.router.add_post("/api/v9/users/@me/channels", open_dm)

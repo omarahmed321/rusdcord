@@ -312,6 +312,13 @@ pub async fn remove_relation(token: String, user: u64) -> Result<(), String> {
 }
 
 /// A channel's pinned messages, newest first.
+/// Pins or unpins a message. Needs Manage Messages in a server; anyone can
+/// in a DM.
+pub async fn pin(token: String, channel: u64, id: u64, on: bool) -> Result<(), String> {
+    let method = if on { reqwest::Method::PUT } else { reqwest::Method::DELETE };
+    call(api(method, &format!("/channels/{channel}/pins/{id}"), &token)).await.map(drop)
+}
+
 pub async fn fetch_pins(token: String, channel: u64) -> Result<Vec<Message>, String> {
     let body = call(api(reqwest::Method::GET, &format!("/channels/{channel}/pins"), &token)).await?;
     let raw: Vec<MessageRaw> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;

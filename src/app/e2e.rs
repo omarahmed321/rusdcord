@@ -294,6 +294,15 @@ fn whole_app_against_fake_discord() {
     h.send(Message::Chat(ChatMsg::React(id, fire)));
     h.until("reaction removed", |h| h.mine("hello **there** again").is_some_and(|m| m.reactions.is_empty()));
 
+    // Pin it from the tool bar; the button then unpins.
+    h.hover(id);
+    h.click_id("tool-pin");
+    h.until("pinned", |h| h.logged("rest_pin").iter().any(|e| e["method"] == "PUT" && e["message"] == id.to_string()));
+    assert!(h.mine("hello **there** again").unwrap().pinned);
+    h.hover(id);
+    h.click_id("tool-unpin");
+    h.until("unpinned", |h| h.logged("rest_pin").iter().any(|e| e["method"] == "DELETE"));
+
     // Reply to it.
     h.hover(id);
     h.click_id("tool-reply");

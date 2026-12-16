@@ -687,6 +687,8 @@ fn nonce<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
 pub struct MessageRaw {
     #[serde(deserialize_with = "snowflake")]
     pub id: u64,
+    #[serde(default)]
+    pub pinned: bool,
     #[serde(deserialize_with = "snowflake")]
     pub channel_id: u64,
     #[serde(default)]
@@ -874,6 +876,7 @@ pub struct Message {
     pub look: Option<Look>,
     pub member_roles: Option<Vec<u64>>,
     pub reactions: Vec<Reaction>,
+    pub pinned: bool,
 }
 
 /// The local day something was created, read from its snowflake id (the top
@@ -968,6 +971,7 @@ impl Message {
             look: Some(author.look()),
             member_roles,
             reactions: m.reactions.into_iter().map(|r| Reaction { emoji: Emoji::from_raw(r.emoji), count: r.count, me: r.me }).collect(),
+            pinned: m.pinned,
         }
     }
 }
