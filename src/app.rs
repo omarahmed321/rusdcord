@@ -2551,8 +2551,8 @@ impl App {
         }
         bottom = bottom.push(column![composer, self.under_composer(cid)]);
         let chat = column![messages, container(bottom).padding(Padding { top: 0.0, right: 16.0, bottom: 4.0, left: 16.0 })];
-        // Pinned messages float over the top right of the chat.
-        let chat: Element<'a, Message> = match self.pins_popup(store, cid) {
+        // Search results and pinned messages float over the top right of the chat.
+        let chat: Element<'a, Message> = match self.chat_popup(store, cid) {
             Some(p) => iced::widget::Stack::new().push(chat).push(container(p).align_right(Length::Fill).padding([8, 16])).into(),
             None => chat.into(),
         };

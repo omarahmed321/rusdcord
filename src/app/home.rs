@@ -30,6 +30,10 @@ pub struct Home {
     pub members_open: bool,
     /// The pinned messages of this channel, once asked for.
     pub pins: Option<(u64, Result<Vec<Msg>, String>)>,
+    /// What's typed in the search box over the chat.
+    pub search: String,
+    /// The last search run, shown over the chat while you're where it looked.
+    pub results: Option<Search>,
     pub emoji_open: bool,
     pub error: Option<String>,
     /// The username typed in the Add Friend box, and how the last request went.
@@ -47,6 +51,8 @@ impl Default for Home {
             friends_tab: FriendsTab::Online,
             members_open: setting("members") != Some("0".into()),
             pins: None,
+            search: String::new(),
+            results: None,
             emoji_open: false,
             error: None,
             add_name: String::new(),
@@ -54,6 +60,14 @@ impl Default for Home {
             unread_from: None,
         }
     }
+}
+
+/// One search: where it looked, for what, and what came back (nothing yet
+/// while it runs). The total counts every match; the list is the newest page.
+pub struct Search {
+    pub scope: net::SearchIn,
+    pub query: String,
+    pub found: Option<Result<(u32, Vec<Msg>), String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,6 +83,12 @@ pub enum HomeMsg {
     ToggleMembers,
     TogglePins,
     Pins(u64, Result<Vec<Msg>, String>),
+    SearchText(String),
+    Search,
+    Searched(net::SearchIn, String, Result<(u32, Vec<Msg>), String>),
+    CloseSearch,
+    /// Open the channel a search result is in.
+    OpenResult(u64),
     ToggleEmoji,
     Emoji(&'static str),
     AddName(String),
@@ -122,8 +142,35 @@ impl App {
                 if self.home.pins.as_ref().is_some_and(|(c, _)| *c == cid) {
                     self.home.pins = None;
                 } else {
+                    self.home.results = None;
                     self.home.pins = Some((cid, Ok(Vec::new())));
                     return Task::perform(net::fetch_pins(self.tok(), cid), move |r| Message::Home(HomeMsg::Pins(cid, r)));
+                }
+            }
+            HomeMsg::SearchText(t) => self.home.search = t,
+            HomeMsg::Search => {
+                let (Some(scope), query) = (self.search_scope(), self.home.search.trim().to_owned()) else { return Task::none() };
+                if query.is_empty() {
+                    return Task::none();
+                }
+                // One popup at a time, as in Discord.
+                self.home.pins = None;
+                self.home.results = Some(Search { scope, query: query.clone(), found: None });
+                let q = query.clone();
+                return Task::perform(net::search(self.tok(), scope, query), move |r| {
+                    Message::Home(HomeMsg::Searched(scope, q.clone(), r))
+                });
+            }
+            HomeMsg::Searched(scope, query, r) => {
+                // Drop the answer to a search that has since been replaced.
+                if let Some(s) = self.home.results.as_mut().filter(|s| s.scope == scope && s.query == query) {
+                    s.found = Some(r);
+                }
+            }
+            HomeMsg::CloseSearch => self.home.results = None,
+            HomeMsg::OpenResult(c) => {
+                if self.channel != Some(c) {
+                    return self.update(Message::SelectChannel(c));
                 }
             }
             HomeMsg::Pins(cid, r) => {
@@ -533,6 +580,15 @@ impl App {
             head = head.push(call);
         }
         let pins_on = self.home.pins.as_ref().is_some_and(|(c, _)| *c == cid);
+        head = head.push(
+            text_input("Search", &self.home.search)
+                .on_input(|s| Message::Home(HomeMsg::SearchText(s)))
+                .on_submit(Message::Home(HomeMsg::Search))
+                .padding([4, 8])
+                .size(13)
+                .width(180)
+                .style(|_, st| field_style(st, FIELD, FIELD, 4.0)),
+        );
         head = head.push(ui::with_tip(
             icon_button(Icon::Pin, if pins_on { Tint::Light } else { Tint::Muted }, false, Message::Home(HomeMsg::TogglePins)),
             "Pinned messages",
@@ -680,8 +736,18 @@ impl App {
         scrollable(column![top, container(info).padding([8, 16])]).height(Length::Fill).direction(thin_scroll()).into()
     }
 
-    /// Pinned messages, over the top right of the chat when open.
-    pub(super) fn pins_popup<'a>(&'a self, store: &'a Store, cid: u64) -> Option<Element<'a, Message>> {
+    /// The search scope for what's open: the whole server, or this DM.
+    pub(super) fn search_scope(&self) -> Option<net::SearchIn> {
+        let cid = self.channel?;
+        let guild = self.store.as_ref()?.channels.get(&cid)?.guild;
+        Some(guild.map_or(net::SearchIn::Channel(cid), net::SearchIn::Guild))
+    }
+
+    /// Search results or pinned messages, over the top right of the chat.
+    pub(super) fn chat_popup<'a>(&'a self, store: &'a Store, cid: u64) -> Option<Element<'a, Message>> {
+        if let Some(s) = self.home.results.as_ref().filter(|s| Some(s.scope) == self.search_scope()) {
+            return Some(self.results_popup(store, s));
+        }
         let (c, pins) = self.home.pins.as_ref()?;
         if *c != cid {
             return None;
@@ -694,40 +760,47 @@ impl App {
             }
             Ok(list) => {
                 for m in list {
-                    col = col.push(
-                        container(
-                            column![
-                                row![
-                                    text(m.author.to_string()).size(14).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced),
-                                    text(m.time.clone()).size(11).color(FAINT),
-                                ]
-                                .spacing(8)
-                                .align_y(Alignment::Center),
-                                text(crate::markdown::plain(&m.content)).size(14).color(TEXT).shaping(text::Shaping::Advanced),
-                            ]
-                            .spacing(2),
-                        )
-                        .padding(10)
-                        .width(Length::Fill)
-                        .style(|_| rounded(BG, 8.0)),
-                    );
+                    col = col.push(message_card(m, None, None));
                 }
             }
         }
-        let _ = store;
-        Some(
-            container(scrollable(col).direction(thin_scroll()))
-                .padding(14)
-                .width(420)
-                .max_height(480)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(BG_SIDE)),
-                    border: Border { radius: 8.0.into(), width: 1.0, color: LINE },
-                    shadow: iced::Shadow { color: Color::from_rgba8(0, 0, 0, 0.5), offset: iced::Vector::new(0.0, 8.0), blur_radius: 24.0 },
-                    ..Default::default()
-                })
-                .into(),
-        )
+        Some(popup(col))
+    }
+
+    fn results_popup<'a>(&'a self, store: &'a Store, s: &'a Search) -> Element<'a, Message> {
+        let title = match &s.found {
+            None => "Searching…".to_string(),
+            Some(Ok((1, _))) => "1 Result".to_string(),
+            Some(Ok((n, _))) => format!("{n} Results"),
+            Some(Err(_)) => "Search".to_string(),
+        };
+        let close = button(text("✕").size(14).color(MUTED)).padding([2, 6]).style(|_, _| button::Style::default());
+        let mut col = column![
+            row![
+                text(title).size(16).font(BOLD).color(Color::WHITE),
+                Space::new().width(Length::Fill),
+                close.on_press(Message::Home(HomeMsg::CloseSearch))
+            ]
+            .align_y(Alignment::Center)
+        ]
+        .spacing(8);
+        match &s.found {
+            None => {}
+            Some(Err(e)) => col = col.push(text(format!("Couldn't search: {e}")).size(13).color(RED)),
+            Some(Ok((_, hits))) if hits.is_empty() => {
+                col = col.push(text(format!("No results for “{}”.", s.query)).size(13).color(MUTED).shaping(text::Shaping::Advanced))
+            }
+            Some(Ok((_, hits))) => {
+                // In a server each result says which channel it's from, and a
+                // click takes you there.
+                let in_server = matches!(s.scope, net::SearchIn::Guild(_));
+                for m in hits {
+                    let place = in_server.then(|| store.channels.get(&m.channel_id).map(|c| format!("#{}", c.name))).flatten();
+                    col = col.push(message_card(m, place, Some(Message::Home(HomeMsg::OpenResult(m.channel_id)))));
+                }
+            }
+        }
+        popup(col)
     }
 
     /// The emoji grid above the message box.
@@ -823,5 +896,42 @@ impl App {
 fn list_heading<'a>(title: &str, count: usize) -> Element<'a, Message> {
     container(text(format!("{} — {count}", title.to_uppercase())).size(12).font(BOLD).color(FAINT).shaping(text::Shaping::Advanced))
         .padding(Padding { top: 8.0, right: 8.0, bottom: 4.0, left: 8.0 })
+        .into()
+}
+
+/// A message as Discord lists it in pins and search: name, time, plain text,
+/// and where it was said when that isn't obvious.
+fn message_card<'a>(m: &'a Msg, place: Option<String>, open: Option<Message>) -> Element<'a, Message> {
+    let mut top = row![text(m.author.to_string()).size(14).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if let Some(p) = place {
+        top = top.push(text(p).size(12).color(MUTED).shaping(text::Shaping::Advanced));
+    }
+    top = top.push(text(m.time.clone()).size(11).color(FAINT));
+    let body = column![top, text(crate::markdown::plain(&m.content)).size(14).color(TEXT).shaping(text::Shaping::Advanced)].spacing(2);
+    let card = button(body).padding(10).width(Length::Fill).style(|_, st| button::Style {
+        background: Some(Background::Color(if hot(st) { HOVER } else { BG })),
+        border: Border { radius: 8.0.into(), ..Border::default() },
+        ..Default::default()
+    });
+    match open {
+        Some(msg) => card.on_press(msg).into(),
+        None => card.into(),
+    }
+}
+
+/// The floating panel pins and search results sit in.
+fn popup<'a>(col: Column<'a, Message>) -> Element<'a, Message> {
+    container(scrollable(col).direction(thin_scroll()))
+        .padding(14)
+        .width(420)
+        .max_height(480)
+        .style(|_| container::Style {
+            background: Some(Background::Color(BG_SIDE)),
+            border: Border { radius: 8.0.into(), width: 1.0, color: LINE },
+            shadow: iced::Shadow { color: Color::from_rgba8(0, 0, 0, 0.5), offset: iced::Vector::new(0.0, 8.0), blur_radius: 24.0 },
+            ..Default::default()
+        })
         .into()
 }

@@ -323,6 +323,16 @@ fn whole_app_against_fake_discord() {
     h.click_id("tool-unpin");
     h.until("unpinned", |h| h.logged("rest_pin").iter().any(|e| e["method"] == "DELETE"));
 
+    // Search the server from the header box: the code block turns up,
+    // labelled with its channel, and the popup closes again.
+    h.send(Message::Home(HomeMsg::SearchText("fn main".into())));
+    h.send(Message::Home(HomeMsg::Search));
+    h.until("search results", |h| h.app.home.results.as_ref().is_some_and(|s| s.found.is_some()));
+    assert!(h.shows("1 Result") && h.shows("#general-english"), "search result with its channel");
+    assert!(h.logged("rest_search").iter().any(|e| e["path"].as_str().is_some_and(|p| p.contains("/guilds/"))), "searched the server");
+    h.send(Message::Home(HomeMsg::CloseSearch));
+    assert!(!h.shows("1 Result"));
+
     // Reply to it.
     h.hover(id);
     h.click_id("tool-reply");

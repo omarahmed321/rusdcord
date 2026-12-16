@@ -328,6 +328,34 @@ pub async fn fetch_pins(token: String, channel: u64) -> Result<Vec<Message>, Str
     Ok(raw.into_iter().map(Message::from_raw).collect())
 }
 
+/// Where a search looks: a whole server, or one DM or group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchIn {
+    Guild(u64),
+    Channel(u64),
+}
+
+/// Discord's message search: how many messages match in all, and the newest
+/// page of them.
+pub async fn search(token: String, scope: SearchIn, query: String) -> Result<(u32, Vec<Message>), String> {
+    #[derive(serde::Deserialize)]
+    struct Page {
+        total_results: u32,
+        // Each hit comes wrapped in its own list (Discord once sent context
+        // messages alongside it); the hit itself is the first.
+        messages: Vec<Vec<MessageRaw>>,
+    }
+    let path = match scope {
+        SearchIn::Guild(g) => format!("/guilds/{g}/messages/search"),
+        SearchIn::Channel(c) => format!("/channels/{c}/messages/search"),
+    };
+    let body = call(api(reqwest::Method::GET, &format!("{path}?content={}", percent_encode(&query)), &token)).await?;
+    // A fresh index answers 202 with a note instead of results.
+    let page: Page = serde_json::from_slice(&body).map_err(|_| "Discord is still indexing this, try again in a moment".to_string())?;
+    let hits = page.messages.into_iter().filter_map(|group| group.into_iter().next()).map(Message::from_raw).collect();
+    Ok((page.total_results, hits))
+}
+
 pub enum LoginResult {
     Token(String),
     Mfa(String),
