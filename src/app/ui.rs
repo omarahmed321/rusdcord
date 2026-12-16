@@ -1672,6 +1672,43 @@ impl App {
         out
     }
 
+    /// A message's files while they upload, as Discord shows them: the
+    /// names, a bar, how much has gone, and an ✕ that stops it.
+    pub(super) fn upload_card<'a>(&'a self, m: &'a model::Message, nonce: &'a str) -> Element<'a, Message> {
+        let Some(up) = self.uploads.get(nonce) else {
+            return Space::new().into();
+        };
+        let sent = up.sent.load(Ordering::Relaxed).min(up.total);
+        let names = match m.attachments.as_slice() {
+            [one] => one.filename.clone(),
+            many => format!("{} files", many.len()),
+        };
+        let bar =
+            iced::widget::progress_bar(0.0..=up.total.max(1) as f32, sent as f32).girth(6).style(|_| iced::widget::progress_bar::Style {
+                background: Background::Color(BG_INPUT),
+                bar: Background::Color(ACCENT),
+                border: Border { radius: 3.0.into(), ..Border::default() },
+            });
+        let info = column![
+            text(names).size(14).color(TEXT).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None),
+            bar,
+            text(format!("{} of {}", if sent == 0 { "0 B".into() } else { human_size(sent) }, human_size(up.total))).size(12).color(FAINT),
+        ]
+        .spacing(4)
+        .width(Length::Fill);
+        let cancel = button(text("✕").size(14).shaping(text::Shaping::Advanced))
+            .padding([4, 8])
+            .style(|_, s| button::Style {
+                background: matches!(s, button::Status::Hovered).then_some(Background::Color(HOVER)),
+                text_color: MUTED,
+                border: Border { radius: 4.0.into(), ..Border::default() },
+                ..Default::default()
+            })
+            .on_press(Message::CancelUpload(nonce.to_owned()));
+        let card = row![text("📄").size(26).shaping(text::Shaping::Advanced), info, cancel].spacing(10).align_y(Alignment::Center);
+        container(card).padding([10, 12]).max_width(420).style(|_| rounded(BG_SIDE, 8.0)).into()
+    }
+
     /// A voice message in the chat: play button, waveform and time.
     pub(super) fn voice_bubble<'a>(&'a self, a: &'a model::Attachment, seconds: f32, levels: &'a [f32]) -> Element<'a, Message> {
         let playing = self.ui.playing.as_ref().filter(|p| p.url == a.url && !a.url.is_empty());

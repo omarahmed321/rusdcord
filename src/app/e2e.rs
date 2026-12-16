@@ -503,6 +503,35 @@ fn whole_app_against_fake_discord() {
     assert_eq!(up["files"][0]["filename"], "message.txt");
     assert_eq!(up["text_len"], 2100);
 
+    // A file shows Discord's upload card while it goes up; its ✕ stops it,
+    // the dimmed message goes away and nothing is posted.
+    let file = net::Upload { name: "slow.bin".into(), mime: "application/octet-stream".into(), bytes: vec![1u8; 300_000].into() };
+    h.until("message.txt answered", |h| h.app.uploads.is_empty());
+    h.send(Message::Ui(UiMsg::Read(Ok(vec![file]))));
+    h.say("big one");
+    let nonce = h.app.uploads.keys().next().cloned().expect("an upload under way");
+    h.until("file handed over", |h| {
+        h.app.uploads.get(&nonce).is_some_and(|u| u.sent.load(std::sync::atomic::Ordering::Relaxed) == u.total)
+    });
+    h.shot("upload");
+    assert!(h.shows("slow.bin") && h.shows("293.0 KB of 293.0 KB"));
+    // The dimmed message has no id yet; it belongs to today, not to 2015.
+    assert!(!h.shows("1 January 2015"));
+    let here = h.app.channel.unwrap();
+    assert!(
+        h.messages(here).iter().any(|m| m.nonce.as_deref() == Some(nonce.as_str())),
+        "{here} {nonce} {:?}",
+        h.store()
+            .messages
+            .iter()
+            .map(|(c, l)| (c, l.iter().rev().take(2).map(|m| (m.id, m.nonce.clone(), m.pending)).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    );
+    h.send(Message::CancelUpload(nonce.clone()));
+    assert!(h.app.uploads.is_empty() && !h.messages(here).iter().any(|m| m.nonce.as_deref() == Some(nonce.as_str())));
+    h.until("server saw the hang-up", |h| !h.logged("upload_cancelled").is_empty());
+    assert_eq!(h.logged("rest_upload").len(), 1);
+
     // A DM that mentions us while we're elsewhere counts as unread.
     h.control("/control/post", r#"{"channel_id":"200","content":"<@2> شوف ده","author":"3"}"#);
     h.until("DM unread", |h| h.store().read.get(&DM).is_some_and(|r| r.mentions > 0));

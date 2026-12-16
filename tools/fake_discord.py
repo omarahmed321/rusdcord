@@ -427,6 +427,14 @@ async def post_message_multipart(request):
             UPLOADS[part.filename] = (data, part.headers.get("Content-Type") or "application/octet-stream")
             files.append({"field": part.name, "filename": part.filename, "size": len(data),
                           "content_type": part.headers.get("Content-Type"), "text": data.decode("utf-8", "replace")})
+    # A file whose name starts with "slow" waits a while for its answer, so
+    # the upload bar and its cancel can be seen. A client that cancels has
+    # hung up by then, and nothing is posted.
+    if any(f["filename"].startswith("slow") for f in files):
+        await asyncio.sleep(3)
+        if request.transport is None or request.transport.is_closing():
+            log("upload_cancelled", path=request.path)
+            return web.Response(status=499)
     log("rest_upload", path=request.path, payload=payload, files=[{k: v for k, v in f.items() if k != "text"} for f in files],
         text_head=files[0]["text"][:80] if files else None, text_len=len(files[0]["text"]) if files else 0)
     meta = payload.get("attachments") or []

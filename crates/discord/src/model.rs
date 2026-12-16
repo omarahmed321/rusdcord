@@ -1306,9 +1306,13 @@ pub struct Message {
 }
 
 /// The local day something was created, read from its snowflake id (the top
-/// bits are milliseconds since Discord's epoch, the start of 2015).
+/// bits are milliseconds since Discord's epoch, the start of 2015). Our own
+/// message has no id until Discord echoes it, and it's being sent today.
 pub fn local_day(id: u64) -> Option<chrono::NaiveDate> {
     use chrono::{Local, TimeZone};
+    if id == 0 {
+        return Some(Local::now().date_naive());
+    }
     let ms = (id >> 22) as i64 + 1_420_070_400_000;
     Local.timestamp_millis_opt(ms).single().map(|t| t.date_naive())
 }

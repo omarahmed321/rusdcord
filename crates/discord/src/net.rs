@@ -1,5 +1,6 @@
 //! HTTP to Discord's REST API and CDN, and the TLS setup shared with the gateway.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -228,6 +229,8 @@ pub struct Outgoing {
     pub reply: Option<u64>,
     /// With a reply: whether its author gets pinged (Discord's "@ ON").
     pub ping: bool,
+    /// Counts the file bytes handed to the connection, for the upload bar.
+    pub sent: Option<Arc<AtomicU64>>,
 }
 
 /// Sends a message. With files it's multipart with payload_json, the way
@@ -264,12 +267,40 @@ pub async fn send(token: String, out: Outgoing) -> Result<(), String> {
         payload["attachments"] = Value::Array(attachments);
         let mut form = reqwest::multipart::Form::new().text("payload_json", payload.to_string());
         for (i, f) in out.files.into_iter().enumerate() {
-            let part = reqwest::multipart::Part::bytes(f.bytes.to_vec()).file_name(f.name).mime_str(&f.mime).map_err(|e| e.to_string())?;
+            let part = match &out.sent {
+                Some(sent) => {
+                    let len = f.bytes.len() as u64;
+                    reqwest::multipart::Part::stream_with_length(reqwest::Body::wrap_stream(counted(f.bytes, sent.clone())), len)
+                }
+                None => reqwest::multipart::Part::bytes(f.bytes.to_vec()),
+            };
+            let part = part.file_name(f.name).mime_str(&f.mime).map_err(|e| e.to_string())?;
             form = form.part(format!("files[{i}]"), part);
         }
         req.multipart(form)
     };
     call(req).await.map(drop)
+}
+
+/// How much of a file goes to the connection at a time. Small enough that
+/// the bar moves smoothly on a slow line, big enough that the copies cost
+/// nothing next to the network.
+const CHUNK: usize = 64 * 1024;
+
+/// A file as a stream of chunks that adds each chunk to `sent` as the
+/// connection takes it. Chunks are cut on demand, so a big file is never
+/// copied whole a second time.
+fn counted(bytes: Arc<[u8]>, sent: Arc<AtomicU64>) -> impl futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static {
+    futures_util::stream::unfold(0usize, move |at| {
+        let (bytes, sent) = (bytes.clone(), sent.clone());
+        async move {
+            let end = (at + CHUNK).min(bytes.len());
+            (at < end).then(|| {
+                sent.fetch_add((end - at) as u64, Ordering::Relaxed);
+                (Ok(bytes[at..end].to_vec()), end)
+            })
+        }
+    })
 }
 
 /// Forwards a message into another channel, as Discord's Forward does: the
@@ -669,5 +700,24 @@ pub fn round_mask(img: &mut image::RgbaImage) {
         let dy = y as f32 + 0.5 - r;
         let cover = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
         p.0[3] = (p.0[3] as f32 * cover) as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::StreamExt;
+
+    #[tokio::test]
+    async fn uploads_count_as_they_go() {
+        let file: Arc<[u8]> = vec![7u8; CHUNK * 2 + 10].into();
+        let sent = Arc::new(AtomicU64::new(0));
+        let mut chunks = std::pin::pin!(counted(file.clone(), sent.clone()));
+        let first = chunks.next().await.unwrap().unwrap();
+        // Only what the connection has taken so far is counted.
+        assert_eq!((first.len(), sent.load(Ordering::Relaxed)), (CHUNK, CHUNK as u64));
+        let rest: Vec<_> = chunks.map(|c| c.unwrap().len()).collect().await;
+        assert_eq!(rest, [CHUNK, 10]);
+        assert_eq!(sent.load(Ordering::Relaxed), file.len() as u64);
     }
 }

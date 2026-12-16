@@ -309,6 +309,9 @@ pub struct App {
     /// The open channel was just marked unread by hand: don't mark it read
     /// again until it's left.
     held_unread: Option<u64>,
+    /// Files on their way up, by the message's nonce: Discord's upload bar
+    /// and its cancel button.
+    uploads: HashMap<String, Uploading>,
     /// The profile card opened from a name or picture.
     popout: Option<popout::Popout>,
     /// The ringtone's stop flag and when it started, while a call rings.
@@ -367,6 +370,8 @@ pub enum Message {
         nonce: String,
         result: Result<(), String>,
     },
+    /// Stops an upload and drops its dimmed message, by nonce.
+    CancelUpload(String),
     ImageLoaded(String, Result<image::Handle, String>),
     FaceLoaded(String, Result<image::Handle, String>),
     /// A decoration, badge or nameplate picture.
@@ -657,6 +662,7 @@ impl App {
             jump: None,
             flash: None,
             held_unread: None,
+            uploads: HashMap::new(),
             popout: None,
             ringtone: None,
             bg: Running::load(),
@@ -707,6 +713,12 @@ impl App {
                     iced::time::every(std::time::Duration::from_millis(33)).map(|_| Message::AnimTick)
                 } else {
                     Subscription::none()
+                },
+                // The upload bar, only while something is going up.
+                if self.uploads.is_empty() {
+                    Subscription::none()
+                } else {
+                    iced::time::every(std::time::Duration::from_millis(100)).map(|_| Message::Done)
                 },
                 // The call screen's breathing ring, only while a call rings.
                 if self.ringtone.is_some() {
@@ -1099,12 +1111,23 @@ impl App {
                 return self.send_out(net::Outgoing { channel, content, files, ..Default::default() }, None);
             }
             Message::Sent { channel, nonce, result } => {
+                self.uploads.remove(&nonce);
                 if let Err(e) = result
                     && let Some(list) = self.store.as_mut().and_then(|s| s.messages.get_mut(&channel))
                     && let Some(m) = list.iter_mut().find(|m| m.pending.is_some() && m.nonce.as_deref() == Some(&nonce))
                 {
                     m.pending = Some(true);
                     m.embeds.push(model::Embed::note("Not sent", e));
+                }
+            }
+            Message::CancelUpload(nonce) => {
+                if let Some(up) = self.uploads.remove(&nonce) {
+                    up.abort.abort();
+                }
+                if let Some(store) = &mut self.store {
+                    for list in store.messages.values_mut() {
+                        list.retain(|m| !(m.pending.is_some() && m.nonce.as_deref() == Some(&nonce)));
+                    }
                 }
             }
             Message::ImageLoaded(url, r) => self.images.insert(url, Img::loaded(r)),
@@ -1961,10 +1984,20 @@ impl App {
                 video: false,
             })
             .collect();
+        if !out.files.is_empty() {
+            out.sent = Some(Default::default());
+        }
         self.push_pending(&out, attachments);
         let (channel, nonce) = (out.channel, out.nonce.clone());
+        let upload = out.sent.clone().map(|sent| (sent, out.files.iter().map(|f| f.bytes.len() as u64).sum()));
+        let key = nonce.clone();
+        let (send, abort) =
+            Task::perform(net::send(self.tok(), out), move |result| Message::Sent { channel, nonce: nonce.clone(), result }).abortable();
+        if let Some((sent, total)) = upload {
+            self.uploads.insert(key, Uploading { sent, total, abort });
+        }
         Task::batch([
-            Task::perform(net::send(self.tok(), out), move |result| Message::Sent { channel, nonce: nonce.clone(), result }),
+            send,
             operation::snap_to_end(self.scroll.clone()),
             // Previews above the box may have gone away, which rebuilds the box.
             operation::focus(self.input.clone()),
@@ -3000,7 +3033,11 @@ impl App {
         if let Some(t) = self.message_text(store, m, guild, content) {
             body = body.push(t);
         }
-        for (i, a) in m.attachments.iter().enumerate() {
+        let uploading = m.pending == Some(false) && m.nonce.as_ref().is_some_and(|n| self.uploads.contains_key(n));
+        if uploading && let Some(nonce) = &m.nonce {
+            body = body.push(self.upload_card(m, nonce));
+        }
+        for (i, a) in m.attachments.iter().enumerate().filter(|_| !uploading) {
             if let Some((secs, levels)) = &a.voice {
                 body = body.push(self.voice_bubble(a, *secs, levels));
                 continue;
@@ -3462,6 +3499,14 @@ fn call_style(c: Color, s: button::Status) -> button::Style {
         border: Border { radius: 6.0.into(), ..Border::default() },
         ..Default::default()
     }
+}
+
+/// One message's files on their way up.
+struct Uploading {
+    /// File bytes the connection has taken so far.
+    sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    total: u64,
+    abort: iced::task::Handle,
 }
 
 /// Right-click on someone's name or picture opens their menu.
