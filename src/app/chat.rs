@@ -654,8 +654,11 @@ impl App {
         let highlight = open && self.chat.editing.is_none();
         let base =
             container(row).style(move |_| if highlight { bg(Color::from_rgba8(0, 0, 0, 0.08)) } else { container::Style::default() });
-        mouse_area(Stack::new().push(base).push(over))
-            .on_enter(Message::Chat(ChatMsg::Hover(id, m.author_id, true)))
+        let mut area = mouse_area(Stack::new().push(base).push(over));
+        if id != 0 {
+            area = area.on_right_press(Message::Menu(menu::MenuMsg::Open(menu::Target::Message(m.channel_id, id))));
+        }
+        area.on_enter(Message::Chat(ChatMsg::Hover(id, m.author_id, true)))
             .on_exit(Message::Chat(ChatMsg::Hover(id, m.author_id, false)))
             .into()
     }

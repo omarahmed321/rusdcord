@@ -1994,6 +1994,17 @@ impl Store {
         }
     }
 
+    /// Marks `message` and everything after it unread, and gives back how
+    /// many of those mention me, which becomes the channel's badge.
+    pub fn mark_unread(&mut self, channel: u64, message: u64) -> u32 {
+        let mentions =
+            self.messages.get(&channel).map_or(0, |l| l.iter().filter(|m| m.id >= message && self.mentions_me(m)).count() as u32);
+        let r = self.read.entry(channel).or_default();
+        r.last_read = message - 1;
+        r.mentions = mentions;
+        mentions
+    }
+
     /// Takes one server's settings, from READY or from a change made on
     /// another device. The entry with no server holds the DM overrides.
     /// Discord always sends a server's settings whole, so a level that's

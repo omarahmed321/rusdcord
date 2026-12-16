@@ -1,5 +1,6 @@
-//! Right-click menus on servers, channels and DMs, as in Discord: mark
-//! everything read, mute, copy a link, or close a DM.
+//! Right-click menus on servers, channels, DMs and messages, as in Discord:
+//! mark everything read (or a message unread), mute, copy a link or an id,
+//! or close a DM.
 //!
 //! iced tells a widget that it was right-clicked but not where, and a
 //! message for every pointer move would rebuild the whole view each time.
@@ -46,6 +47,8 @@ pub enum Target {
     Guild(u64),
     /// A server channel, a DM or a group DM.
     Channel(u64),
+    /// A message: (channel, message).
+    Message(u64, u64),
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +61,12 @@ pub enum MenuMsg {
     Notify(model::NotifyLevel),
     CopyLink,
     CloseDm,
+    /// Marks a message and everything after it unread.
+    MarkUnread,
+    CopyId,
+    /// A message tool's own action (reply, pin, delete…), run once the
+    /// menu has closed.
+    Run(Box<Message>),
     /// A request to Discord failed; undo what we showed and say why.
     Failed(Target, bool, String),
     /// Setting a server's notifications failed: put back the old one.
@@ -90,6 +99,7 @@ impl App {
                     match target {
                         Target::Guild(g) => store.set_guild_muted(g, was),
                         Target::Channel(c) => store.set_channel_muted(c, was),
+                        Target::Message(..) => {}
                     }
                 }
                 self.home.error = Some(why);
@@ -102,6 +112,24 @@ impl App {
                 self.home.error = Some(why);
                 return Task::none();
             }
+            MenuMsg::Run(m) => {
+                self.menu = None;
+                return self.update(*m);
+            }
+            MenuMsg::MarkUnread => {
+                let Some(Menu { target: Target::Message(c, id), .. }) = self.menu.take() else {
+                    return Task::none();
+                };
+                let Some(store) = &mut self.store else {
+                    return Task::none();
+                };
+                let mentions = store.mark_unread(c, id);
+                // Stay unread while this channel is open, as Discord does,
+                // until it's left or something new is sent here.
+                self.held_unread = Some(c);
+                self.home.unread_from = Some((c, id - 1));
+                return Task::perform(net::ack_manual(token, c, id - 1, mentions), |_| Message::Done);
+            }
             _ => {}
         }
         let (Some(menu), Some(store)) = (self.menu.take(), &mut self.store) else {
@@ -111,7 +139,7 @@ impl App {
             MenuMsg::MarkRead => {
                 let channels: Vec<u64> = match menu.target {
                     Target::Guild(g) => store.guilds.iter().find(|x| x.id == g).map(|g| g.channels.clone()).unwrap_or_default(),
-                    Target::Channel(c) => vec![c],
+                    Target::Channel(c) | Target::Message(c, _) => vec![c],
                 };
                 ack_all(token, store.mark_read(&channels))
             }
@@ -122,7 +150,7 @@ impl App {
                         store.set_guild_muted(g, on);
                         MuteTarget::Guild(g)
                     }
-                    Target::Channel(c) => {
+                    Target::Channel(c) | Target::Message(c, _) => {
                         store.set_channel_muted(c, on);
                         MuteTarget::Channel { guild: store.channels.get(&c).and_then(|c| c.guild), channel: c }
                     }
@@ -143,15 +171,17 @@ impl App {
                 })
             }
             MenuMsg::CopyLink => {
+                let place = |c: u64| store.channels.get(&c).and_then(|c| c.guild).map_or_else(|| "@me".to_owned(), |g| g.to_string());
                 let link = match menu.target {
                     Target::Guild(g) => format!("https://discord.com/channels/{g}"),
-                    Target::Channel(c) => {
-                        let place = store.channels.get(&c).and_then(|c| c.guild).map_or_else(|| "@me".to_owned(), |g| g.to_string());
-                        format!("https://discord.com/channels/{place}/{c}")
-                    }
+                    Target::Channel(c) => format!("https://discord.com/channels/{}/{c}", place(c)),
+                    Target::Message(c, m) => format!("https://discord.com/channels/{}/{c}/{m}", place(c)),
                 };
                 iced::clipboard::write(link)
             }
+            MenuMsg::CopyId => iced::clipboard::write(match menu.target {
+                Target::Guild(id) | Target::Channel(id) | Target::Message(_, id) => id.to_string(),
+            }),
             MenuMsg::CloseDm => {
                 let Target::Channel(c) = menu.target else {
                     return Task::none();
@@ -167,7 +197,9 @@ impl App {
                     Err(e) => Message::Home(HomeMsg::Done(Err(format!("Couldn't close the DM: {e}")))),
                 })
             }
-            MenuMsg::Open(_) | MenuMsg::Close | MenuMsg::Failed(..) | MenuMsg::NotifyFailed(..) => Task::none(),
+            MenuMsg::Open(_) | MenuMsg::Close | MenuMsg::Failed(..) | MenuMsg::NotifyFailed(..) | MenuMsg::Run(_) | MenuMsg::MarkUnread => {
+                Task::none()
+            }
         }
     }
 
@@ -213,6 +245,9 @@ fn keep_inside(at: Point, size: iced::Size) -> Point {
 
 /// The entries for what was clicked, in Discord's order.
 fn items(store: &Store, target: Target) -> Vec<Item> {
+    if let Target::Message(c, id) = target {
+        return message_items(store, c, id);
+    }
     let mut out = Vec::new();
     let (unread, muted, kind) = match target {
         Target::Guild(g) => {
@@ -229,6 +264,7 @@ fn items(store: &Store, target: Target) -> Vec<Item> {
             };
             (unread, ch.is_some_and(|ch| ch.muted), kind)
         }
+        Target::Message(..) => unreachable!("handled above"),
     };
     if unread {
         out.push(Item { label: "Mark As Read", msg: MenuMsg::MarkRead, danger: false });
@@ -260,6 +296,32 @@ fn items(store: &Store, target: Target) -> Vec<Item> {
         && store.channels.get(&c).is_some_and(|c| c.dm_user.is_some())
     {
         out.push(Item { label: "Close DM", msg: MenuMsg::CloseDm, danger: true });
+    }
+    out
+}
+
+/// A message's menu: the hover tools again, plus Mark Unread and the ids.
+fn message_items(store: &Store, channel: u64, id: u64) -> Vec<Item> {
+    let Some(m) = store.messages.get(&channel).and_then(|l| l.iter().find(|m| m.id == id)) else {
+        return Vec::new();
+    };
+    let run = |msg: ChatMsg| MenuMsg::Run(Box::new(Message::Chat(msg)));
+    let mut out = vec![
+        Item { label: "Add Reaction", msg: run(ChatMsg::Picker(id)), danger: false },
+        Item { label: "Reply", msg: run(ChatMsg::Reply(id)), danger: false },
+        Item { label: "Forward", msg: run(ChatMsg::Forward(id)), danger: false },
+    ];
+    if !m.content.is_empty() {
+        out.push(Item { label: "Copy Text", msg: run(ChatMsg::Copy(id)), danger: false });
+    }
+    let pin = if m.pinned { "Unpin Message" } else { "Pin Message" };
+    out.push(Item { label: pin, msg: run(ChatMsg::Pin(id, !m.pinned)), danger: false });
+    out.push(Item { label: "Mark Unread", msg: MenuMsg::MarkUnread, danger: false });
+    out.push(Item { label: "Copy Message Link", msg: MenuMsg::CopyLink, danger: false });
+    out.push(Item { label: "Copy Message ID", msg: MenuMsg::CopyId, danger: false });
+    if m.author_id == store.me && matches!(m.kind, 0 | 19) {
+        out.push(Item { label: "Edit Message", msg: run(ChatMsg::Edit(id)), danger: false });
+        out.push(Item { label: "Delete Message", msg: run(ChatMsg::AskDelete(id)), danger: true });
     }
     out
 }

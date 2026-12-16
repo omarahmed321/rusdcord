@@ -305,6 +305,9 @@ pub struct App {
     jump: Option<jump::Jump>,
     /// The message just jumped to and when, so it can light up and fade.
     flash: Option<(u64, std::time::Instant)>,
+    /// The open channel was just marked unread by hand: don't mark it read
+    /// again until it's left.
+    held_unread: Option<u64>,
     /// The ringtone's stop flag and when it started, while a call rings.
     ringtone: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::time::Instant)>,
     /// The window and the tray icon.
@@ -648,6 +651,7 @@ impl App {
             forwarding: None,
             jump: None,
             flash: None,
+            held_unread: None,
             ringtone: None,
             bg: Running::load(),
         };
@@ -882,6 +886,7 @@ impl App {
                         s.is_unread(c).then(|| (id, s.read.get(&id).map_or(0, |r| r.last_read)))
                     });
                     self.home.emoji_open = false;
+                    self.held_unread = None;
                     self.channel = Some(id);
                     self.subscribe_member_list();
                 }
@@ -1781,7 +1786,7 @@ impl App {
                 self.chat.stopped_typing(cid, author);
                 let alert =
                     alert.map_or_else(Task::none, |(title, body)| Task::perform(crate::notify::show(title, body), |_| Message::Done));
-                if self.channel == Some(cid) {
+                if self.channel == Some(cid) && self.held_unread != Some(cid) {
                     let r = store.read.entry(cid).or_default();
                     r.last_read = id;
                     r.mentions = 0;
@@ -1847,10 +1852,12 @@ impl App {
                 }
             }
             Event::Typing { channel, user, name } => self.on_typing(channel, user, name),
-            Event::MessageAck { channel, message, mentions } => {
+            Event::MessageAck { channel, message, mentions, manual } => {
                 if let Some(store) = &mut self.store {
                     let r = store.read.entry(channel).or_default();
-                    r.last_read = r.last_read.max(message);
+                    // Reading only moves the line forward; "Mark Unread",
+                    // here or on another device, moves it back.
+                    r.last_read = if manual { message } else { r.last_read.max(message) };
                     r.mentions = mentions;
                 }
             }
@@ -1902,7 +1909,7 @@ impl App {
 
     /// Marks the open channel read, locally and on Discord.
     fn ack_open(&mut self) -> Task<Message> {
-        let Some(id) = self.channel else {
+        let Some(id) = self.channel.filter(|c| self.held_unread != Some(*c)) else {
             return Task::none();
         };
         let Some(store) = &mut self.store else {

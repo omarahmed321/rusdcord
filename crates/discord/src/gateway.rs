@@ -161,6 +161,8 @@ pub enum Event {
         channel: u64,
         message: u64,
         mentions: u32,
+        /// Marked unread by hand, so the read line may move back.
+        manual: bool,
     },
     Reaction {
         channel: u64,
@@ -244,7 +246,7 @@ impl std::fmt::Debug for Event {
             Event::MessageCreate(m) => write!(f, "MessageCreate({})", m.id),
             Event::MessageUpdate { id, channel, .. } => write!(f, "MessageUpdate({channel}/{id})"),
             Event::MessageDelete { id, channel } => write!(f, "MessageDelete({channel}/{id})"),
-            Event::MessageAck { channel, message, mentions } => write!(f, "MessageAck({channel}/{message}, {mentions})"),
+            Event::MessageAck { channel, message, mentions, .. } => write!(f, "MessageAck({channel}/{message}, {mentions})"),
             Event::Reaction { message, emoji, add, .. } => write!(f, "Reaction({message}, {}, {add})", emoji.name),
             Event::ReactionsCleared { message, .. } => write!(f, "ReactionsCleared({message})"),
             Event::PollVote { message, answer, add, .. } => write!(f, "PollVote({message}, {answer}, {add})"),
@@ -307,6 +309,8 @@ struct AckRaw {
     message_id: Option<u64>,
     #[serde(default)]
     mention_count: Option<u32>,
+    #[serde(default)]
+    manual: bool,
 }
 
 #[derive(Deserialize)]
@@ -635,7 +639,7 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
         }
         "MESSAGE_ACK" => {
             let a: AckRaw = serde_json::from_str(d).ok()?;
-            Event::MessageAck { channel: a.channel_id, message: a.message_id?, mentions: a.mention_count.unwrap_or(0) }
+            Event::MessageAck { channel: a.channel_id, message: a.message_id?, mentions: a.mention_count.unwrap_or(0), manual: a.manual }
         }
         "MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_ALL" | "MESSAGE_REACTION_REMOVE_EMOJI" => {
             #[derive(Deserialize)]

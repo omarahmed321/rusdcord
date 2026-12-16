@@ -383,6 +383,14 @@ pub async fn ack(token: String, channel: u64, message: u64) {
     fire(api(reqwest::Method::POST, &format!("/channels/{channel}/messages/{message}/ack"), &token).json(&json!({ "token": null }))).await
 }
 
+/// Moves a channel's read line back by hand ("Mark Unread"): `manual`
+/// tells Discord not to treat it as having read up to there, and the
+/// mention count is ours to give.
+pub async fn ack_manual(token: String, channel: u64, message: u64, mentions: u32) {
+    let body = json!({ "manual": true, "mention_count": mentions });
+    fire(api(reqwest::Method::POST, &format!("/channels/{channel}/messages/{message}/ack"), &token).json(&body)).await
+}
+
 /// Marks many channels read in one request, as Discord does for "Mark As
 /// Read" on a server.
 pub async fn ack_bulk(token: String, read: Vec<(u64, u64)>) {

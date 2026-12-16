@@ -56,7 +56,7 @@ GUILD = {
         {"id": "113", "type": 2, "name": "Voice", "position": 2, "parent_id": "110"},
         {"id": "116", "type": 15, "name": "help-forum", "position": 3, "parent_id": "110"},
         # Everyone may read #rules but not write in it.
-        {"id": "117", "type": 0, "name": "rules", "position": 4, "parent_id": "110", "last_message_id": "0",
+        {"id": "119", "type": 0, "name": "rules", "position": 4, "parent_id": "110", "last_message_id": "0",
          "permission_overwrites": [{"id": "100", "type": 0, "allow": "0", "deny": str(2048)}]},
     ],
     "voice_states": [{"user_id": "3", "channel_id": "113", "session_id": "other", "self_mute": False, "self_deaf": False, "mute": False, "deaf": False}],
@@ -508,8 +508,10 @@ async def typing(request):
 
 async def ack(request):
     auth(request)
-    log("rest", path=request.path)
-    await dispatch_all("MESSAGE_ACK", {"channel_id": request.match_info["ch"], "message_id": request.match_info["mid"], "mention_count": 0, "version": 1})
+    body = await request.json() if request.can_read_body else {}
+    log("rest", path=request.path, body=body)
+    await dispatch_all("MESSAGE_ACK", {"channel_id": request.match_info["ch"], "message_id": request.match_info["mid"],
+                                       "mention_count": body.get("mention_count", 0), "manual": body.get("manual", False), "version": 1})
     return web.json_response({"token": None})
 
 def gif_item(name):

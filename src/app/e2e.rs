@@ -667,11 +667,24 @@ fn whole_app_against_fake_discord() {
 
     // #rules can be read but not written in, so its box is Discord's
     // "no permission" line; the chat next door still has a box.
-    assert!(h.store().channels[&117].read_only && !h.store().channels[&111].read_only);
-    h.send(Message::SelectChannel(117));
+    assert!(h.store().channels[&119].read_only && !h.store().channels[&111].read_only);
+    h.send(Message::SelectChannel(119));
     assert!(h.shows("You do not have permission to send messages in this channel."));
     h.send(Message::SelectChannel(111));
     assert!(!h.shows("You do not have permission to send messages in this channel."));
+
+    // Right-click a message, Mark Unread: the line moves back to it and stays
+    // there while the channel is open, and Discord is told by hand.
+    let guess = h.messages(111).iter().find(|m| m.content == "guess").map(|m| m.id).unwrap();
+    h.send(Message::Menu(menu::MenuMsg::Open(menu::Target::Message(111, guess))));
+    assert!(h.shows("Copy Message ID"));
+    h.shot("message-menu");
+    h.click("Mark Unread");
+    h.until("manual ack sent", |h| h.logged("rest").iter().any(|e| e["body"]["manual"] == true));
+    h.settle();
+    assert_eq!(h.store().read[&111].last_read, guess - 1);
+    assert!(h.store().is_unread(&h.store().channels[&111]));
+    assert!(h.shows("NEW"));
 
     // A discord.com link to a message we can see opens it here and lights
     // it up, rather than going to the browser; so does a reply's quote.
