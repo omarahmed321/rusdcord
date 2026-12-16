@@ -1078,6 +1078,30 @@ fn preview_url(proxy: &str, w: u32, h: u32) -> String {
     format!("{proxy}{sep}format=webp&width={fw}&height={fh}")
 }
 
+/// Largest a picture is fetched for the image viewer: a full HD screen.
+const VIEW_MAX: (u32, u32) = (1920, 1080);
+
+impl Attachment {
+    /// The address to open this picture at full size in the viewer: the
+    /// same media proxy as the chat preview, asked for a size that fits a
+    /// screen instead of the chat column, and never larger than the original.
+    pub fn full(&self) -> Option<String> {
+        let p = self.preview.as_deref()?;
+        let Some(at) = p.find("format=webp&width=") else {
+            // Not a proxied picture (a sticker): it is already as big as it gets.
+            return Some(p.to_owned());
+        };
+        let proxy = &p[..at - 1];
+        let sep = &p[at - 1..at];
+        if self.width == 0 || self.height == 0 {
+            return Some(format!("{proxy}{sep}format=webp"));
+        }
+        let k = (VIEW_MAX.0 as f32 / self.width as f32).min(VIEW_MAX.1 as f32 / self.height as f32).min(1.0);
+        let (w, h) = ((self.width as f32 * k).round().max(1.0) as u32, (self.height as f32 * k).round().max(1.0) as u32);
+        Some(format!("{proxy}{sep}format=webp&width={w}&height={h}"))
+    }
+}
+
 fn is_image(name: &str, ct: Option<&str>) -> bool {
     if let Some(ct) = ct {
         return ct.starts_with("image/");
@@ -2344,6 +2368,24 @@ mod tests {
         assert!(c.visible && s.is_unread(c));
         assert_eq!(s.mentions(10), 2);
         assert_eq!(s.channels[&20].name, "Bob");
+    }
+
+    #[test]
+    fn full_size_pictures() {
+        let a = |w, h, preview: &str| Attachment {
+            filename: "p.png".into(),
+            url: "u".into(),
+            preview: Some(preview.into()),
+            width: w,
+            height: h,
+            size: 0,
+            voice: None,
+        };
+        let big = a(4000, 2000, &preview_url("https://m/p.png?ex=1", 4000, 2000));
+        assert_eq!(big.full().as_deref(), Some("https://m/p.png?ex=1&format=webp&width=1920&height=960"));
+        let small = a(300, 200, &preview_url("https://m/s.png", 300, 200));
+        assert_eq!(small.full().as_deref(), Some("https://m/s.png?format=webp&width=300&height=200"));
+        assert_eq!(a(160, 160, "https://cdn/stickers/1.png?size=160").full().as_deref(), Some("https://cdn/stickers/1.png?size=160"));
     }
 
     #[test]

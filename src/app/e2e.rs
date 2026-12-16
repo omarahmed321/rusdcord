@@ -526,6 +526,21 @@ fn whole_app_against_fake_discord() {
     assert!(h.messages(111).iter().any(|m| m.embeds.iter().any(|e| e.0.as_deref() == Some("Dancing"))));
     h.shot("sticker");
 
+    // A picture opens in the viewer at screen size, and Escape closes it.
+    let cat = h.messages(111).iter().flat_map(|m| m.attachments.clone()).find(|a| a.filename == "cat.png").unwrap();
+    h.send(Message::View(viewer::ViewMsg::Open {
+        preview: cat.preview.clone().unwrap(),
+        full: cat.full().unwrap(),
+        link: cat.url.clone(),
+        name: cat.filename.clone(),
+    }));
+    h.until("full picture fetched", |h| h.logged("img").iter().any(|e| e["query"]["width"] == "800" && e["query"]["height"] == "600"));
+    h.settle();
+    assert!(h.shows("Open in Browser") && h.shows("cat.png"));
+    h.shot("viewer");
+    h.send(Message::Ui(UiMsg::Escape));
+    assert!(h.app.viewer.is_none());
+
     // Server folders follow the user's settings: the folder starts closed,
     // opens to show its servers, and a settings change from another device
     // reorders the rail.

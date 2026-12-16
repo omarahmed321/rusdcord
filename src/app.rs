@@ -23,6 +23,7 @@ mod ptt;
 mod switcher;
 mod theme;
 mod ui;
+mod viewer;
 use background::{Running, WindowMsg};
 use chat::{Chat, ChatMsg};
 use home::{Home, HomeMsg};
@@ -284,6 +285,7 @@ pub struct App {
     menu: Option<menu::Menu>,
     /// The GIF picker, while open.
     gifs: Option<gifs::Gifs>,
+    viewer: Option<viewer::Viewer>,
     /// A jump to a message waiting for its page to load.
     jump: Option<jump::Jump>,
     /// The message just jumped to and when, so it can light up and fade.
@@ -375,6 +377,9 @@ pub enum Message {
     Switch(switcher::SwitchMsg),
     Menu(menu::MenuMsg),
     Gifs(gifs::GifMsg),
+    View(viewer::ViewMsg),
+    /// Swallows a press so it doesn't reach what lies under it.
+    Ignore,
     /// Go to a message: (channel, message).
     Jump(u64, u64),
 }
@@ -577,6 +582,7 @@ impl App {
             switcher: None,
             menu: None,
             gifs: None,
+            viewer: None,
             jump: None,
             flash: None,
             ringtone: None,
@@ -1077,6 +1083,8 @@ impl App {
             Message::Switch(m) => return self.update_switcher(m),
             Message::Menu(m) => return self.update_menu(m),
             Message::Gifs(m) => return self.update_gifs(m),
+            Message::View(m) => return self.update_viewer(m),
+            Message::Ignore => {}
             Message::EditLast => {
                 // Only from an empty box with nothing else open, so arrows
                 // still move through text, menus and the switcher.
@@ -2137,6 +2145,9 @@ impl App {
         if let Some(m) = self.menu_view(store) {
             layers = layers.push(m);
         }
+        if let Some(v) = self.viewer_view() {
+            layers = layers.push(v);
+        }
         if let Some(call) = self.incoming_call(store) {
             layers = layers.push(call);
         }
@@ -2809,8 +2820,13 @@ impl App {
                         }
                         _ => container(Space::new()).width(w).height(h).style(|_| bg(BG_INPUT)).into(),
                     };
-                    body =
-                        body.push(mouse_area(inner).on_press(Message::Open(a.url.clone())).interaction(iced::mouse::Interaction::Pointer));
+                    let open = Message::View(viewer::ViewMsg::Open {
+                        preview: url.clone(),
+                        full: a.full().unwrap_or_else(|| url.clone()),
+                        link: a.url.clone(),
+                        name: a.filename.clone(),
+                    });
+                    body = body.push(mouse_area(inner).on_press(open).interaction(iced::mouse::Interaction::Pointer));
                 }
                 None => {
                     body = body.push(

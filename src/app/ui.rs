@@ -614,7 +614,12 @@ impl App {
                 return Task::perform(net::fetch_quests(self.tok()), |r| Message::Ui(UiMsg::QuestsLoaded(r)));
             }
             UiMsg::Escape => {
-                if self.menu.take().is_some() || self.gifs.take().is_some() || self.switcher.take().is_some() || self.chat.escape() {
+                if self.viewer.take().is_some()
+                    || self.menu.take().is_some()
+                    || self.gifs.take().is_some()
+                    || self.switcher.take().is_some()
+                    || self.chat.escape()
+                {
                     return Task::none();
                 }
                 if self.ui.status_menu || self.ui.plus_menu {
