@@ -742,6 +742,11 @@ fn whole_app_against_fake_discord() {
     assert_eq!(h.store().read[&111].last_read, guess - 1);
     assert!(h.store().is_unread(&h.store().channels[&111]));
     assert!(h.shows("NEW"));
+    // Escape with nothing open marks the channel read again.
+    let acks = h.logged("rest").iter().filter(|e| e["path"].as_str().is_some_and(|p| p.ends_with("/ack"))).count();
+    h.send(Message::Ui(UiMsg::Escape));
+    assert!(!h.store().is_unread(&h.store().channels[&111]) && !h.shows("NEW"));
+    h.until("read sent", |h| h.logged("rest").iter().filter(|e| e["path"].as_str().is_some_and(|p| p.ends_with("/ack"))).count() > acks);
 
     // A name opens the person's card: their roles in this server and a
     // button that opens the DM with them.

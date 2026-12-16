@@ -635,6 +635,12 @@ impl App {
                     return self.update_ui(UiMsg::StopRecord(false));
                 } else if self.settings_open {
                     self.settings_open = false;
+                } else if let (Some(c), Some(store)) = (self.channel, &mut self.store) {
+                    // With nothing open, Escape marks the channel read, as in
+                    // Discord, also after Mark Unread.
+                    self.held_unread = None;
+                    self.home.unread_from = None;
+                    return super::menu::ack_all(self.token.clone().unwrap_or_default(), store.mark_read(&[c]));
                 }
             }
             UiMsg::RevealEmail => self.ui.reveal_email = !self.ui.reveal_email,
