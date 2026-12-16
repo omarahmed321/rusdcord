@@ -88,6 +88,12 @@ history["111"] += [
 ]
 for i in range(60):
     history["112"].append(msg("112", S, f"older english message number {i}"))
+# A thread started from one of those messages, with two replies in it.
+THREAD = {"id": "115", "type": 11, "name": "rust-help", "parent_id": "112", "guild_id": "100", "message_count": 2, "last_message_id": "0"}
+history["112"][-1]["thread"] = THREAD
+history["115"] = [msg("115", A, "how do I borrow this twice?"), msg("115", S, "use a RefCell, or clone it")]
+THREAD["last_message_id"] = history["115"][-1]["id"]
+GUILD["threads"] = [THREAD]
 history["200"] += [msg("200", A, "إزيك يا عمر؟")]
 # A poll in the group, open for a day, with a vote from someone else.
 history["201"] += [msg("201", S, "", poll={

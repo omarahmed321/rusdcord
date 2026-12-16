@@ -558,6 +558,28 @@ impl App {
                 None => face_placeholder(c.id, &c.name, 24.0),
             },
             Some(c) if c.kind == 3 => face_placeholder(c.id, &c.name, 24.0),
+            // In a thread, the parent channel comes first and takes you back.
+            Some(c) if c.is_thread() => match c.parent.and_then(|p| store.channels.get(&p)) {
+                Some(p) => row![
+                    text("#").size(22).color(FAINT),
+                    button(
+                        text(p.name.clone())
+                            .size(16)
+                            .font(BOLD)
+                            .color(MUTED)
+                            .shaping(text::Shaping::Advanced)
+                            .wrapping(text::Wrapping::None)
+                    )
+                    .padding(0)
+                    .style(|_, _| button::Style::default())
+                    .on_press(Message::SelectChannel(p.id)),
+                    text("›").size(18).color(FAINT),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+                None => text("#").size(22).color(FAINT).into(),
+            },
             _ => text("#").size(22).color(FAINT).into(),
         };
         let mut head =

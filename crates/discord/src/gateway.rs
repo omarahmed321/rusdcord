@@ -713,8 +713,10 @@ pub fn dispatch(t: &str, d: &str) -> Option<Event> {
             r.user = None;
             Event::Relationship(wrap(r))
         }
-        "CHANNEL_CREATE" | "CHANNEL_UPDATE" => Event::ChannelUpsert(wrap(serde_json::from_str::<ChannelRaw>(d).ok()?)),
-        "CHANNEL_DELETE" => Event::ChannelDelete(serde_json::from_str::<IdOnly>(d).ok()?.id),
+        "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => {
+            Event::ChannelUpsert(wrap(serde_json::from_str::<ChannelRaw>(d).ok()?))
+        }
+        "CHANNEL_DELETE" | "THREAD_DELETE" => Event::ChannelDelete(serde_json::from_str::<IdOnly>(d).ok()?.id),
         "GUILD_CREATE" => Event::GuildUpsert(wrap(serde_json::from_str::<GuildRaw>(d).ok()?)),
         "GUILD_MEMBERS_CHUNK" => {
             #[derive(Deserialize)]

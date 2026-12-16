@@ -241,6 +241,9 @@ pub struct ChannelRaw {
     pub recipient_ids: Vec<u64>,
     #[serde(default)]
     pub topic: Option<String>,
+    /// For threads: how many messages it has.
+    #[serde(default)]
+    pub message_count: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -305,6 +308,9 @@ pub struct GuildRaw {
     /// Who is in which voice channel right now.
     #[serde(default, deserialize_with = "null_default")]
     pub voice_states: Vec<VoiceStateRaw>,
+    /// Active threads we can see, sent beside the channels.
+    #[serde(default, deserialize_with = "null_default")]
+    pub threads: Vec<ChannelRaw>,
 }
 
 /// Someone joining, leaving or changing state in a voice channel or DM call.
@@ -746,6 +752,9 @@ pub struct MessageRaw {
     pub reactions: Vec<ReactionRaw>,
     #[serde(default)]
     pub poll: Option<PollRaw>,
+    /// The thread started from this message, if any.
+    #[serde(default)]
+    pub thread: Option<Box<ChannelRaw>>,
 }
 
 #[derive(Deserialize, Default, Clone)]
@@ -1026,6 +1035,8 @@ pub struct Message {
     pub pinned: bool,
     /// Boxed: few messages have one, and it keeps the rest small.
     pub poll: Option<Box<Poll>>,
+    /// The thread started from this message: its id, name and message count.
+    pub thread: Option<Box<(u64, String, u32)>>,
 }
 
 /// The local day something was created, read from its snowflake id (the top
@@ -1122,6 +1133,7 @@ impl Message {
             reactions: m.reactions.into_iter().map(|r| Reaction { emoji: Emoji::from_raw(r.emoji), count: r.count, me: r.me }).collect(),
             pinned: m.pinned,
             poll: m.poll.map(|p| Box::new(Poll::from_raw(p))),
+            thread: m.thread.map(|t| Box::new((t.id, t.name, t.message_count.unwrap_or(0)))),
         }
     }
 }
@@ -1150,7 +1162,31 @@ pub struct Channel {
 
 impl Channel {
     pub fn is_text(&self) -> bool {
-        matches!(self.kind, 0 | 5 | 1 | 3)
+        matches!(self.kind, 0 | 5 | 1 | 3) || self.is_thread()
+    }
+
+    /// A thread in a server, seen as `visible` (its parent's visibility).
+    pub fn thread(t: &ChannelRaw, guild: u64, visible: bool, muted: bool) -> Channel {
+        Channel {
+            id: t.id,
+            kind: t.kind,
+            name: t.name.clone(),
+            position: 0,
+            parent: t.parent_id,
+            guild: Some(guild),
+            last_message_id: t.last_message_id.unwrap_or(0),
+            visible,
+            muted,
+            dm_user: None,
+            recipients: Vec::new(),
+            topic: None,
+        }
+    }
+
+    /// Announcement, public and private threads, which hang under a text
+    /// channel instead of a category.
+    pub fn is_thread(&self) -> bool {
+        matches!(self.kind, 10..=12)
     }
 }
 
@@ -1427,6 +1463,12 @@ impl Store {
                 },
             );
         }
+        // Threads see what their parent channel sees.
+        for t in g.threads {
+            let visible = t.parent_id.and_then(|p| self.channels.get(&p)).is_some_and(|p| p.visible);
+            ids.push(t.id);
+            self.channels.insert(t.id, Channel::thread(&t, g.id, visible, self.muted_channels.contains(&t.id)));
+        }
         let guild =
             Guild { id: g.id, name, icon, owner_id: owner, roles, role_names, role_colors, member_colors, my_roles, channels: ids, muted };
         match self.guilds.iter_mut().find(|x| x.id == g.id) {
@@ -1449,13 +1491,42 @@ impl Store {
         cats.sort_by_key(|c| (c.position, c.id));
         let mut out: Vec<u64> = top.iter().map(|c| c.id).collect();
         for cat in cats {
-            let mut kids: Vec<&Channel> =
-                g.channels.iter().filter_map(|id| chans.get(id)).filter(|c| c.parent == Some(cat.id) && c.kind != 4).collect();
+            let mut kids: Vec<&Channel> = g
+                .channels
+                .iter()
+                .filter_map(|id| chans.get(id))
+                .filter(|c| c.parent == Some(cat.id) && c.kind != 4 && !c.is_thread())
+                .collect();
             kids.sort_by_key(|c| key(c));
             out.push(cat.id);
             out.extend(kids.iter().map(|c| c.id));
         }
+        // Each channel's threads come right under it, newest first.
+        let mut threads: Vec<&Channel> = g.channels.iter().filter_map(|id| chans.get(id)).filter(|c| c.is_thread()).collect();
+        threads.sort_by_key(|c| std::cmp::Reverse(c.id));
+        for t in threads {
+            if let Some(at) = out.iter().position(|id| Some(*id) == t.parent) {
+                out.insert(at + 1, t.id);
+            }
+        }
         g.channels = out;
+    }
+
+    /// Makes sure a thread we're about to open is known, as when it's only
+    /// been seen on the message that started it.
+    pub fn ensure_thread(&mut self, id: u64, parent: u64, name: &str) {
+        if self.channels.contains_key(&id) {
+            return;
+        }
+        let Some((guild, visible)) = self.channels.get(&parent).and_then(|p| Some((p.guild?, p.visible))) else {
+            return;
+        };
+        let raw = ChannelRaw { id, kind: 11, name: name.to_owned(), parent_id: Some(parent), ..Default::default() };
+        self.channels.insert(id, Channel::thread(&raw, guild, visible, self.muted_channels.contains(&id)));
+        if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild) {
+            g.channels.push(id);
+        }
+        self.sort_guild(guild);
     }
 
     pub fn add_dm(&mut self, c: ChannelRaw) {
@@ -1521,7 +1592,11 @@ impl Store {
                 let Some(g) = self.guilds.iter_mut().find(|g| g.id == gid) else {
                     return;
                 };
-                let visible = c.kind == 4 || compute_view(g.owner_id, self.me, gid, &g.roles, &g.my_roles, &c.permission_overwrites);
+                let visible = if matches!(c.kind, 10..=12) {
+                    c.parent_id.and_then(|p| self.channels.get(&p)).is_some_and(|p| p.visible)
+                } else {
+                    c.kind == 4 || compute_view(g.owner_id, self.me, gid, &g.roles, &g.my_roles, &c.permission_overwrites)
+                };
                 if !g.channels.contains(&c.id) {
                     g.channels.push(c.id);
                 }

@@ -348,6 +348,8 @@ pub enum Message {
     Logout,
     Done,
     JoinVoice(u64),
+    /// Open a thread seen under a message: (thread, parent channel, name).
+    OpenThread(u64, u64, String),
     /// Start a call in a DM: join it, then ring the others.
     StartCall(u64),
     LeaveVoice,
@@ -1068,6 +1070,12 @@ impl App {
             Message::Switch(m) => return self.update_switcher(m),
             Message::Menu(m) => return self.update_menu(m),
             Message::Gifs(m) => return self.update_gifs(m),
+            Message::OpenThread(thread, parent, name) => {
+                if let Some(store) = &mut self.store {
+                    store.ensure_thread(thread, parent, &name);
+                }
+                return self.update(Message::SelectChannel(thread));
+            }
             Message::Jump(channel, message) => {
                 // The inbox and pins are lists to leave; search stays open
                 // so the next result is a click away, as in Discord.
@@ -1823,6 +1831,7 @@ impl App {
             reactions: Vec::new(),
             pinned: false,
             poll: None,
+            thread: None,
         });
     }
 
@@ -2340,7 +2349,12 @@ impl App {
             };
             let label = text(c.name.clone()).size(15).color(color).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None);
             let label = if unread { label.font(BOLD) } else { label };
+            // A thread hangs under its channel, joined to it by a branch.
+            let (icon, label) = if c.is_thread() { (text("└").size(15).color(FAINT).into(), label.size(14)) } else { (icon, label) };
             let mut r = row![icon, label].align_y(Alignment::Center).spacing(6);
+            if c.is_thread() {
+                r = row![Space::new().width(10), r].align_y(Alignment::Center);
+            }
             if mentions > 0 {
                 r = r.push(Space::new().width(Length::Fill)).push(badge(mentions));
             }
@@ -2688,6 +2702,11 @@ impl App {
                 format!("This is the beginning of your direct message history with {}.", c.name),
             ),
             3 => (face_placeholder(c.id, &c.name, 80.0), c.name.clone(), format!("Welcome to the beginning of the {} group.", c.name)),
+            10..=12 => (
+                container(text("#").size(44).color(Color::WHITE)).center(68).style(|_| rounded(BG_INPUT, 34.0)).into(),
+                c.name.clone(),
+                "This is the start of the thread.".to_owned(),
+            ),
             _ => (
                 container(text("#").size(44).color(Color::WHITE)).center(68).style(|_| rounded(BG_INPUT, 34.0)).into(),
                 format!("Welcome to #{}!", c.name),
@@ -2805,6 +2824,9 @@ impl App {
         }
         if let Some(p) = self.poll_view(m) {
             body = body.push(p);
+        }
+        if let Some(t) = thread_chip(m) {
+            body = body.push(t);
         }
         if let Some(r) = self.reactions(m) {
             body = body.push(r);
@@ -3254,6 +3276,33 @@ fn system_text(kind: u8) -> String {
         _ => "",
     }
     .into()
+}
+
+/// The box under a message that started a thread: its name and how many
+/// replies it has, opening the thread when pressed, as in Discord.
+fn thread_chip(m: &Msg) -> Option<Element<'_, Message>> {
+    let (id, name, count) = m.thread.as_deref()?;
+    let replies = match count {
+        1 => "1 Message ›".to_owned(),
+        n => format!("{n} Messages ›"),
+    };
+    let body = column![
+        text(name.clone()).size(14).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced),
+        text(replies).size(13).color(LINK),
+    ]
+    .spacing(2);
+    Some(
+        button(body)
+            .padding([8, 12])
+            .width(Length::Shrink)
+            .style(|_, s| button::Style {
+                background: Some(Background::Color(if hot(s) { BG_INPUT } else { BG_SIDE })),
+                border: Border { radius: 8.0.into(), ..Border::default() },
+                ..Default::default()
+            })
+            .on_press(Message::OpenThread(*id, m.channel_id, name.clone()))
+            .into(),
+    )
 }
 
 #[cfg(test)]

@@ -483,6 +483,23 @@ fn whole_app_against_fake_discord() {
     h.until("acked", |h| h.logged("rest").iter().any(|e| e["path"].as_str().is_some_and(|p| p.starts_with("/api/v9/channels/111/"))));
     assert!(!h.store().is_unread(&h.store().channels[&111]));
 
+    // Threads: the one from READY hangs under its channel, and the box under
+    // the message that started it opens it; what we write goes to the thread.
+    const THREAD: u64 = 115;
+    assert!(h.store().channels.get(&THREAD).is_some_and(|t| t.is_thread() && t.parent == Some(CHAT)));
+    h.send(Message::SelectChannel(CHAT));
+    h.until("back in #general-english", |h| h.app.channel == Some(CHAT));
+    h.click("2 Messages ›");
+    h.until("thread history", |h| h.messages(THREAD).iter().any(|m| m.content == "use a RefCell, or clone it"));
+    assert_eq!(h.app.channel, Some(THREAD));
+    h.shot("thread");
+    assert!(h.shows("This is the start of the thread.") && h.shows("rust-help"));
+    h.say("thanks!");
+    h.until("reply in the thread", |h| {
+        h.logged("rest").iter().any(|e| e["path"] == "/api/v9/channels/115/messages" && e["body"]["content"] == "thanks!")
+    });
+    h.send(Message::SelectChannel(CHAT));
+
     // A custom status from the status menu: it shows under our name, goes
     // out with our presence and is saved in Discord's settings.
     h.send(Message::Ui(UiMsg::StatusMenu));
