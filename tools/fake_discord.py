@@ -472,6 +472,17 @@ async def ack(request):
     await dispatch_all("MESSAGE_ACK", {"channel_id": request.match_info["ch"], "message_id": request.match_info["mid"], "mention_count": 0, "version": 1})
     return web.json_response({"token": None})
 
+def gif_item(name):
+    return {"id": name, "title": name, "url": f"https://tenor.com/view/{name}", "src": f"{BASE}/img/{name}.mp4",
+            "gif_src": f"{BASE}/img/{name}.gif", "preview": f"{BASE}/img/gif-{name}.png", "width": 220, "height": 160}
+
+async def gifs(request):
+    auth(request)
+    q = request.query.get("q")
+    log("rest_gifs", q=q)
+    names = [f"cat-{i}" for i in range(4)] if q and "cat" in q else ([] if q else [f"trend-{i}" for i in range(5)])
+    return web.json_response([gif_item(n) for n in names])
+
 async def ack_bulk(request):
     auth(request)
     body = await request.json()
@@ -724,6 +735,8 @@ app.router.add_post("/api/v9/users/@me/channels", open_dm)
 app.router.add_post("/api/v9/users/@me/relationships", relationship)
 app.router.add_post("/api/v9/auth/login", login)
 app.router.add_post("/api/v9/read-states/ack-bulk", ack_bulk)
+app.router.add_get("/api/v9/gifs/trending-gifs", gifs)
+app.router.add_get("/api/v9/gifs/search", gifs)
 app.router.add_patch("/api/v9/users/@me/guilds/{g}/settings", guild_settings)
 app.router.add_delete("/api/v9/channels/{ch}", close_channel)
 app.router.add_post("/api/v9/auth/mfa/totp", mfa)

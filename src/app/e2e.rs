@@ -540,6 +540,25 @@ fn whole_app_against_fake_discord() {
     assert!(crate::voice::gate::open(0.5) && h.shows("INPUT SENSITIVITY"));
     h.send(Message::ToggleSettings);
 
+    // The GIF picker: trending on open, a search after a short pause, and
+    // a click sends the GIF's link without touching what's typed.
+    h.send(Message::Composer("half a thought".into()));
+    h.click("GIF");
+    h.until("trending GIFs", |h| {
+        h.logged("img").iter().filter(|e| e["path"].as_str().is_some_and(|p| p.contains("gif-trend"))).count() == 5
+    });
+    assert!(h.shows("Trending GIFs"));
+    h.send(Message::Gifs(gifs::GifMsg::Query("cats".into())));
+    h.until("searched", |h| h.logged("rest_gifs").iter().any(|e| e["q"] == "cats"));
+    h.until("results", |h| h.logged("img").iter().filter(|e| e["path"].as_str().is_some_and(|p| p.contains("gif-cat"))).count() == 4);
+    assert!(h.shows("Results"));
+    h.until("stills shown", |h| h.app.gifs.as_ref().is_some_and(|g| g.loaded() == 4));
+    h.shot("gifs");
+    h.send(Message::Gifs(gifs::GifMsg::Pick(1)));
+    h.until("GIF sent", |h| h.messages(CHAT).iter().any(|m| m.content == "https://tenor.com/view/cat-1"));
+    assert!(h.app.gifs.is_none() && h.app.composer == "half a thought");
+    h.send(Message::Composer(String::new()));
+
     // The gateway drops; the app resumes and keeps getting messages.
     h.control("/control/close?code=4000", "");
     h.control("/control/post", r#"{"channel_id":"112","content":"after the drop","author":"4"}"#);

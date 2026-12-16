@@ -260,6 +260,35 @@ pub async fn save_custom_status(token: String, line: Option<String>) -> Result<(
     call(api(reqwest::Method::PATCH, "/users/@me/settings", &token).json(&json!({ "custom_status": custom }))).await.map(|_| ())
 }
 
+/// A GIF from Discord's picker (Tenor). `url` is what gets sent, and
+/// Discord turns it into the playing GIF; `preview` is a still for the grid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gif {
+    pub url: String,
+    pub preview: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Trending GIFs, or the ones matching `query`, as Discord's picker shows.
+pub async fn gifs(token: String, query: Option<String>) -> Result<Vec<Gif>, String> {
+    let path = match &query {
+        Some(q) => format!("/gifs/search?q={}&media_format=mp4&provider=tenor&locale=en-US&limit=30", percent_encode(q)),
+        None => "/gifs/trending-gifs?media_format=mp4&provider=tenor&locale=en-US&limit=30".to_owned(),
+    };
+    let body = call(api(reqwest::Method::GET, &path, &token)).await?;
+    let list: Vec<serde_json::Value> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let dim = |v: &serde_json::Value| v.as_u64().map_or(0, |n| n.min(4096) as u32);
+    Ok(list
+        .iter()
+        .filter_map(|g| {
+            let url = g["url"].as_str()?.to_owned();
+            let preview = g["preview"].as_str().or_else(|| g["gif_src"].as_str())?.to_owned();
+            Some(Gif { url, preview, width: dim(&g["width"]), height: dim(&g["height"]) })
+        })
+        .collect())
+}
+
 /// Downloads a file, for playing a voice message.
 pub async fn fetch_bytes(url: String) -> Result<Vec<u8>, String> {
     call(client().get(&url)).await.map(|b| b.to_vec())

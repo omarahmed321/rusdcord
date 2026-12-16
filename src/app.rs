@@ -15,6 +15,7 @@ mod background;
 mod chat;
 #[cfg(all(test, target_os = "linux"))]
 mod e2e;
+mod gifs;
 mod home;
 mod jump;
 mod menu;
@@ -281,6 +282,8 @@ pub struct App {
     switcher: Option<String>,
     /// The right-click menu that's open, if any.
     menu: Option<menu::Menu>,
+    /// The GIF picker, while open.
+    gifs: Option<gifs::Gifs>,
     /// A jump to a message waiting for its page to load.
     jump: Option<jump::Jump>,
     /// The message just jumped to and when, so it can light up and fade.
@@ -367,6 +370,7 @@ pub enum Message {
     Home(HomeMsg),
     Switch(switcher::SwitchMsg),
     Menu(menu::MenuMsg),
+    Gifs(gifs::GifMsg),
     /// Go to a message: (channel, message).
     Jump(u64, u64),
 }
@@ -563,6 +567,7 @@ impl App {
             home: Home::default(),
             switcher: None,
             menu: None,
+            gifs: None,
             jump: None,
             flash: None,
             ringtone: None,
@@ -1062,6 +1067,7 @@ impl App {
             Message::Home(m) => return self.update_home(m),
             Message::Switch(m) => return self.update_switcher(m),
             Message::Menu(m) => return self.update_menu(m),
+            Message::Gifs(m) => return self.update_gifs(m),
             Message::Jump(channel, message) => {
                 // The inbox and pins are lists to leave; search stays open
                 // so the next result is a click away, as in Discord.
@@ -2571,7 +2577,20 @@ impl App {
         {
             use crate::icons::{Icon, Tint};
             let emoji_on = self.home.emoji_open;
+            // Discord's GIF button is the word in a small rounded box.
+            let gifs_on = self.gifs.is_some();
+            let gif_button =
+                button(container(text("GIF").size(11).font(BOLD).color(if gifs_on { Color::WHITE } else { MUTED })).padding([1, 4]).style(
+                    move |_| container::Style {
+                        border: Border { radius: 3.0.into(), width: 1.5, color: if gifs_on { Color::WHITE } else { MUTED } },
+                        ..Default::default()
+                    },
+                ))
+                .padding([8, 6])
+                .style(|_, _| button::Style::default())
+                .on_press(Message::Gifs(gifs::GifMsg::Toggle));
             composer = composer
+                .push(ui::with_tip(gif_button, "GIFs"))
                 .push(ui::with_tip(
                     icon_button(Icon::Smile, if emoji_on { Tint::Light } else { Tint::Muted }, false, Message::Home(HomeMsg::ToggleEmoji)),
                     "Emoji",
@@ -2632,7 +2651,7 @@ impl App {
         if let Some(r) = self.reply_bar() {
             bottom = bottom.push(r);
         }
-        if let Some(picker) = self.emoji_picker() {
+        if let Some(picker) = self.emoji_picker().or_else(|| self.gif_picker()) {
             bottom = bottom.push(container(picker).align_right(Length::Fill));
         }
         bottom = bottom.push(column![composer, self.under_composer(cid)]);

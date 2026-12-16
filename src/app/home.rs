@@ -206,7 +206,10 @@ impl App {
                 }
                 self.home.add_result = Some(r.map(|()| name));
             }
-            HomeMsg::ToggleEmoji => self.home.emoji_open = !self.home.emoji_open,
+            HomeMsg::ToggleEmoji => {
+                self.home.emoji_open = !self.home.emoji_open;
+                self.gifs = None;
+            }
             HomeMsg::Emoji(e) => {
                 self.composer.push_str(e);
                 self.home.emoji_open = false;
