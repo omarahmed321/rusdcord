@@ -829,8 +829,8 @@ impl Poll {
         self.answers.iter().any(|a| a.me)
     }
 
-    /// Counts one vote coming or going. Our own votes are applied as soon as
-    /// we click, so the gateway's echo of them changes nothing.
+    /// Counts one vote coming or going; for our own (`mine`), only if it
+    /// changes what we've picked.
     pub fn vote(&mut self, answer: u32, mine: bool, add: bool) {
         let Some(a) = self.answers.iter_mut().find(|a| a.id == answer) else { return };
         if mine {
@@ -1876,10 +1876,15 @@ impl Store {
         }
     }
 
+    /// Someone else's vote from the gateway. Our own are skipped: they were
+    /// counted when we clicked, and their echoes can arrive after we've
+    /// already changed our mind (vote 1, then 2, then the echo of 1).
     pub fn poll_vote(&mut self, channel: u64, message: u64, answer: u32, user: u64, add: bool) {
-        let mine = user == self.me;
+        if user == self.me {
+            return;
+        }
         if let Some(p) = self.find_message(channel, message).and_then(|m| m.poll.as_mut()) {
-            p.vote(answer, mine, add);
+            p.vote(answer, false, add);
         }
     }
 

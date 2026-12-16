@@ -483,7 +483,7 @@ impl App {
         ]
         .spacing(8);
         for a in &p.answers {
-            let share = if total == 0 { 0 } else { (a.votes * 100 + total / 2) / total };
+            let share = (a.votes * 100 + total / 2).checked_div(total).unwrap_or(0);
             let mut label = row![].spacing(8).align_y(Alignment::Center);
             if let Some(e) = &a.emoji {
                 label = label.push(self.emoji_image(&e.name, e.id, 18.0));
