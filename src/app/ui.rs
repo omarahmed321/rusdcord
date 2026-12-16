@@ -620,6 +620,7 @@ impl App {
                 if self.viewer.take().is_some()
                     || std::mem::take(&mut self.ui.shortcuts)
                     || self.menu.take().is_some()
+                    || self.popout.take().is_some()
                     || self.gifs.take().is_some()
                     || self.forwarding.take().is_some() | self.switcher.take().is_some()
                     || self.chat.escape()

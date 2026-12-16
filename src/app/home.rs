@@ -113,6 +113,7 @@ impl App {
             HomeMsg::DmFilter(s) => self.home.dm_filter = s,
             HomeMsg::FriendsTab(t) => self.home.friends_tab = t,
             HomeMsg::Message(user) => {
+                self.popout = None;
                 let existing = self.store.as_ref().and_then(|s| {
                     s.dms.iter().copied().find(|id| s.channels.get(id).is_some_and(|c| c.kind == 1 && c.dm_user == Some(user)))
                 });
@@ -745,15 +746,31 @@ impl App {
         let r = row![self.face_with_status(store, user, 32.0, BG_SIDE), lines.width(Length::Fill)].spacing(10).align_y(Alignment::Center);
         let content = self.with_plate(store, Some(user), container(r).padding([4, 8]).into());
         let b = button(content).width(Length::Fill).padding(0).style(|_, s| item_style(false, s));
-        let b = if user == store.me { b } else { b.on_press(Message::Home(HomeMsg::Message(user))) };
+        // As in Discord, a click shows their card; messaging is a button on it.
+        let b = b.on_press(Message::Popout(Some((user, guild))));
         self.hover_zone(user, b)
     }
 
     /// The person in a one-to-one DM: banner colour, big picture, names,
     /// what they're doing and whether you're friends.
     fn profile_panel<'a>(&'a self, store: &'a Store, user: u64) -> Element<'a, Message> {
+        let body = column![self.profile_top(store, user), container(self.profile_info(store, user)).padding([8, 16])];
+        scrollable(body).height(Length::Fill).direction(thin_scroll()).into()
+    }
+
+    /// The top of a profile, shared by the DM side panel and the popout:
+    /// a banner in the person's colour with their picture over its edge.
+    pub(super) fn profile_top<'a>(&'a self, store: &'a Store, user: u64) -> Element<'a, Message> {
         let banner = container(Space::new()).width(Length::Fill).height(96).style(move |_| bg(ui::face_tint(user)));
         let face = container(self.face_with_status(store, user, 80.0, BG_SIDE)).padding(4).style(|_| rounded(BG_SIDE, 52.0));
+        Stack::new()
+            .push(column![banner, Space::new().height(48)])
+            .push(container(face).padding(Padding { top: 50.0, right: 0.0, bottom: 0.0, left: 14.0 }))
+            .into()
+    }
+
+    /// Name, what they're doing, and whether you're friends.
+    pub(super) fn profile_info<'a>(&'a self, store: &'a Store, user: u64) -> iced::widget::Column<'a, Message> {
         let mut info =
             column![text(store.name(user).to_string()).size(20).font(BOLD).color(Color::WHITE).shaping(text::Shaping::Advanced)].spacing(8);
         if let Some(a) = store.presence.get(&user).and_then(|p| p.activity.clone()) {
@@ -764,6 +781,9 @@ impl App {
                     .style(|_| rounded(BG_INPUT, 8.0)),
             );
         }
+        if user == store.me {
+            return info;
+        }
         let since = match store.relations.get(&user) {
             Some(Relation::Friend) => "Friends",
             Some(Relation::Incoming) => "Sent you a friend request",
@@ -771,14 +791,7 @@ impl App {
             Some(Relation::Blocked) => "Blocked",
             None => "Not friends",
         };
-        info = info.push(container(text(since).size(13).color(MUTED)).padding(10).width(Length::Fill).style(|_| rounded(BG_INPUT, 8.0)));
-        let top = Stack::new().push(column![banner, Space::new().height(48)]).push(container(face).padding(Padding {
-            top: 50.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: 14.0,
-        }));
-        scrollable(column![top, container(info).padding([8, 16])]).height(Length::Fill).direction(thin_scroll()).into()
+        info.push(container(text(since).size(13).color(MUTED)).padding(10).width(Length::Fill).style(|_| rounded(BG_INPUT, 8.0)))
     }
 
     /// The search scope for what's open: the whole server, or this DM.

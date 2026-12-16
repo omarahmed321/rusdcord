@@ -22,6 +22,7 @@ mod home;
 mod jump;
 mod keys;
 mod menu;
+mod popout;
 mod ptt;
 mod switcher;
 mod theme;
@@ -308,6 +309,8 @@ pub struct App {
     /// The open channel was just marked unread by hand: don't mark it read
     /// again until it's left.
     held_unread: Option<u64>,
+    /// The profile card opened from a name or picture.
+    popout: Option<popout::Popout>,
     /// The ringtone's stop flag and when it started, while a call rings.
     ringtone: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::time::Instant)>,
     /// The window and the tray icon.
@@ -339,6 +342,8 @@ pub enum Message {
     LoadOlder,
     /// Back down to the newest messages.
     JumpToPresent,
+    /// Opens a person's card, (user, the server it's opened in), or closes it.
+    Popout(Option<(u64, Option<u64>)>),
     Scrolled(scrollable::Viewport),
     Composer(String),
     Send,
@@ -652,6 +657,7 @@ impl App {
             jump: None,
             flash: None,
             held_unread: None,
+            popout: None,
             ringtone: None,
             bg: Running::load(),
         };
@@ -979,6 +985,9 @@ impl App {
                     return self.load_images();
                 }
                 return Task::none();
+            }
+            Message::Popout(p) => {
+                self.popout = p.map(|(user, guild)| popout::Popout::new(user, guild));
             }
             Message::JumpToPresent => {
                 self.reading_old = false;
@@ -2287,6 +2296,9 @@ impl App {
         if let Some(m) = self.menu_view(store) {
             layers = layers.push(m);
         }
+        if let Some(p) = self.popout_view(store) {
+            layers = layers.push(p);
+        }
         if let Some(v) = self.viewer_view() {
             layers = layers.push(v);
         }
@@ -2963,9 +2975,10 @@ impl App {
                 body = body.push(mouse_area(quote).on_press(to).interaction(iced::mouse::Interaction::Pointer));
             }
             let name_color = store.name_color(guild, m.author_id).map(rgb).unwrap_or(Color::WHITE);
-            let mut head = row![text(m.author.to_string()).font(BOLD).color(name_color).shaping(text::Shaping::Advanced)]
-                .spacing(8)
-                .align_y(Alignment::Center);
+            let card = Message::Popout(Some((m.author_id, guild)));
+            let name = text(m.author.to_string()).font(BOLD).color(name_color).shaping(text::Shaping::Advanced);
+            let mut head =
+                row![mouse_area(name).on_press(card).interaction(iced::mouse::Interaction::Pointer)].spacing(8).align_y(Alignment::Center);
             if let Some(look) = store.looks.get(&m.author_id)
                 && let Some(tag) = &look.tag
             {
@@ -3072,7 +3085,8 @@ impl App {
         let left: Element<'_, Message> = if grouped {
             Space::new().width(48).into()
         } else {
-            self.dressed_face(store, m.author_id, m.avatar.as_deref(), &m.author, 40.0)
+            let face = self.dressed_face(store, m.author_id, m.avatar.as_deref(), &m.author, 40.0);
+            mouse_area(face).on_press(Message::Popout(Some((m.author_id, guild)))).interaction(iced::mouse::Interaction::Pointer).into()
         };
         let flash = self.flash_of(m.id);
         let mut row =

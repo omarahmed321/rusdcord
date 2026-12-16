@@ -686,6 +686,18 @@ fn whole_app_against_fake_discord() {
     assert!(h.store().is_unread(&h.store().channels[&111]));
     assert!(h.shows("NEW"));
 
+    // A name opens the person's card: their roles in this server and a
+    // button that opens the DM with them.
+    let ahmed = h.store().channels[&DM].dm_user.unwrap();
+    h.send(Message::Popout(Some((ahmed, Some(SERVER)))));
+    // (The simulator's selectors want a 'static str; one small leak in a test.)
+    let message_them: &'static str = Box::leak(format!("Message @{}", h.store().name(ahmed)).into_boxed_str());
+    assert!(h.shows(message_them) && h.shows("Roles") && h.shows("Mods"));
+    h.shot("profile-card");
+    h.send(Message::Home(HomeMsg::Message(ahmed)));
+    h.until("DM opened from the card", |h| h.app.channel == Some(DM) && h.app.popout.is_none());
+    h.send(Message::SelectChannel(111));
+
     // A discord.com link to a message we can see opens it here and lights
     // it up, rather than going to the browser; so does a reply's quote.
     let answered = h.messages(CHAT).iter().find_map(|m| m.reply.as_ref().map(|r| r.id)).expect("a reply in the chat");

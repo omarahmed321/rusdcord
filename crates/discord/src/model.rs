@@ -1498,6 +1498,8 @@ pub struct Guild {
     pub role_colors: HashMap<u64, (i32, u32)>,
     /// Name colour of each member we know; 0 means no coloured role.
     pub member_colors: HashMap<u64, u32>,
+    /// The roles of each member we know, for their profile card.
+    pub member_roles: HashMap<u64, Box<[u64]>>,
     pub my_roles: Vec<u64>,
     /// Sorted for display: categories followed by their children.
     pub channels: Vec<u64>,
@@ -1650,6 +1652,30 @@ impl Quest {
     }
 }
 
+impl Guild {
+    /// Remembers a member's roles, and the name colour they give.
+    pub fn learn_member(&mut self, user: u64, roles: &[u64]) {
+        self.member_colors.insert(user, name_color(&self.role_colors, roles));
+        self.member_roles.insert(user, roles.into());
+    }
+
+    /// A member's roles with their names and colours, highest first, for
+    /// their profile card. @everyone is left out, as in Discord.
+    pub fn roles_of(&self, user: u64) -> Vec<(Arc<str>, u32)> {
+        let Some(ids) = self.member_roles.get(&user) else { return Vec::new() };
+        let mut out: Vec<(i32, Arc<str>, u32)> = ids
+            .iter()
+            .filter(|r| **r != self.id)
+            .filter_map(|r| {
+                let (pos, color) = self.role_colors.get(r).copied().unwrap_or((0, 0));
+                Some((pos, self.role_names.get(r)?.clone(), color))
+            })
+            .collect();
+        out.sort_by_key(|(pos, ..)| std::cmp::Reverse(*pos));
+        out.into_iter().map(|(_, name, color)| (name, color)).collect()
+    }
+}
+
 /// The colour of a member's highest coloured role, or 0.
 pub fn name_color(role_colors: &HashMap<u64, (i32, u32)>, roles: &[u64]) -> u32 {
     roles.iter().filter_map(|r| role_colors.get(r)).max_by_key(|(pos, _)| *pos).map(|(_, c)| *c).unwrap_or(0)
@@ -1764,11 +1790,16 @@ impl Store {
         let role_names = g.roles.iter().map(|r| (r.id, Arc::from(r.name.as_str()))).collect();
         let role_colors: HashMap<u64, (i32, u32)> =
             g.roles.iter().filter(|r| r.shown_color() != 0).map(|r| (r.id, (r.position, r.shown_color()))).collect();
-        let mut member_colors =
-            self.guilds.iter_mut().find(|x| x.id == g.id).map(|x| std::mem::take(&mut x.member_colors)).unwrap_or_default();
+        let (mut member_colors, mut member_roles) = self
+            .guilds
+            .iter_mut()
+            .find(|x| x.id == g.id)
+            .map(|x| (std::mem::take(&mut x.member_colors), std::mem::take(&mut x.member_roles)))
+            .unwrap_or_default();
         for m in &g.members {
             if let Some(uid) = m.user_id.or(m.user.as_ref().map(|u| u.id)) {
                 member_colors.insert(uid, name_color(&role_colors, &m.roles));
+                member_roles.insert(uid, m.roles.clone().into());
             }
             if let Some(u) = &m.user {
                 self.learn_user(u);
@@ -1819,6 +1850,7 @@ impl Store {
             role_names,
             role_colors,
             member_colors,
+            member_roles,
             my_roles,
             channels: ids,
             muted,
@@ -2236,8 +2268,7 @@ impl Store {
             && let Some(gid) = self.channels.get(&m.channel_id).and_then(|c| c.guild)
             && let Some(g) = self.guilds.iter_mut().find(|g| g.id == gid)
         {
-            let color = name_color(&g.role_colors, &roles);
-            g.member_colors.insert(m.author_id, color);
+            g.learn_member(m.author_id, &roles);
         }
     }
 
@@ -2318,7 +2349,7 @@ impl Store {
         let u = m.user?;
         self.learn_user(&u);
         if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild) {
-            g.member_colors.insert(u.id, name_color(&g.role_colors, &m.roles));
+            g.learn_member(u.id, &m.roles);
         }
         if let Some(p) = m.presence {
             self.presence.insert(u.id, p.into_presence());
@@ -2357,8 +2388,7 @@ impl Store {
             let Some(u) = m.user else { continue };
             self.learn_user(&u);
             if let Some(g) = self.guilds.iter_mut().find(|g| g.id == guild) {
-                let c = name_color(&g.role_colors, &m.roles);
-                g.member_colors.insert(u.id, c);
+                g.learn_member(u.id, &m.roles);
             }
         }
     }

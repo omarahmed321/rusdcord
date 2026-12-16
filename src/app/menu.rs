@@ -41,6 +41,11 @@ fn load(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
 }
 
+/// Where the pointer was last seen, for anything that opens beside it.
+pub(super) fn cursor() -> Point {
+    Point::new(load(&CURSOR_X), load(&CURSOR_Y))
+}
+
 /// What was right-clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -91,7 +96,7 @@ impl App {
         let token = self.token.clone().unwrap_or_default();
         match m {
             MenuMsg::Open(target) => {
-                self.menu = Some(Menu { at: Point::new(load(&CURSOR_X), load(&CURSOR_Y)), target });
+                self.menu = Some(Menu { at: cursor(), target });
                 return Task::none();
             }
             MenuMsg::Failed(target, was, why) => {
@@ -236,7 +241,7 @@ impl App {
 
 /// Moves a menu of `size` opened at `at` left or up just enough that it
 /// fits the window, as Discord's menus flip near the edges.
-fn keep_inside(at: Point, size: iced::Size) -> Point {
+pub(super) fn keep_inside(at: Point, size: iced::Size) -> Point {
     let (w, h) = (load(&WINDOW_W), load(&WINDOW_H));
     let x = if w > 0.0 && at.x + size.width > w { (at.x - size.width).max(0.0) } else { at.x };
     let y = if h > 0.0 && at.y + size.height > h { (h - size.height).max(0.0) } else { at.y };
