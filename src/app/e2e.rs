@@ -297,7 +297,9 @@ fn whole_app_against_fake_discord() {
     // Pin it from the tool bar; the button then unpins.
     h.hover(id);
     h.click_id("tool-pin");
-    h.until("pinned", |h| h.logged("rest_pin").iter().any(|e| e["method"] == "PUT" && e["message"] == id.to_string()));
+    h.until("pinned", |h| {
+        h.logged("rest_pin").iter().any(|e| e["method"] == "PUT" && e["message"].as_str().and_then(|s| s.parse().ok()) == Some(id))
+    });
     assert!(h.mine("hello **there** again").unwrap().pinned);
     h.hover(id);
     h.click_id("tool-unpin");
