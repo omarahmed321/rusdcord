@@ -3,8 +3,8 @@
 
 use super::{Capture, Slot};
 use crate::video::Frame;
-use std::sync::mpsc;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::Duration;
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame as WinFrame;
@@ -12,7 +12,8 @@ use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::graphics_capture_picker::GraphicsCapturePicker;
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
-    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings, SecondaryWindowSettings,
+    Settings,
 };
 
 struct Handler {

@@ -1,21 +1,17 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-mod anim;
 mod app;
 mod backdrop;
 mod files;
 mod icons;
-mod gateway;
-mod markdown;
-mod model;
 mod notify;
-mod net;
 mod paste;
-mod qr_login;
 mod rtl_input;
-mod video;
-mod voicemsg;
-mod voice;
+
+// The libraries keep their module names here, so `crate::model` and friends
+// read the same in the app as they did before the split.
+use rusdcord_discord::{anim, gateway, markdown, model, net, qr_login};
+use rusdcord_media::{video, voice, voicemsg};
 
 // The system allocator measured lighter than mimalloc here (mimalloc's eager
 // arenas got backed by 2 MB huge pages on Linux). On glibc we cap the number of

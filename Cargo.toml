@@ -1,51 +1,42 @@
+[workspace]
+members = [".", "crates/discord", "crates/media"]
+resolver = "3"
+
+# One place for versions, so the three crates always agree.
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.88"
+publish = false
+
+[workspace.dependencies]
+rusdcord-discord = { path = "crates/discord" }
+rusdcord-media = { path = "crates/media" }
+iced_core = "0.14"
+futures = { version = "0.3", default-features = false, features = ["std"] }
+
 [package]
 name = "rusdcord"
-version = "0.1.2"
-edition = "2024"
+version = "0.2.0"
 description = "A tiny native Discord client in Rust. No browser, no Electron."
-license = "GPL-3.0-or-later"
-publish = false
-rust-version = "1.88"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 [dependencies]
-bytes = "1"
+rusdcord-discord.workspace = true
+rusdcord-media.workspace = true
 # GUI: iced drawing on the CPU with tiny-skia only. No wgpu means no GPU driver
 # memory, no shader compile at start, and a much smaller binary.
 iced = { version = "0.14", default-features = false, features = ["advanced", "tiny-skia", "x11", "wayland", "tokio", "image-without-codecs", "crisp"] }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "fs"] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "__rustls-tls"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-# One TLS stack (rustls + ring) shared by the gateway socket and HTTP. ring
-# cross-compiles to Windows without cmake, unlike aws-lc.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-webpki-roots = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "http2", "multipart"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-# The gateway's zlib-stream compression; pure Rust backend.
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-# Pictures are fetched already shrunk by Discord's media proxy, then decoded here.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 dirs = "6"
 open = "5"
-base64 = "0.22"
-# QR code login: an RSA key pair for Discord's remote-auth handshake, and the QR itself.
-rsa = { version = "0.9", default-features = false, features = ["std", "u64_digit"] }
-sha2 = { version = "0.10", default-features = false }
-rand_core = { version = "0.6", features = ["getrandom"] }
-qrcode = { version = "0.14", default-features = false }
 # Pasting a copied picture into the message box (X11, Wayland data-control, Windows).
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
-# Voice: audio in/out (ALSA/PipeWire on Linux, WASAPI on Windows), the Opus
-# codec, Discord's end-to-end encryption (DAVE) and the transport encryption.
-cpal = { version = "0.18", default-features = false }
-opus = "0.4"
-davey = "0.2"
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
-chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
-openh264 = "0.9"
-socket2 = "0.6"
 
 [profile.release]
 opt-level = 3
@@ -63,20 +54,16 @@ opt-level = 2
 iced_graphics = { path = "vendor/iced_graphics" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "file_chooser"] }
-# Talk to PipeWire directly for sound, so every microphone and speaker shows
-# up by its real name and can be picked in Voice settings.
-cpal = { version = "0.18", default-features = false, features = ["pipewire"] }
-pipewire = "0.10"
-x11rb = { version = "0.13", features = ["randr"] }
+# The file picker and notifications go through the desktop portal.
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "file_chooser"] }
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
-windows-capture = "2"
 # Notifications as Windows toasts.
 tauri-winrt-notification = "0.8"
 
 [dev-dependencies]
+serde_json = "1"
 # The end-to-end tests run the app's own update loop and click its real widgets.
 iced_runtime = "0.14"
 iced_test = "0.14"

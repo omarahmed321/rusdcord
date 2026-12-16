@@ -5,8 +5,8 @@
 //! keeps the 4-byte RTP extension *header* in the clear but encrypts the
 //! extension body together with the payload.
 
-use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::XChaCha20Poly1305;
 
 pub const AES: &str = "aead_aes256_gcm_rtpsize";

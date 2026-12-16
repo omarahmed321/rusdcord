@@ -1,21 +1,21 @@
 //! The voice gateway connection, UDP setup, DAVE handshake, and the threads
 //! that send and receive audio.
 
-use super::audio::{self, Mixer, FRAME};
+use super::audio::{self, FRAME, Mixer};
 use super::crypto::{self, Cipher};
-use super::{emit, Controls, JoinInfo, Media, StreamEvent, VoiceEvent};
-use crate::video::{self, capture::Capture, Depacketizer, H264Decoder, H264Encoder};
+use super::{Controls, JoinInfo, Media, StreamEvent, VoiceEvent, emit};
+use crate::video::{self, Depacketizer, H264Decoder, H264Encoder, capture::Capture};
 use davey::{DaveSession, MediaType, ProposalsOperationType};
 use futures_util::{SinkExt, StreamExt};
 use rand_core::RngCore;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::UdpSocket;
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::time::{sleep_until, timeout};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
@@ -70,13 +70,19 @@ fn rand_u32() -> u32 {
 }
 
 fn url(endpoint: &str) -> String {
-    let base = if endpoint.contains("://") { endpoint.trim_end_matches('/').to_owned() } else { format!("wss://{}", endpoint.trim_end_matches('/')) };
+    let base = if endpoint.contains("://") {
+        endpoint.trim_end_matches('/').to_owned()
+    } else {
+        format!("wss://{}", endpoint.trim_end_matches('/'))
+    };
     format!("{base}/?v=8")
 }
 
 async fn connect(endpoint: &str) -> Result<Ws, String> {
-    let connector = tokio_tungstenite::Connector::Rustls(crate::net::tls_config_http1());
-    match timeout(Duration::from_secs(15), tokio_tungstenite::connect_async_tls_with_config(url(endpoint), None, false, Some(connector))).await {
+    let connector = tokio_tungstenite::Connector::Rustls(rusdcord_discord::net::tls_config_http1());
+    match timeout(Duration::from_secs(15), tokio_tungstenite::connect_async_tls_with_config(url(endpoint), None, false, Some(connector)))
+        .await
+    {
         Ok(Ok((ws, _))) => Ok(ws),
         Ok(Err(e)) => Err(format!("Couldn't reach the voice server ({e})")),
         Err(_) => Err("The voice server didn't answer".into()),
@@ -94,7 +100,9 @@ async fn recv(ws: &mut Ws, seq: &mut i64) -> In {
     loop {
         match ws.next().await {
             Some(Ok(WsMsg::Text(t))) => {
-                let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&t) else {
+                    continue;
+                };
                 if let Some(s) = v.get("seq").and_then(Value::as_i64) {
                     *seq = s;
                 }
@@ -393,9 +401,17 @@ async fn resume(info: &JoinInfo, seq: i64, stopped: &mut tokio::sync::oneshot::R
             return Err("Disconnected".into());
         }
         tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
-        let Ok(mut ws) = connect(&info.endpoint).await else { continue };
+        let Ok(mut ws) = connect(&info.endpoint).await else {
+            continue;
+        };
         let mut s = seq;
-        if !send(&mut ws, 7, json!({"server_id": info.server_id.to_string(), "session_id": info.session_id, "token": info.token, "seq_ack": seq})).await {
+        if !send(
+            &mut ws,
+            7,
+            json!({"server_id": info.server_id.to_string(), "session_id": info.session_id, "token": info.token, "seq_ack": seq}),
+        )
+        .await
+        {
             continue;
         }
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -446,7 +462,9 @@ impl Gateway {
 
     /// Starts (or restarts) a DAVE session and sends our key package (op 26).
     async fn new_dave_session(&mut self, ws: &mut Ws) -> bool {
-        let Some(v) = NonZeroU16::new(self.dave_version) else { return true };
+        let Some(v) = NonZeroU16::new(self.dave_version) else {
+            return true;
+        };
         let kp = {
             let mut g = self.shared.dave.lock().unwrap();
             let ok = match g.as_mut() {
@@ -574,7 +592,13 @@ impl Gateway {
             In::Bin(27, p) if !p.is_empty() => {
                 let op = if p[0] == 1 { ProposalsOperationType::REVOKE } else { ProposalsOperationType::APPEND };
                 let expected = self.expected();
-                let cw = self.shared.dave.lock().unwrap().as_mut().and_then(|s| s.process_proposals(op, &p[1..], Some(&expected)).ok().flatten());
+                let cw = self
+                    .shared
+                    .dave
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .and_then(|s| s.process_proposals(op, &p[1..], Some(&expected)).ok().flatten());
                 if let Some(cw) = cw {
                     let welcome = cw.welcome.unwrap_or_default();
                     send_bin(ws, 28, &[&cw.commit, &welcome]).await;
@@ -615,7 +639,9 @@ const VOICE_LEVEL: f32 = 0.005;
 const HANGOVER: u32 = 15;
 
 fn send_loop(s: Arc<Shared>, udp: UdpSocket, speak: UnboundedSender<bool>) {
-    let Ok(mut enc) = opus::Encoder::new(audio::RATE, opus::Channels::Mono, opus::Application::Voip) else { return };
+    let Ok(mut enc) = opus::Encoder::new(audio::RATE, opus::Channels::Mono, opus::Application::Voip) else {
+        return;
+    };
     let _ = enc.set_bitrate(opus::Bitrate::Bits(64_000));
     let _ = enc.set_inband_fec(true);
     let _ = enc.set_packet_loss_perc(5);
@@ -656,7 +682,9 @@ fn send_loop(s: Arc<Shared>, udp: UdpSocket, speak: UnboundedSender<bool>) {
             emit(VoiceEvent::Speaking(s.me, true));
         }
         if talking {
-            let Ok(n) = enc.encode_float(&frame, &mut opus_buf) else { continue };
+            let Ok(n) = enc.encode_float(&frame, &mut opus_buf) else {
+                continue;
+            };
             let opus = &opus_buf[..n];
             let mut dave = s.dave.lock().unwrap();
             let payload: &[u8] = match dave.as_mut() {
@@ -704,11 +732,15 @@ fn recv_loop(s: Arc<Shared>, udp: UdpSocket) {
             }
         }
         let Ok(n) = got else { continue };
-        let Some((seq, ssrc)) = crypto::rtp_ids(&buf[..n]) else { continue };
+        let Some((seq, ssrc)) = crypto::rtp_ids(&buf[..n]) else {
+            continue;
+        };
         if ssrc == s.ssrc {
             continue;
         }
-        let Some(range) = s.cipher.open(&mut buf[..n]) else { continue };
+        let Some(range) = s.cipher.open(&mut buf[..n]) else {
+            continue;
+        };
         let media = &buf[range];
         if media == OPUS_SILENCE {
             continue;
@@ -786,7 +818,9 @@ fn video_send_loop(s: Arc<Shared>, udp: UdpSocket, cap: Capture, ssrc: u32, ende
             let _ = ended.send(why);
             return;
         }
-        let Some(frame) = cap.slot.take(Duration::from_millis(100)) else { continue };
+        let Some(frame) = cap.slot.take(Duration::from_millis(100)) else {
+            continue;
+        };
         let mut key = false;
         if enc.as_ref().is_none_or(|e| e.w != frame.w || e.h != frame.h) {
             match H264Encoder::new(frame.w, frame.h, cap.fps) {
@@ -808,7 +842,9 @@ fn video_send_loop(s: Arc<Shared>, udp: UdpSocket, cap: Capture, ssrc: u32, ende
             last_key = Instant::now();
         }
         let Some(e) = enc.as_mut() else { continue };
-        let Some(au) = e.encode(&frame, key, start.elapsed().as_millis() as u64) else { continue };
+        let Some(au) = e.encode(&frame, key, start.elapsed().as_millis() as u64) else {
+            continue;
+        };
         let payload: &[u8] = {
             let mut dave = s.dave.lock().unwrap();
             match dave.as_mut() {
@@ -848,7 +884,9 @@ fn key_request_loop(s: Arc<Shared>, udp: UdpSocket, video_ssrc: u32) {
         if !crypto::is_rtcp(pkt) {
             continue;
         }
-        let Some(body) = s.cipher.open(pkt) else { continue };
+        let Some(body) = s.cipher.open(pkt) else {
+            continue;
+        };
         if crypto::key_frame_request(pkt, body) == Some(video_ssrc) {
             s.want_key.store(true, Ordering::Relaxed);
         }
@@ -872,11 +910,15 @@ fn video_recv_loop(s: Arc<Shared>, udp: UdpSocket) {
     let mut warned = false;
     while !s.stop.load(Ordering::Relaxed) {
         let Ok(n) = udp.recv(&mut buf) else { continue };
-        let Some(rtp) = crypto::rtp_parse(&buf[..n]) else { continue };
+        let Some(rtp) = crypto::rtp_parse(&buf[..n]) else {
+            continue;
+        };
         if rtp.pt != H264_PT || rtp.ssrc == s.ssrc {
             continue;
         }
-        let Some(range) = s.cipher.open(&mut buf[..n]) else { continue };
+        let Some(range) = s.cipher.open(&mut buf[..n]) else {
+            continue;
+        };
         let v = match viewers.entry(rtp.ssrc) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => match H264Decoder::new() {

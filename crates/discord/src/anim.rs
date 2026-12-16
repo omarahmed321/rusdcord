@@ -5,7 +5,7 @@
 //! played at 30 fps at most, and long animations are thinned to
 //! `MAX_FRAMES` frames by merging neighbours.
 
-use iced::widget::image::Handle;
+use iced_core::image::Handle;
 use image::{AnimationDecoder, ImageFormat, RgbaImage};
 use std::io::Cursor;
 
@@ -201,13 +201,13 @@ mod tests {
     #[test]
     fn reads_animated_webp_and_apng() {
         // The test server's files: a 24-frame WebP avatar and a 30-frame APNG decoration.
-        let a = decode(include_bytes!("../tools/anim_avatar.webp"), Shape::Face(64)).unwrap();
+        let a = decode(include_bytes!("../../../tools/anim_avatar.webp"), Shape::Face(64)).unwrap();
         assert_eq!(a.len(), 24);
         assert_eq!(*a.ends.last().unwrap(), 24 * 50);
-        let d = decode(include_bytes!("../tools/deco_anim.png"), Shape::Fit(96, 96)).unwrap();
+        let d = decode(include_bytes!("../../../tools/deco_anim.png"), Shape::Fit(96, 96)).unwrap();
         assert_eq!(d.len(), 30);
         // A plain PNG is not an animation.
-        assert!(decode(include_bytes!("../tools/deco.png"), Shape::Fit(96, 96)).is_err());
+        assert!(decode(include_bytes!("../../../tools/deco.png"), Shape::Fit(96, 96)).is_err());
     }
 
     #[test]

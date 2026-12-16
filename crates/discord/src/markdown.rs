@@ -109,7 +109,15 @@ fn strip_lang(code: &str) -> &str {
 }
 
 fn line_kind(l: &str) -> (Line, &str) {
-    for (p, k) in [("### ", Line::Heading(3)), ("## ", Line::Heading(2)), ("# ", Line::Heading(1)), ("-# ", Line::Sub), ("> ", Line::Quote), ("- ", Line::Bullet), ("* ", Line::Bullet)] {
+    for (p, k) in [
+        ("### ", Line::Heading(3)),
+        ("## ", Line::Heading(2)),
+        ("# ", Line::Heading(1)),
+        ("-# ", Line::Sub),
+        ("> ", Line::Quote),
+        ("- ", Line::Bullet),
+        ("* ", Line::Bullet),
+    ] {
         if let Some(rest) = l.strip_prefix(p) {
             return (k, rest);
         }
@@ -234,7 +242,10 @@ mod tests {
     #[test]
     fn inline_styles() {
         assert_eq!(runs("a **b** c"), vec![("a ".into(), 0), ("b".into(), BOLD), (" c".into(), 0)]);
-        assert_eq!(runs("*i* __u__ ~~s~~"), vec![("i".into(), ITALIC), (" ".into(), 0), ("u".into(), UNDERLINE), (" ".into(), 0), ("s".into(), STRIKE)]);
+        assert_eq!(
+            runs("*i* __u__ ~~s~~"),
+            vec![("i".into(), ITALIC), (" ".into(), 0), ("u".into(), UNDERLINE), (" ".into(), 0), ("s".into(), STRIKE)]
+        );
         assert_eq!(runs("***bi***"), vec![("bi".into(), BOLD | ITALIC)]);
         assert_eq!(runs("`a **b**`"), vec![("a **b**".into(), CODE)]);
         assert_eq!(runs("||x **y**||").iter().map(|r| r.1 & SPOILER).collect::<Vec<_>>(), vec![SPOILER, SPOILER]);

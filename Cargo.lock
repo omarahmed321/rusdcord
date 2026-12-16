@@ -4320,42 +4320,71 @@ dependencies = [
 
 [[package]]
 name = "rusdcord"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
- "aes-gcm",
  "arboard",
  "ashpd",
- "base64 0.22.1",
- "bytes",
- "chacha20poly1305",
  "chrono",
- "cpal",
- "davey",
  "dirs",
- "flate2",
- "futures-util",
  "iced",
  "iced_runtime",
  "iced_test",
  "image",
  "open",
- "openh264",
- "opus",
- "pipewire",
+ "rfd",
+ "rusdcord-discord",
+ "rusdcord-media",
+ "serde_json",
+ "tauri-winrt-notification",
+ "tokio",
+]
+
+[[package]]
+name = "rusdcord-discord"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures",
+ "futures-util",
+ "iced_core",
+ "image",
  "qrcode",
  "rand_core 0.6.4",
  "reqwest",
- "rfd",
  "rsa",
  "rustls",
  "serde",
  "serde_json",
  "sha2",
- "socket2",
- "tauri-winrt-notification",
  "tokio",
  "tokio-tungstenite",
  "webpki-roots",
+]
+
+[[package]]
+name = "rusdcord-media"
+version = "0.2.0"
+dependencies = [
+ "aes-gcm",
+ "ashpd",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "cpal",
+ "davey",
+ "futures",
+ "futures-util",
+ "openh264",
+ "opus",
+ "pipewire",
+ "rand_core 0.6.4",
+ "rusdcord-discord",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-tungstenite",
  "windows-capture",
  "x11rb",
 ]

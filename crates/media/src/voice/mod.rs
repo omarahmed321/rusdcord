@@ -26,7 +26,9 @@ pub struct JoinInfo {
 #[derive(Clone, Debug, PartialEq)]
 pub enum VoiceEvent {
     /// Media is flowing. `e2ee` is true once DAVE end-to-end encryption is on.
-    Connected { e2ee: bool },
+    Connected {
+        e2ee: bool,
+    },
     /// Something the user should know about that doesn't end the call (e.g. no microphone).
     Problem(String),
     /// The call ended, with the reason.
@@ -34,12 +36,17 @@ pub enum VoiceEvent {
     Speaking(u64, bool),
     /// From a screen share connection, not the call: `share` is true for our
     /// own share, false for one we watch.
-    Stream { share: bool, ev: StreamEvent },
+    Stream {
+        share: bool,
+        ev: StreamEvent,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamEvent {
-    Connected { e2ee: bool },
+    Connected {
+        e2ee: bool,
+    },
     Problem(String),
     Ended(String),
     /// A new picture is waiting in [`take_frame`].
@@ -124,8 +131,8 @@ fn emit(ev: VoiceEvent) {
 }
 
 /// The stream of voice events for the UI.
-pub async fn events(mut out: iced::futures::channel::mpsc::Sender<VoiceEvent>) {
-    use iced::futures::SinkExt;
+pub async fn events(mut out: futures::channel::mpsc::Sender<VoiceEvent>) {
+    use futures::SinkExt;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     *EVENTS.lock().unwrap() = Some(tx);
     while let Some(ev) = rx.recv().await {
@@ -205,7 +212,14 @@ fn trim_memory() {}
 fn test_join(args: &[String]) -> (JoinInfo, u64) {
     let get = |i: usize| args.get(i).cloned().unwrap_or_default();
     let num = |i: usize| get(i).parse::<u64>().unwrap_or(0);
-    let info = JoinInfo { server_id: num(3), channel_id: num(4), user_id: num(5), session_id: "test-session".into(), token: "voice-token".into(), endpoint: get(2) };
+    let info = JoinInfo {
+        server_id: num(3),
+        channel_id: num(4),
+        user_id: num(5),
+        session_id: "test-session".into(),
+        token: "voice-token".into(),
+        endpoint: get(2),
+    };
     (info, num(6).max(1))
 }
 

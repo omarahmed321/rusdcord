@@ -3,8 +3,8 @@
 
 use super::{Capture, Slot};
 use crate::video::Frame;
-use std::sync::mpsc;
 use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 pub fn start() -> Result<Capture, String> {
@@ -49,8 +49,8 @@ fn portal() -> Result<Capture, PortalError> {
 }
 
 fn portal_thread(slot: Arc<Slot>, tx: mpsc::Sender<Started>) {
-    use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
     use ashpd::desktop::PersistMode;
+    use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         let _ = tx.send(Err(PortalError::Failed("Couldn't start screen capture".into())));
@@ -142,7 +142,9 @@ fn pipewire_loop(slot: &Arc<Slot>, fd: std::os::fd::OwnedFd, node: u32, tx: &mps
             f.stride = size.width as usize * 4;
             f.rgb = matches!(info.format(), VideoFormat::RGBx | VideoFormat::RGBA);
             // Variable-rate screens report 0/1 and put the real rate in max_framerate.
-            let rate = |fr: spa::utils::Fraction| if fr.denom > 0 { fr.num as f32 / fr.denom as f32 } else { 0.0 };
+            let rate = |fr: spa::utils::Fraction| {
+                if fr.denom > 0 { fr.num as f32 / fr.denom as f32 } else { 0.0 }
+            };
             let fps = match rate(info.framerate()) {
                 r if r >= 1.0 => r,
                 _ => rate(info.max_framerate()),
@@ -155,8 +157,12 @@ fn pipewire_loop(slot: &Arc<Slot>, fd: std::os::fd::OwnedFd, node: u32, tx: &mps
             }
         })
         .process(move |stream, f| {
-            let Some(mut buffer) = stream.dequeue_buffer() else { return };
-            let Some(d) = buffer.datas_mut().first_mut() else { return };
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(d) = buffer.datas_mut().first_mut() else {
+                return;
+            };
             let chunk = d.chunk();
             let (offset, size) = (chunk.offset() as usize, chunk.size() as usize);
             let stride = if chunk.stride() > 0 { chunk.stride() as usize } else { f.stride };
@@ -165,7 +171,9 @@ fn pipewire_loop(slot: &Arc<Slot>, fd: std::os::fd::OwnedFd, node: u32, tx: &mps
                 return;
             }
             let Some(bytes) = d.data() else { return };
-            let Some(bytes) = bytes.get(offset..offset + size) else { return };
+            let Some(bytes) = bytes.get(offset..offset + size) else {
+                return;
+            };
             if bytes.len() < stride * (h - 1) + w * 4 {
                 return;
             }
@@ -216,13 +224,19 @@ fn pipewire_loop(slot: &Arc<Slot>, fd: std::os::fd::OwnedFd, node: u32, tx: &mps
             pw::spa::utils::Fraction { num: 1000, denom: 1 }
         ),
     );
-    let values: Vec<u8> = pw::spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &pw::spa::pod::Value::Object(obj))
-        .map_err(|e| format!("{e:?}"))?
-        .0
-        .into_inner();
+    let values: Vec<u8> =
+        pw::spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &pw::spa::pod::Value::Object(obj))
+            .map_err(|e| format!("{e:?}"))?
+            .0
+            .into_inner();
     let mut params = [pw::spa::pod::Pod::from_bytes(&values).ok_or("bad format")?];
     stream
-        .connect(spa::utils::Direction::Input, Some(node), pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS, &mut params)
+        .connect(
+            spa::utils::Direction::Input,
+            Some(node),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
         .map_err(|e| format!("Couldn't open the screen stream ({e})"))?;
 
     // Stop when asked; give up if no format arrives.
@@ -263,7 +277,11 @@ fn x11() -> Result<Capture, String> {
             let start = Instant::now();
             let mut n = 0u64;
             while !s.stopped() {
-                match conn.get_image(ImageFormat::Z_PIXMAP, root, 0, 0, w as u16, h as u16, !0).map_err(|e| e.to_string()).and_then(|c| c.reply().map_err(|e| e.to_string())) {
+                match conn
+                    .get_image(ImageFormat::Z_PIXMAP, root, 0, 0, w as u16, h as u16, !0)
+                    .map_err(|e| e.to_string())
+                    .and_then(|c| c.reply().map_err(|e| e.to_string()))
+                {
                     Ok(img) if img.depth >= 24 && img.data.len() >= w * h * 4 => s.put(Frame::from_rows(w, h, w * 4, &img.data, true)),
                     Ok(_) => {
                         s.end("This X screen's colour depth isn't supported".into());
@@ -288,7 +306,9 @@ fn x11_refresh(conn: &impl x11rb::connection::Connection, root: u32) -> Option<f
     let res = conn.randr_get_screen_resources_current(root).ok()?.reply().ok()?;
     let mut best = 0.0f32;
     for &crtc in &res.crtcs {
-        let Some(info) = conn.randr_get_crtc_info(crtc, res.config_timestamp).ok().and_then(|c| c.reply().ok()) else { continue };
+        let Some(info) = conn.randr_get_crtc_info(crtc, res.config_timestamp).ok().and_then(|c| c.reply().ok()) else {
+            continue;
+        };
         if let Some(m) = res.modes.iter().find(|m| m.id == info.mode)
             && m.htotal > 0
             && m.vtotal > 0

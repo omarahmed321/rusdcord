@@ -30,7 +30,9 @@ pub fn read() -> Result<Option<Pasted>, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     // Any failure here means "no picture" (X11 reports text as a type error);
     // the text box handles text pastes on its own.
-    let Ok(img) = cb.get_image() else { return Ok(None) };
+    let Ok(img) = cb.get_image() else {
+        return Ok(None);
+    };
     let (w, h) = (img.width as u32, img.height as u32);
     let rgba = RgbaImage::from_raw(w, h, img.bytes.into_owned()).ok_or("the copied picture is damaged")?;
     drop(cb);
@@ -42,9 +44,13 @@ pub fn read() -> Result<Option<Pasted>, String> {
 pub fn encode(rgba: RgbaImage) -> Result<Pasted, String> {
     let (w, h) = rgba.dimensions();
     let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new_with_quality(&mut png, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Adaptive)
-        .write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
-        .map_err(|e| e.to_string())?;
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    )
+    .write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
+    .map_err(|e| e.to_string())?;
     let (bytes, filename, mime) = if png.len() <= MAX_UPLOAD {
         (png, "image.png", "image/png")
     } else {

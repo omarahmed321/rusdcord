@@ -1,0 +1,4 @@
+# Wide lines, like the code was written: iced view code nests deeply and
+# reads better with fewer forced line breaks.
+max_width = 140
+use_small_heuristics = "Max"

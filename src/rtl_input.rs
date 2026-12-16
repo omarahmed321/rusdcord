@@ -15,7 +15,10 @@ pub struct RtlKeys<'a, Message, Theme, Renderer> {
     rtl: bool,
 }
 
-pub fn rtl_keys<'a, Message, Theme, Renderer>(inner: impl Into<Element<'a, Message, Theme, Renderer>>, rtl: bool) -> RtlKeys<'a, Message, Theme, Renderer> {
+pub fn rtl_keys<'a, Message, Theme, Renderer>(
+    inner: impl Into<Element<'a, Message, Theme, Renderer>>,
+    rtl: bool,
+) -> RtlKeys<'a, Message, Theme, Renderer> {
     RtlKeys { inner: inner.into(), rtl }
 }
 
@@ -57,7 +60,16 @@ impl<Message, Theme, Renderer: renderer::Renderer> Widget<Message, Theme, Render
         self.inner.as_widget_mut().layout(tree, renderer, limits)
     }
 
-    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
         self.inner.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
     }
 
@@ -97,7 +109,14 @@ impl<Message, Theme, Renderer: renderer::Renderer> Widget<Message, Theme, Render
         self.inner.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
     }
 
-    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
         self.inner.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
     }
 
@@ -113,7 +132,9 @@ impl<Message, Theme, Renderer: renderer::Renderer> Widget<Message, Theme, Render
     }
 }
 
-impl<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a> From<RtlKeys<'a, Message, Theme, Renderer>> for Element<'a, Message, Theme, Renderer> {
+impl<'a, Message: 'a, Theme: 'a, Renderer: renderer::Renderer + 'a> From<RtlKeys<'a, Message, Theme, Renderer>>
+    for Element<'a, Message, Theme, Renderer>
+{
     fn from(w: RtlKeys<'a, Message, Theme, Renderer>) -> Self {
         Element::new(w)
     }
@@ -136,7 +157,9 @@ mod tests {
                 repeat: false,
             })
         };
-        let Some(Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })) = mirror(&press(keyboard::Key::Named(Named::ArrowLeft))) else {
+        let Some(Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })) =
+            mirror(&press(keyboard::Key::Named(Named::ArrowLeft)))
+        else {
             panic!("left arrow not mirrored")
         };
         assert_eq!(key, keyboard::Key::Named(Named::ArrowRight));

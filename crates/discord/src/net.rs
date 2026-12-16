@@ -67,13 +67,11 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
         // Newer rustls marks it deprecated only because it lacks post-quantum key exchange.
         #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
-        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            provider,
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("tls versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("tls versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Arc::new(cfg)
     })
@@ -107,9 +105,7 @@ fn client() -> &'static reqwest::Client {
 }
 
 fn authed(req: reqwest::RequestBuilder, token: &str) -> reqwest::RequestBuilder {
-    req.header("Authorization", token)
-        .header("X-Super-Properties", super_properties())
-        .header("X-Discord-Locale", "en-US")
+    req.header("Authorization", token).header("X-Super-Properties", super_properties()).header("X-Discord-Locale", "en-US")
 }
 
 fn err_text(status: reqwest::StatusCode, body: &str) -> String {
@@ -216,7 +212,9 @@ pub async fn send(token: String, out: Outgoing) -> Result<(), String> {
 }
 
 pub async fn edit_message(token: String, channel: u64, id: u64, content: String) -> Result<(), String> {
-    call(api(reqwest::Method::PATCH, &format!("/channels/{channel}/messages/{id}"), &token).json(&json!({ "content": content }))).await.map(drop)
+    call(api(reqwest::Method::PATCH, &format!("/channels/{channel}/messages/{id}"), &token).json(&json!({ "content": content })))
+        .await
+        .map(drop)
 }
 
 pub async fn delete_message(token: String, channel: u64, id: u64) -> Result<(), String> {
@@ -282,7 +280,11 @@ pub async fn ring(token: String, channel: u64) -> Result<(), String> {
 
 /// Stops our own phone ringing for an incoming DM call we're not taking.
 pub async fn stop_ringing(token: String, channel: u64, me: u64) {
-    fire(api(reqwest::Method::POST, &format!("/channels/{channel}/call/stop-ringing"), &token).json(&json!({ "recipients": [me.to_string()] }))).await
+    fire(
+        api(reqwest::Method::POST, &format!("/channels/{channel}/call/stop-ringing"), &token)
+            .json(&json!({ "recipients": [me.to_string()] })),
+    )
+    .await
 }
 
 pub enum LoginResult {
@@ -333,16 +335,19 @@ pub async fn remote_auth_login(ticket: String) -> Result<String, String> {
 /// Downloads a picture and decodes it on a blocking thread, so decoding never
 /// stalls the socket. At most four run at once: opening a busy channel would
 /// otherwise hold every picture's encoded and decoded bytes at the same moment.
-async fn fetch_decoded<T: Send + 'static>(url: String, decode: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static) -> Result<T, String> {
+async fn fetch_decoded<T: Send + 'static>(
+    url: String,
+    decode: impl FnOnce(&[u8]) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     static SLOTS: Semaphore = Semaphore::const_new(4);
     let _slot = SLOTS.acquire().await.map_err(|e| e.to_string())?;
     let bytes = call(client().get(&url)).await?;
     tokio::task::spawn_blocking(move || decode(&bytes)).await.map_err(|e| e.to_string())?
 }
 
-fn rgba_handle(img: image::RgbaImage) -> iced::widget::image::Handle {
+fn rgba_handle(img: image::RgbaImage) -> iced_core::image::Handle {
     let (w, h) = img.dimensions();
-    iced::widget::image::Handle::from_rgba(w, h, img.into_raw())
+    iced_core::image::Handle::from_rgba(w, h, img.into_raw())
 }
 
 /// A centered square of the picture at `side` pixels, for round and rounded cut-outs.
@@ -354,10 +359,11 @@ fn square(bytes: &[u8], side: u32) -> Result<image::RgbaImage, String> {
 }
 
 /// A picture (already shrunk by the media proxy), at no more than `max_w` x `max_h`.
-pub async fn fetch_image(url: String, max_w: u32, max_h: u32) -> Result<iced::widget::image::Handle, String> {
+pub async fn fetch_image(url: String, max_w: u32, max_h: u32) -> Result<iced_core::image::Handle, String> {
     fetch_decoded(url, move |bytes| {
         let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
-        let img = if img.width() > max_w || img.height() > max_h { img.resize(max_w, max_h, image::imageops::FilterType::Triangle) } else { img };
+        let img =
+            if img.width() > max_w || img.height() > max_h { img.resize(max_w, max_h, image::imageops::FilterType::Triangle) } else { img };
         Ok(rgba_handle(img.into_rgba8()))
     })
     .await
@@ -370,7 +376,7 @@ pub async fn fetch_anim(url: String, shape: crate::anim::Shape) -> Result<Arc<cr
 
 /// A profile picture, cut to a circle in the pixels themselves: tiny-skia
 /// can't clip images to a rounded shape.
-pub async fn fetch_face(url: String, side: u32) -> Result<iced::widget::image::Handle, String> {
+pub async fn fetch_face(url: String, side: u32) -> Result<iced_core::image::Handle, String> {
     fetch_decoded(url, move |bytes| {
         let mut img = square(bytes, side)?;
         round_mask(&mut img);
@@ -381,7 +387,7 @@ pub async fn fetch_face(url: String, side: u32) -> Result<iced::widget::image::H
 
 /// A server picture cut two ways: a circle, and the rounded square it turns
 /// into when hovered or selected.
-pub async fn fetch_guild_icon(url: String, side: u32) -> Result<(iced::widget::image::Handle, iced::widget::image::Handle), String> {
+pub async fn fetch_guild_icon(url: String, side: u32) -> Result<(iced_core::image::Handle, iced_core::image::Handle), String> {
     fetch_decoded(url, move |bytes| {
         let img = square(bytes, side)?;
         let mut round = img.clone();

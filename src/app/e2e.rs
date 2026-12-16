@@ -96,7 +96,9 @@ impl Harness {
     /// Runs a task the way iced would; its messages come back through the loop.
     /// Widget operations (focus, scrolling) need a window, so they're skipped.
     fn run(&mut self, task: Task<Message>) {
-        let Some(mut stream) = iced_runtime::task::into_stream(task) else { return };
+        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+            return;
+        };
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             while let Some(action) = stream.next().await {
@@ -210,7 +212,12 @@ impl Harness {
     /// A call to the fake server's test controls.
     fn control(&self, path: &str, body: &str) {
         let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
-        write!(s, "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        write!(
+            s,
+            "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
         assert!(out.starts_with("HTTP/1.1 200"), "control call {path} failed: {out}");
@@ -247,7 +254,11 @@ fn whole_app_against_fake_discord() {
     h.say("hello **there**");
     h.until("our message echoed back", |h| h.mine("hello **there**").is_some());
     assert_eq!(h.logged("rest_typing").len(), 1, "typing is sent once, not per key");
-    let sent = h.logged("rest").into_iter().filter(|e| e["path"] == "/api/v9/channels/112/messages" && e["body"]["content"] == "hello **there**").count();
+    let sent = h
+        .logged("rest")
+        .into_iter()
+        .filter(|e| e["path"] == "/api/v9/channels/112/messages" && e["body"]["content"] == "hello **there**")
+        .count();
     assert_eq!(sent, 1);
 
     // Edit it from its tool bar.

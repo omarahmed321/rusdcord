@@ -102,9 +102,12 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             .max(line(p, (14.5, 33.5), (25.5, 33.5), 1.4))
     };
     let phones = |p| {
-        ring(p, (20.0, 22.0), 12.5, 1.5, |_, dy| dy <= 0.0)
-            .max(line(p, (9.5, 23.0), (9.5, 30.0), 3.2))
-            .max(line(p, (30.5, 23.0), (30.5, 30.0), 3.2))
+        ring(p, (20.0, 22.0), 12.5, 1.5, |_, dy| dy <= 0.0).max(line(p, (9.5, 23.0), (9.5, 30.0), 3.2)).max(line(
+            p,
+            (30.5, 23.0),
+            (30.5, 30.0),
+            3.2,
+        ))
     };
     // A slash through the icon, with a gap cut on each side so it reads clearly.
     let slashed = |base: f32, p| {
@@ -116,11 +119,12 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
         Icon::MicOff => slashed(mic(p), p),
         Icon::Headphones => phones(p),
         Icon::HeadphonesOff => slashed(phones(p), p),
-        Icon::Phone => {
-            ring(p, (20.0, 27.0), 12.0, 2.6, |_, dy| dy <= -3.0)
-                .max(line(p, (9.0, 21.5), (9.5, 27.5), 3.6))
-                .max(line(p, (31.0, 21.5), (30.5, 27.5), 3.6))
-        }
+        Icon::Phone => ring(p, (20.0, 27.0), 12.0, 2.6, |_, dy| dy <= -3.0).max(line(p, (9.0, 21.5), (9.5, 27.5), 3.6)).max(line(
+            p,
+            (31.0, 21.5),
+            (30.5, 27.5),
+            3.6,
+        )),
         Icon::Screen => {
             // A monitor outline on a small stand.
             let (x, y) = p;
@@ -144,7 +148,12 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             // The folded corner: cut off the top right and draw its fold.
             let corner = (x - 21.0) - (y - 8.0);
             let outline = cover(body.abs() - 1.3) * if corner > 0.0 { 0.0 } else { 1.0 };
-            outline.max(line(p, (21.0, 8.0), (28.0, 15.0), 1.3)).max(line(p, (21.0, 8.0), (21.0, 15.0), 1.3)).max(line(p, (21.0, 15.0), (28.0, 15.0), 1.3))
+            outline.max(line(p, (21.0, 8.0), (28.0, 15.0), 1.3)).max(line(p, (21.0, 8.0), (21.0, 15.0), 1.3)).max(line(
+                p,
+                (21.0, 15.0),
+                (28.0, 15.0),
+                1.3,
+            ))
         }
         Icon::Play => {
             let (x, y) = p;
@@ -164,13 +173,11 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
             let bubble = cover((((x - 20.0) / 14.0).powi(2) + ((y - 18.0) / 10.0).powi(2)).sqrt() * 10.0 - 10.0);
             bubble.max(line(p, (12.0, 24.0), (9.0, 31.0), 2.5))
         }
-        Icon::Reply => {
-            line(p, (10.0, 17.0), (16.0, 11.0), 1.6)
-                .max(line(p, (10.0, 17.0), (16.0, 23.0), 1.6))
-                .max(line(p, (11.0, 17.0), (23.0, 17.0), 1.6))
-                .max(ring(p, (23.0, 25.0), 8.0, 1.6, |dx, dy| dx >= 0.0 && dy <= 0.0))
-                .max(line(p, (31.0, 25.0), (31.0, 30.0), 1.6))
-        }
+        Icon::Reply => line(p, (10.0, 17.0), (16.0, 11.0), 1.6)
+            .max(line(p, (10.0, 17.0), (16.0, 23.0), 1.6))
+            .max(line(p, (11.0, 17.0), (23.0, 17.0), 1.6))
+            .max(ring(p, (23.0, 25.0), 8.0, 1.6, |dx, dy| dx >= 0.0 && dy <= 0.0))
+            .max(line(p, (31.0, 25.0), (31.0, 30.0), 1.6)),
         Icon::Pencil => line(p, (13.0, 27.0), (27.0, 13.0), 3.4).max(line(p, (9.5, 30.5), (12.0, 28.0), 1.6)),
         Icon::Trash => {
             let (x, y) = p;
@@ -195,9 +202,13 @@ fn shape(icon: Icon, p: (f32, f32)) -> f32 {
                 let half = 3.0 + (x - 12.0) * 0.75;
                 if (12.0..=21.0).contains(&x) { cover((y - 20.0).abs() - half) } else { 0.0 }
             };
-            body.max(cone)
-                .max(ring(p, (21.0, 20.0), 5.5, 1.3, |dx, dy| dx > 0.0 && dy.abs() < dx * 1.3))
-                .max(ring(p, (21.0, 20.0), 10.5, 1.3, |dx, dy| dx > 0.0 && dy.abs() < dx * 1.3))
+            body.max(cone).max(ring(p, (21.0, 20.0), 5.5, 1.3, |dx, dy| dx > 0.0 && dy.abs() < dx * 1.3)).max(ring(
+                p,
+                (21.0, 20.0),
+                10.5,
+                1.3,
+                |dx, dy| dx > 0.0 && dy.abs() < dx * 1.3,
+            ))
         }
     }
 }
@@ -231,9 +242,26 @@ mod tests {
     use super::*;
 
     const ALL: [Icon; 20] = [
-        Icon::Mic, Icon::MicOff, Icon::Headphones, Icon::HeadphonesOff, Icon::Phone, Icon::Speaker, Icon::Screen,
-        Icon::Gear, Icon::Plus, Icon::Close, Icon::CameraOff, Icon::File, Icon::Play, Icon::Pause,
-        Icon::Compass, Icon::Chat, Icon::Reply, Icon::Pencil, Icon::Trash, Icon::Smile,
+        Icon::Mic,
+        Icon::MicOff,
+        Icon::Headphones,
+        Icon::HeadphonesOff,
+        Icon::Phone,
+        Icon::Speaker,
+        Icon::Screen,
+        Icon::Gear,
+        Icon::Plus,
+        Icon::Close,
+        Icon::CameraOff,
+        Icon::File,
+        Icon::Play,
+        Icon::Pause,
+        Icon::Compass,
+        Icon::Chat,
+        Icon::Reply,
+        Icon::Pencil,
+        Icon::Trash,
+        Icon::Smile,
     ];
 
     #[test]

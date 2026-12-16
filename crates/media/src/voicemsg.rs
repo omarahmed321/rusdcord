@@ -69,7 +69,8 @@ pub fn waveform(samples: &[f32]) -> String {
     use base64::Engine;
     let steps = 256.min(samples.len() / 480).max(1);
     let per = (samples.len() / steps).max(1);
-    let mut levels: Vec<f32> = samples.chunks(per).take(steps).map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt()).collect();
+    let mut levels: Vec<f32> =
+        samples.chunks(per).take(steps).map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt()).collect();
     let peak = levels.iter().cloned().fold(0.0f32, f32::max).max(1e-4);
     for l in &mut levels {
         *l /= peak;
@@ -78,11 +79,9 @@ pub fn waveform(samples: &[f32]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Reads a waveform back into 0..1 levels.
-pub fn levels(waveform: &str) -> Vec<f32> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.decode(waveform).unwrap_or_default().into_iter().map(|b| b as f32 / 255.0).collect()
-}
+/// Reads a waveform back into 0..1 levels. Lives with the message model,
+/// which needs it to draw received voice messages.
+pub use rusdcord_discord::model::waveform_levels as levels;
 
 struct OggWriter {
     out: Vec<u8>,
@@ -192,7 +191,8 @@ mod tests {
 
     #[test]
     fn round_trips_a_tone() {
-        let samples: Vec<f32> = (0..RATE as usize * 2).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.5).collect();
+        let samples: Vec<f32> =
+            (0..RATE as usize * 2).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.5).collect();
         let e = encode(&samples).unwrap();
         assert!((e.seconds - 2.0).abs() < 0.01);
         assert!(e.ogg.starts_with(b"OggS"));

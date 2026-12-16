@@ -706,11 +706,7 @@ pub fn local_time(ts: &str) -> String {
         Ok(t) => {
             let t = t.with_timezone(&Local);
             let today = Local::now().date_naive();
-            if t.date_naive() == today {
-                t.format("%H:%M").to_string()
-            } else {
-                t.format("%Y-%m-%d %H:%M").to_string()
-            }
+            if t.date_naive() == today { t.format("%H:%M").to_string() } else { t.format("%Y-%m-%d %H:%M").to_string() }
         }
         Err(_) => String::new(),
     }
@@ -720,19 +716,15 @@ impl Message {
     pub fn from_raw(m: MessageRaw) -> Self {
         let author = m.author.unwrap_or_default();
         let member_roles = m.member.as_ref().map(|mm| mm.roles.clone());
-        let name: Arc<str> = m
-            .member
-            .and_then(|mm| mm.nick)
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| author.display().to_owned())
-            .into();
+        let name: Arc<str> =
+            m.member.and_then(|mm| mm.nick).filter(|n| !n.is_empty()).unwrap_or_else(|| author.display().to_owned()).into();
         let mut attachments = Vec::new();
         for a in m.attachments.unwrap_or_default() {
             let w = a.width.unwrap_or(0);
             let h = a.height.unwrap_or(0);
-            let preview = (is_image(&a.filename, a.content_type.as_deref()) && !a.proxy_url.is_empty())
-                .then(|| preview_url(&a.proxy_url, w, h));
-            let voice = a.duration_secs.map(|d| (d, Arc::from(crate::voicemsg::levels(a.waveform.as_deref().unwrap_or_default()))));
+            let preview =
+                (is_image(&a.filename, a.content_type.as_deref()) && !a.proxy_url.is_empty()).then(|| preview_url(&a.proxy_url, w, h));
+            let voice = a.duration_secs.map(|d| (d, Arc::from(crate::model::waveform_levels(a.waveform.as_deref().unwrap_or_default()))));
             attachments.push(Attachment { filename: a.filename, url: a.url, preview, width: w, height: h, size: a.size, voice });
         }
         let mut embeds = Vec::new();
@@ -904,18 +896,15 @@ impl Quest {
         let m = &c["messages"];
         let st = &q["user_status"];
         let tasks = c["task_config"]["tasks"].as_object().or_else(|| c["task_config_v2"]["tasks"].as_object());
-        let (kind, target) = tasks
-            .and_then(|t| t.iter().next())
-            .map(|(k, t)| (k.clone(), t["target"].as_u64().unwrap_or(0)))
-            .unwrap_or_default();
-        let progress = st["progress"]
-            .get(&kind)
-            .and_then(|p| p["value"].as_u64())
-            .or_else(|| st["stream_progress_seconds"].as_u64())
-            .unwrap_or(0);
+        let (kind, target) =
+            tasks.and_then(|t| t.iter().next()).map(|(k, t)| (k.clone(), t["target"].as_u64().unwrap_or(0))).unwrap_or_default();
+        let progress =
+            st["progress"].get(&kind).and_then(|p| p["value"].as_u64()).or_else(|| st["stream_progress_seconds"].as_u64()).unwrap_or(0);
         let minutes = target.div_ceil(60);
         let task = match kind.as_str() {
-            "PLAY_ON_DESKTOP" | "PLAY_ON_XBOX" | "PLAY_ON_PLAYSTATION" => format!("Play for {minutes} minutes"),
+            "PLAY_ON_DESKTOP" | "PLAY_ON_XBOX" | "PLAY_ON_PLAYSTATION" => {
+                format!("Play for {minutes} minutes")
+            }
             "STREAM_ON_DESKTOP" => format!("Stream the game to a friend for {minutes} minutes"),
             "WATCH_VIDEO" | "WATCH_VIDEO_ON_MOBILE" => format!("Watch the video ({minutes} min)"),
             "PLAY_ACTIVITY" => format!("Play the Activity for {minutes} minutes"),
@@ -928,13 +917,8 @@ impl Quest {
             .and_then(|r| r["messages"]["name"].as_str().or(r["messages"]["name_with_article"].as_str()))
             .unwrap_or("A reward")
             .to_owned();
-        let image = c["assets"]["hero"].as_str().map(|h| {
-            if h.starts_with("http") {
-                h.to_owned()
-            } else {
-                format!("{}/quests/{id}/{h}", cdn())
-            }
-        });
+        let image =
+            c["assets"]["hero"].as_str().map(|h| if h.starts_with("http") { h.to_owned() } else { format!("{}/quests/{id}/{h}", cdn()) });
         Some(Quest {
             name: m["quest_name"].as_str().unwrap_or("Quest").to_owned(),
             game: m["game_title"].as_str().unwrap_or_default().to_owned(),
@@ -1040,19 +1024,15 @@ impl Store {
         let owner = g.owner_id.or(props.owner_id).unwrap_or(0);
         let my_roles = my_roles
             .filter(|r| !r.is_empty())
-            .or_else(|| {
-                g.members
-                    .iter()
-                    .find(|m| m.user_id.or(m.user.as_ref().map(|u| u.id)) == Some(self.me))
-                    .map(|m| m.roles.clone())
-            })
+            .or_else(|| g.members.iter().find(|m| m.user_id.or(m.user.as_ref().map(|u| u.id)) == Some(self.me)).map(|m| m.roles.clone()))
             .or_else(|| self.guilds.iter().find(|x| x.id == g.id).map(|x| x.my_roles.clone()))
             .unwrap_or_default();
         let roles: HashMap<u64, u64> = g.roles.iter().map(|r| (r.id, r.permissions)).collect();
         let role_names = g.roles.iter().map(|r| (r.id, Arc::from(r.name.as_str()))).collect();
         let role_colors: HashMap<u64, (i32, u32)> =
             g.roles.iter().filter(|r| r.shown_color() != 0).map(|r| (r.id, (r.position, r.shown_color()))).collect();
-        let mut member_colors = self.guilds.iter_mut().find(|x| x.id == g.id).map(|x| std::mem::take(&mut x.member_colors)).unwrap_or_default();
+        let mut member_colors =
+            self.guilds.iter_mut().find(|x| x.id == g.id).map(|x| std::mem::take(&mut x.member_colors)).unwrap_or_default();
         for m in &g.members {
             if let Some(uid) = m.user_id.or(m.user.as_ref().map(|u| u.id)) {
                 member_colors.insert(uid, name_color(&role_colors, &m.roles));
@@ -1086,7 +1066,8 @@ impl Store {
                 },
             );
         }
-        let guild = Guild { id: g.id, name, icon, owner_id: owner, roles, role_names, role_colors, member_colors, my_roles, channels: ids, muted };
+        let guild =
+            Guild { id: g.id, name, icon, owner_id: owner, roles, role_names, role_colors, member_colors, my_roles, channels: ids, muted };
         match self.guilds.iter_mut().find(|x| x.id == g.id) {
             Some(x) => *x = guild,
             None => self.guilds.push(guild),
@@ -1095,26 +1076,20 @@ impl Store {
     }
 
     pub fn sort_guild(&mut self, gid: u64) {
-        let Some(g) = self.guilds.iter_mut().find(|x| x.id == gid) else { return };
+        let Some(g) = self.guilds.iter_mut().find(|x| x.id == gid) else {
+            return;
+        };
         let chans = &self.channels;
         let key = |c: &Channel| (u8::from(matches!(c.kind, 2 | 13)), c.position, c.id);
-        let mut top: Vec<&Channel> = g
-            .channels
-            .iter()
-            .filter_map(|id| chans.get(id))
-            .filter(|c| c.parent.is_none() && c.kind != 4)
-            .collect();
+        let mut top: Vec<&Channel> =
+            g.channels.iter().filter_map(|id| chans.get(id)).filter(|c| c.parent.is_none() && c.kind != 4).collect();
         top.sort_by_key(|c| key(c));
         let mut cats: Vec<&Channel> = g.channels.iter().filter_map(|id| chans.get(id)).filter(|c| c.kind == 4).collect();
         cats.sort_by_key(|c| (c.position, c.id));
         let mut out: Vec<u64> = top.iter().map(|c| c.id).collect();
         for cat in cats {
-            let mut kids: Vec<&Channel> = g
-                .channels
-                .iter()
-                .filter_map(|id| chans.get(id))
-                .filter(|c| c.parent == Some(cat.id) && c.kind != 4)
-                .collect();
+            let mut kids: Vec<&Channel> =
+                g.channels.iter().filter_map(|id| chans.get(id)).filter(|c| c.parent == Some(cat.id) && c.kind != 4).collect();
             kids.sort_by_key(|c| key(c));
             out.push(cat.id);
             out.extend(kids.iter().map(|c| c.id));
@@ -1163,6 +1138,14 @@ impl Store {
         self.dms.sort_by_key(|id| std::cmp::Reverse(chans.get(id).map(|c| c.last_message_id.max(c.id)).unwrap_or(0)));
     }
 
+    /// Moves a DM to the top of the list, as a new message there does.
+    pub fn bump_dm(&mut self, id: u64) {
+        if let Some(pos) = self.dms.iter().position(|x| *x == id) {
+            let x = self.dms.remove(pos);
+            self.dms.insert(0, x);
+        }
+    }
+
     pub fn channel_event(&mut self, c: ChannelRaw) {
         match c.guild_id {
             None if matches!(c.kind, 1 | 3) => {
@@ -1170,7 +1153,9 @@ impl Store {
                 self.sort_dms();
             }
             Some(gid) => {
-                let Some(g) = self.guilds.iter_mut().find(|g| g.id == gid) else { return };
+                let Some(g) = self.guilds.iter_mut().find(|g| g.id == gid) else {
+                    return;
+                };
                 let visible = c.kind == 4 || compute_view(g.owner_id, self.me, gid, &g.roles, &g.my_roles, &c.permission_overwrites);
                 if !g.channels.contains(&c.id) {
                     g.channels.push(c.id);
@@ -1229,11 +1214,10 @@ impl Store {
         if m.mention_everyone || m.mention_ids.contains(&self.me) {
             return true;
         }
-        let Some(gid) = self.channels.get(&m.channel_id).and_then(|c| c.guild) else { return false };
-        self.guilds
-            .iter()
-            .find(|g| g.id == gid)
-            .is_some_and(|g| m.mention_roles.iter().any(|r| g.my_roles.contains(r)))
+        let Some(gid) = self.channels.get(&m.channel_id).and_then(|c| c.guild) else {
+            return false;
+        };
+        self.guilds.iter().find(|g| g.id == gid).is_some_and(|g| m.mention_roles.iter().any(|r| g.my_roles.contains(r)))
     }
 
     /// Title and text of a desktop notification for a new message, the way
@@ -1396,10 +1380,11 @@ impl Store {
         }
         if let Some(list) = self.messages.get_mut(&cid) {
             if let Some(n) = &m.nonce
-                && let Some(p) = list.iter_mut().find(|x| x.pending.is_some() && x.nonce.as_deref() == Some(n)) {
-                    *p = m;
-                    return;
-                }
+                && let Some(p) = list.iter_mut().find(|x| x.pending.is_some() && x.nonce.as_deref() == Some(n))
+            {
+                *p = m;
+                return;
+            }
             if list.iter().any(|x| x.id == m.id) {
                 return;
             }
@@ -1418,7 +1403,9 @@ impl Store {
     /// click, so the gateway's echo of them must not count twice.
     pub fn reaction(&mut self, channel: u64, message: u64, emoji: &Emoji, user: u64, add: bool) {
         let mine = user == self.me;
-        let Some(m) = self.find_message(channel, message) else { return };
+        let Some(m) = self.find_message(channel, message) else {
+            return;
+        };
         match m.reactions.iter().position(|r| r.emoji == *emoji) {
             Some(i) => {
                 let r = &mut m.reactions[i];
@@ -1473,36 +1460,37 @@ pub fn segment(text: &str, name: impl Fn(char, u64) -> String) -> Vec<Seg> {
     let mut rest = text;
     while !rest.is_empty() {
         if rest.starts_with('<')
-            && let Some(end) = rest.find('>') {
-                let inner = &rest[1..end];
-                let seg = if let Some(id) = inner.strip_prefix("@&") {
-                    id.parse().ok().map(|id| Seg::Mention(name('&', id)))
-                } else if let Some(id) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
-                    id.parse().ok().map(|id| Seg::Mention(name('@', id)))
-                } else if let Some(id) = inner.strip_prefix('#') {
-                    id.parse().ok().map(|id| Seg::Mention(name('#', id)))
-                } else if let Some(e) = inner.strip_prefix(':').or_else(|| inner.strip_prefix("a:")) {
-                    e.split(':').next().map(|n| Seg::Text(format!(":{n}:")))
-                } else if inner.starts_with("http://") || inner.starts_with("https://") {
-                    Some(Seg::Link(inner.to_owned()))
-                } else {
-                    None
-                };
-                if let Some(seg) = seg {
-                    match seg {
-                        // Emoji stay part of the surrounding text run.
-                        Seg::Text(t) => buf.push_str(&t),
-                        s => {
-                            if !buf.is_empty() {
-                                out.push(Seg::Text(std::mem::take(&mut buf)));
-                            }
-                            out.push(s);
+            && let Some(end) = rest.find('>')
+        {
+            let inner = &rest[1..end];
+            let seg = if let Some(id) = inner.strip_prefix("@&") {
+                id.parse().ok().map(|id| Seg::Mention(name('&', id)))
+            } else if let Some(id) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
+                id.parse().ok().map(|id| Seg::Mention(name('@', id)))
+            } else if let Some(id) = inner.strip_prefix('#') {
+                id.parse().ok().map(|id| Seg::Mention(name('#', id)))
+            } else if let Some(e) = inner.strip_prefix(':').or_else(|| inner.strip_prefix("a:")) {
+                e.split(':').next().map(|n| Seg::Text(format!(":{n}:")))
+            } else if inner.starts_with("http://") || inner.starts_with("https://") {
+                Some(Seg::Link(inner.to_owned()))
+            } else {
+                None
+            };
+            if let Some(seg) = seg {
+                match seg {
+                    // Emoji stay part of the surrounding text run.
+                    Seg::Text(t) => buf.push_str(&t),
+                    s => {
+                        if !buf.is_empty() {
+                            out.push(Seg::Text(std::mem::take(&mut buf)));
                         }
+                        out.push(s);
                     }
-                    rest = &rest[end + 1..];
-                    continue;
                 }
+                rest = &rest[end + 1..];
+                continue;
             }
+        }
         if rest.starts_with("https://") || rest.starts_with("http://") {
             let end = rest.find(|c: char| c.is_whitespace() || c == '<' || c == '>').unwrap_or(rest.len());
             if !buf.is_empty() {
@@ -1520,6 +1508,13 @@ pub fn segment(text: &str, name: impl Fn(char, u64) -> String) -> Vec<Seg> {
         out.push(Seg::Text(buf));
     }
     out
+}
+
+/// Reads a voice message's waveform (base64 of 0..255 loudness steps) back
+/// into 0..1 levels for drawing.
+pub fn waveform_levels(waveform: &str) -> Vec<f32> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(waveform).unwrap_or_default().into_iter().map(|b| b as f32 / 255.0).collect()
 }
 
 #[cfg(test)]

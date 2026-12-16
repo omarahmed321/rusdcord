@@ -18,8 +18,11 @@ mod imp {
     static BUS: OnceCell<Option<zbus::Connection>> = OnceCell::const_new();
 
     pub async fn show(title: String, body: String) {
-        let Some(bus) = BUS.get_or_init(|| async { zbus::Connection::session().await.ok() }).await else { return };
-        let hints: HashMap<&str, zbus::Variant<'_>> = HashMap::from([("desktop-entry", "rusdcord".into()), ("category", "im.received".into())]);
+        let Some(bus) = BUS.get_or_init(|| async { zbus::Connection::session().await.ok() }).await else {
+            return;
+        };
+        let hints: HashMap<&str, zbus::Variant<'_>> =
+            HashMap::from([("desktop-entry", "rusdcord".into()), ("category", "im.received".into())]);
         let _ = bus
             .call_method(
                 Some("org.freedesktop.Notifications"),

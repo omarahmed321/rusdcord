@@ -136,13 +136,17 @@ impl App {
                 return self.update(Message::Hover(user, inside));
             }
             ChatMsg::Reply(id) => {
-                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else { return Task::none() };
+                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else {
+                    return Task::none();
+                };
                 self.chat.replying = Some((id, m.author.clone()));
                 return operation::focus(self.input.clone());
             }
             ChatMsg::CancelReply => self.chat.replying = None,
             ChatMsg::Edit(id) => {
-                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else { return Task::none() };
+                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else {
+                    return Task::none();
+                };
                 self.chat.editing = Some((id, m.content.clone()));
                 return operation::focus(EDIT_BOX);
             }
@@ -153,14 +157,18 @@ impl App {
             }
             ChatMsg::CancelEdit => self.chat.editing = None,
             ChatMsg::SaveEdit => {
-                let Some((id, new)) = self.chat.editing.take() else { return Task::none() };
+                let Some((id, new)) = self.chat.editing.take() else {
+                    return Task::none();
+                };
                 let new = new.trim().to_owned();
                 // Like Discord: saving an empty edit asks to delete the message instead.
                 if new.is_empty() {
                     self.chat.confirm_delete = Some(id);
                     return Task::none();
                 }
-                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else { return Task::none() };
+                let Some(m) = self.store.as_mut().and_then(|s| s.find_message(channel, id)) else {
+                    return Task::none();
+                };
                 if m.content == new {
                     return Task::none();
                 }
@@ -184,14 +192,21 @@ impl App {
             ChatMsg::Picker(id) => self.chat.picker = if self.chat.picker == Some(id) { None } else { Some(id) },
             ChatMsg::React(id, emoji) => {
                 self.chat.picker = None;
-                let Some(store) = &mut self.store else { return Task::none() };
+                let Some(store) = &mut self.store else {
+                    return Task::none();
+                };
                 let me = store.me;
-                let Some(m) = store.find_message(channel, id) else { return Task::none() };
+                let Some(m) = store.find_message(channel, id) else {
+                    return Task::none();
+                };
                 let add = !m.reactions.iter().any(|r| r.emoji == emoji && r.me);
                 // Shown at once; the gateway's echo of our own reaction is then ignored.
                 store.reaction(channel, id, &emoji, me, add);
                 let load = self.load_images();
-                return Task::batch([load, Task::perform(net::react(self.tok(), channel, id, emoji.api_key(), add), |r| Message::Chat(ChatMsg::Done(r)))]);
+                return Task::batch([
+                    load,
+                    Task::perform(net::react(self.tok(), channel, id, emoji.api_key(), add), |r| Message::Chat(ChatMsg::Done(r))),
+                ]);
             }
             ChatMsg::Done(Err(e)) => self.chat.error = Some(e),
             ChatMsg::Done(Ok(())) => {}
@@ -224,7 +239,9 @@ impl App {
 
     /// Tells Discord we're typing in the open channel, at most every few seconds.
     pub(super) fn typed(&mut self) -> Task<Message> {
-        let Some(channel) = self.channel else { return Task::none() };
+        let Some(channel) = self.channel else {
+            return Task::none();
+        };
         if self.composer.trim().is_empty() {
             return Task::none();
         }
@@ -251,7 +268,13 @@ impl App {
     // ---------- views ----------
 
     /// A message's text: formatted, or the edit box while we edit it.
-    pub(super) fn message_text<'a>(&'a self, store: &'a Store, m: &'a Msg, guild: Option<u64>, content: String) -> Option<Element<'a, Message>> {
+    pub(super) fn message_text<'a>(
+        &'a self,
+        store: &'a Store,
+        m: &'a Msg,
+        guild: Option<u64>,
+        content: String,
+    ) -> Option<Element<'a, Message>> {
         if let Some((id, draft)) = &self.chat.editing
             && *id == m.id
         {
@@ -295,7 +318,17 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn text_line<'a>(&self, store: &Store, id: u64, guild: Option<u64>, line: Line, runs: Vec<Run>, base: Color, rtl: bool, edited: bool) -> Element<'a, Message> {
+    fn text_line<'a>(
+        &self,
+        store: &Store,
+        id: u64,
+        guild: Option<u64>,
+        line: Line,
+        runs: Vec<Run>,
+        base: Color,
+        rtl: bool,
+        edited: bool,
+    ) -> Element<'a, Message> {
         let (size, line_style, color) = match line {
             Line::Heading(1) => (24.0, markdown::BOLD, base),
             Line::Heading(2) => (20.0, markdown::BOLD, base),
@@ -391,9 +424,12 @@ impl App {
         let mut r = row![].spacing(4);
         for re in &m.reactions {
             let me = re.me;
-            let pill = row![self.emoji_image(&re.emoji.name, re.emoji.id, 18.0), text(re.count.to_string()).size(13).color(if me { MENTION_FG } else { MUTED })]
-                .spacing(5)
-                .align_y(Alignment::Center);
+            let pill = row![
+                self.emoji_image(&re.emoji.name, re.emoji.id, 18.0),
+                text(re.count.to_string()).size(13).color(if me { MENTION_FG } else { MUTED })
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
             r = r.push(
                 button(pill)
                     .padding([2, 7])
@@ -423,8 +459,14 @@ impl App {
             tool_bar(
                 row![
                     text("Delete this message?").size(13).color(TEXT),
-                    button(text("Delete").size(13)).padding([4, 10]).style(|_, s| call_style(RED, s)).on_press(Message::Chat(ChatMsg::Delete(id))),
-                    button(text("Cancel").size(13)).padding([4, 10]).style(|_, s| item_style(false, s)).on_press(Message::Chat(ChatMsg::CancelDelete)),
+                    button(text("Delete").size(13))
+                        .padding([4, 10])
+                        .style(|_, s| call_style(RED, s))
+                        .on_press(Message::Chat(ChatMsg::Delete(id))),
+                    button(text("Cancel").size(13))
+                        .padding([4, 10])
+                        .style(|_, s| item_style(false, s))
+                        .on_press(Message::Chat(ChatMsg::CancelDelete)),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -432,20 +474,31 @@ impl App {
         } else if self.chat.picker == Some(id) {
             let mut r = row![].spacing(2);
             for e in QUICK {
-                r = r.push(button(text(e).size(18).shaping(text::Shaping::Advanced)).padding([2, 5]).style(|_, s| item_style(false, s)).on_press(Message::Chat(ChatMsg::React(id, Emoji::unicode(e)))));
+                r = r.push(
+                    button(text(e).size(18).shaping(text::Shaping::Advanced))
+                        .padding([2, 5])
+                        .style(|_, s| item_style(false, s))
+                        .on_press(Message::Chat(ChatMsg::React(id, Emoji::unicode(e)))),
+                );
             }
             tool_bar(r)
         } else {
-            let mut r = row![tool(Icon::Smile, "tool-react", ChatMsg::Picker(id)), tool(Icon::Reply, "tool-reply", ChatMsg::Reply(id))].spacing(2);
+            let mut r =
+                row![tool(Icon::Smile, "tool-react", ChatMsg::Picker(id)), tool(Icon::Reply, "tool-reply", ChatMsg::Reply(id))].spacing(2);
             // 19 is a reply; other kinds are system messages, which can't be edited.
             if m.author_id == store.me && matches!(m.kind, 0 | 19) {
-                r = r.push(tool(Icon::Pencil, "tool-edit", ChatMsg::Edit(id))).push(tool(Icon::Trash, "tool-delete", ChatMsg::AskDelete(id)));
+                r = r.push(tool(Icon::Pencil, "tool-edit", ChatMsg::Edit(id))).push(tool(
+                    Icon::Trash,
+                    "tool-delete",
+                    ChatMsg::AskDelete(id),
+                ));
             }
             tool_bar(r)
         };
         let over = container(bar).align_right(Length::Fill).padding(Padding { top: 2.0, right: 16.0, bottom: 0.0, left: 0.0 });
         let highlight = open && self.chat.editing.is_none();
-        let base = container(row).style(move |_| if highlight { bg(Color::from_rgba8(0, 0, 0, 0.08)) } else { container::Style::default() });
+        let base =
+            container(row).style(move |_| if highlight { bg(Color::from_rgba8(0, 0, 0, 0.08)) } else { container::Style::default() });
         mouse_area(Stack::new().push(base).push(over))
             .on_enter(Message::Chat(ChatMsg::Hover(id, m.author_id, true)))
             .on_exit(Message::Chat(ChatMsg::Hover(id, m.author_id, false)))
@@ -461,7 +514,10 @@ impl App {
                     text("Replying to ").size(13).color(MUTED),
                     text(name.to_string()).size(13).font(BOLD).color(TEXT).shaping(text::Shaping::Advanced),
                     Space::new().width(Length::Fill),
-                    button(text("✕").size(13).color(MUTED)).padding([0, 6]).style(|_, s| item_style(false, s)).on_press(Message::Chat(ChatMsg::CancelReply)),
+                    button(text("✕").size(13).color(MUTED))
+                        .padding([0, 6])
+                        .style(|_, s| item_style(false, s))
+                        .on_press(Message::Chat(ChatMsg::CancelReply)),
                 ]
                 .align_y(Alignment::Center),
             )
@@ -487,7 +543,10 @@ impl App {
             })
             .color(MUTED)
         };
-        container(line.size(12).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None)).height(18).padding(Padding { top: 2.0, right: 0.0, bottom: 0.0, left: 4.0 }).into()
+        container(line.size(12).shaping(text::Shaping::Advanced).wrapping(text::Wrapping::None))
+            .height(18)
+            .padding(Padding { top: 2.0, right: 0.0, bottom: 0.0, left: 4.0 })
+            .into()
     }
 }
 

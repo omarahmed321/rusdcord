@@ -32,7 +32,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev cmake libpipewire-0.3-dev clang nasm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
+      - run: cargo test --locked --workspace
       - run: cargo build --release --locked
       - name: Package
         shell: bash

@@ -66,7 +66,9 @@ pub fn devices() -> (Vec<AudioDevice>, Vec<AudioDevice>) {
     let list = |devs: Option<Vec<cpal::Device>>| {
         let mut out: Vec<AudioDevice> = Vec::new();
         for d in devs.unwrap_or_default() {
-            let (Ok(id), Ok(desc)) = (d.id(), d.description()) else { continue };
+            let (Ok(id), Ok(desc)) = (d.id(), d.description()) else {
+                continue;
+            };
             let name = desc.name().to_owned();
             // ALSA lists the same card many ways; keep the first of each name.
             if name.is_empty() || out.iter().any(|o| o.name == name) {
@@ -447,7 +449,9 @@ fn fake_mic(capture: Arc<Capture>, stop: Arc<AtomicBool>) -> std::thread::JoinHa
 fn fake_speaker(mixer: Arc<Mixer>, stop: Arc<AtomicBool>, path: std::path::PathBuf) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         use std::io::Write;
-        let Ok(mut f) = std::fs::File::create(path) else { return };
+        let Ok(mut f) = std::fs::File::create(path) else {
+            return;
+        };
         let mut buf = vec![0f32; FRAME * 2];
         let start = std::time::Instant::now();
         let mut done = 0u64;
@@ -463,7 +467,6 @@ fn fake_speaker(mixer: Arc<Mixer>, stop: Arc<AtomicBool>, path: std::path::PathB
         }
     })
 }
-
 
 /// Records from the chosen microphone until `stop` is set, keeping the
 /// loudness of the newest frame in `level` (f32 bits, 0..1). Blocks; run it on

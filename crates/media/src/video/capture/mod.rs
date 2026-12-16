@@ -30,7 +30,10 @@ impl Slot {
     /// Waits up to `wait` for a new frame.
     pub fn take(&self, wait: Duration) -> Option<Frame> {
         let g = self.frame.lock().unwrap();
-        let (mut g, _) = self.ready.wait_timeout_while(g, wait, |f| f.is_none() && !self.stop.load(Ordering::Relaxed) && self.ended.lock().unwrap().is_none()).unwrap();
+        let (mut g, _) = self
+            .ready
+            .wait_timeout_while(g, wait, |f| f.is_none() && !self.stop.load(Ordering::Relaxed) && self.ended.lock().unwrap().is_none())
+            .unwrap();
         g.take()
     }
 

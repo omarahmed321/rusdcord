@@ -5,8 +5,8 @@
 use std::time::Duration;
 
 use flate2::{Decompress, FlushDecompress};
+use futures::channel::mpsc::Sender;
 use futures_util::{SinkExt, StreamExt};
-use iced::futures::channel::mpsc::Sender;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -46,7 +46,11 @@ static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 fn presence() -> Value {
     let s = STATUS.lock().map(|s| s.clone()).unwrap_or_default();
     let s = if s.is_empty() { "online".to_owned() } else { s };
-    let since = if s == "idle" { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) } else { 0 };
+    let since = if s == "idle" {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    } else {
+        0
+    };
     json!({"status": s, "since": since, "activities": [], "afk": false})
 }
 
@@ -119,13 +123,39 @@ pub enum Event {
     Ready(std::sync::Arc<std::sync::Mutex<Option<Store>>>),
     Resumed,
     MessageCreate(Box<Message>),
-    MessageUpdate { id: u64, channel: u64, content: Option<String>, msg: Option<Box<Message>> },
-    MessageDelete { id: u64, channel: u64 },
-    MessageAck { channel: u64, message: u64, mentions: u32 },
-    Reaction { channel: u64, message: u64, user: u64, emoji: crate::model::Emoji, add: bool },
+    MessageUpdate {
+        id: u64,
+        channel: u64,
+        content: Option<String>,
+        msg: Option<Box<Message>>,
+    },
+    MessageDelete {
+        id: u64,
+        channel: u64,
+    },
+    MessageAck {
+        channel: u64,
+        message: u64,
+        mentions: u32,
+    },
+    Reaction {
+        channel: u64,
+        message: u64,
+        user: u64,
+        emoji: crate::model::Emoji,
+        add: bool,
+    },
     /// All reactions, or all of one emoji, taken off a message.
-    ReactionsCleared { channel: u64, message: u64, emoji: Option<crate::model::Emoji> },
-    Typing { channel: u64, user: u64, name: Option<String> },
+    ReactionsCleared {
+        channel: u64,
+        message: u64,
+        emoji: Option<crate::model::Emoji>,
+    },
+    Typing {
+        channel: u64,
+        user: u64,
+        name: Option<String>,
+    },
     ChannelUpsert(std::sync::Arc<std::sync::Mutex<Option<ChannelRaw>>>),
     ChannelDelete(u64),
     GuildUpsert(std::sync::Arc<std::sync::Mutex<Option<GuildRaw>>>),
@@ -133,13 +163,31 @@ pub enum Event {
     Members(Shared<(u64, Vec<crate::model::MemberRaw>)>),
     VoiceState(Box<VoiceStateRaw>),
     /// Where to connect for voice: the guild (or DM channel), token and endpoint.
-    VoiceServer { server: u64, token: String, endpoint: Option<String> },
+    VoiceServer {
+        server: u64,
+        token: String,
+        endpoint: Option<String>,
+    },
     /// A screen share's voice server id (STREAM_CREATE).
-    StreamCreate { key: String, rtc_server: u64 },
-    StreamServer { key: String, token: String, endpoint: Option<String> },
-    StreamDelete { key: String, reason: Option<String> },
+    StreamCreate {
+        key: String,
+        rtc_server: u64,
+    },
+    StreamServer {
+        key: String,
+        token: String,
+        endpoint: Option<String>,
+    },
+    StreamDelete {
+        key: String,
+        reason: Option<String>,
+    },
     /// A DM call started or changed: who is being rung, and who's in it.
-    Call { channel: u64, ringing: Vec<u64>, states: Vec<VoiceStateRaw> },
+    Call {
+        channel: u64,
+        ringing: Vec<u64>,
+        states: Vec<VoiceStateRaw>,
+    },
     CallDelete(u64),
 }
 
@@ -244,9 +292,7 @@ impl Inflater {
             }
             let before = self.z.total_in();
             let written = self.out.len();
-            self.z
-                .decompress_vec(input, &mut self.out, FlushDecompress::Sync)
-                .map_err(|e| e.to_string())?;
+            self.z.decompress_vec(input, &mut self.out, FlushDecompress::Sync).map_err(|e| e.to_string())?;
             let used = (self.z.total_in() - before) as usize;
             input = &input[used..];
             if input.is_empty() && self.out.len() < self.out.capacity() {
@@ -339,11 +385,9 @@ async fn connect_once(
 ) -> Outcome {
     let url = format!("{}/?encoding=json&v=9&compress=zlib-stream", base.trim_end_matches('/'));
     let connector = tokio_tungstenite::Connector::Rustls(net::tls_config_http1());
-    let conn = timeout(
-        Duration::from_secs(20),
-        tokio_tungstenite::connect_async_tls_with_config(url.as_str(), None, false, Some(connector)),
-    )
-    .await;
+    let conn =
+        timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_tls_with_config(url.as_str(), None, false, Some(connector)))
+            .await;
     let mut ws = match conn {
         Ok(Ok((ws, _))) => ws,
         _ => return Outcome::Resume,
@@ -406,7 +450,9 @@ async fn connect_once(
                 Err(_) => return Outcome::Reidentify,
             }
         };
-        let Ok(p) = serde_json::from_slice::<Payload<'_>>(payload) else { continue };
+        let Ok(p) = serde_json::from_slice::<Payload<'_>>(payload) else {
+            continue;
+        };
         if let Some(s) = p.s {
             *seq = Some(s);
             if let Some(sess) = session.as_mut() {
@@ -421,11 +467,9 @@ async fn connect_once(
                 };
                 interval = Duration::from_millis(hb.heartbeat_interval);
                 // First beat after a random-ish fraction of the interval.
-                let jitter = (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_millis() as u64)
-                    .unwrap_or(500))
-                    % 1000;
+                let jitter =
+                    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_millis() as u64).unwrap_or(500))
+                        % 1000;
                 next_beat = Instant::now() + interval.mul_f64(jitter as f64 / 1000.0);
                 let msg = match session.as_ref() {
                     Some(s) if !identified => json!({"op": 6, "d": {
@@ -459,11 +503,14 @@ async fn connect_once(
                 }
             }
             0 => {
-                let (Some(t), Some(d)) = (p.t, p.d) else { continue };
+                let (Some(t), Some(d)) = (p.t, p.d) else {
+                    continue;
+                };
                 if (t == "READY" || t == "RESUMED")
-                    && let Ok(mut c) = COMMANDS.lock() {
-                        *c = Some(cmd_tx.clone());
-                    }
+                    && let Ok(mut c) = COMMANDS.lock()
+                {
+                    *c = Some(cmd_tx.clone());
+                }
                 if t == "READY" {
                     if let Ok(r) = serde_json::from_str::<ReadyRaw>(d.get()) {
                         *session = Some(Session {
@@ -478,7 +525,7 @@ async fn connect_once(
                     }
                     inflater.trim();
                     // READY is the one big payload; give its parse buffers back.
-                    crate::app::trim_heap();
+                    crate::mem::trim_heap();
                     continue;
                 }
                 if t == "RESUMED" {
@@ -488,9 +535,10 @@ async fn connect_once(
                     continue;
                 }
                 if let Some(ev) = dispatch(t, d.get())
-                    && out.send(ev).await.is_err() {
-                        return Outcome::Fatal;
-                    }
+                    && out.send(ev).await.is_err()
+                {
+                    return Outcome::Fatal;
+                }
                 inflater.trim();
             }
             _ => {}

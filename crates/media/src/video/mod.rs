@@ -68,7 +68,8 @@ impl H264Encoder {
             // only a few dozen NAL units a frame, and many small slices
             // overflow it. (Without slices, extra encoder threads do nothing.)
             .num_threads(1);
-        let enc = Encoder::with_api_config(OpenH264API::from_source(), config).map_err(|e| format!("Couldn't start the video encoder ({e})"))?;
+        let enc =
+            Encoder::with_api_config(OpenH264API::from_source(), config).map_err(|e| format!("Couldn't start the video encoder ({e})"))?;
         Ok(H264Encoder { enc, yuv: YUVBuffer::new(w, h), w, h, out: Vec::new() })
     }
 
@@ -289,11 +290,7 @@ impl Depacketizer {
                 if key {
                     self.need_key = false;
                 }
-                if self.need_key {
-                    None
-                } else {
-                    Some(au)
-                }
+                if self.need_key { None } else { Some(au) }
             }
             None => {
                 self.need_key = true;
@@ -398,7 +395,9 @@ mod tests {
         let mut got = 0;
         for n in 0..10 {
             let f = test_pattern(w, h, n);
-            let Some(au) = enc.encode(&f, n == 0, n * 33).map(|a| a.to_vec()) else { continue };
+            let Some(au) = enc.encode(&f, n == 0, n * 33).map(|a| a.to_vec()) else {
+                continue;
+            };
             let pkts = packetize(&au, 300);
             assert!(pkts.iter().all(|p| p.len() <= 300));
             let last = pkts.len() - 1;
@@ -496,15 +495,24 @@ mod bench {
             }
             let per = t.elapsed().as_secs_f64() / 576.0;
             let mut enc2 = H264Encoder::new(w, h, 60.0).unwrap();
-            let aus: Vec<Vec<u8>> = (0..120u64).filter_map(|n| enc2.encode(&test_pattern(w, h, n), n == 0, n * 16).map(|a| a.to_vec())).collect();
+            let aus: Vec<Vec<u8>> =
+                (0..120u64).filter_map(|n| enc2.encode(&test_pattern(w, h, n), n == 0, n * 16).map(|a| a.to_vec())).collect();
             let mut dec = H264Decoder::new().unwrap();
             let t3 = std::time::Instant::now();
             let mut pics = 0;
             for au in &aus {
                 pics += dec.decode(au, Some((w as u32 / 3, h as u32 / 3))).is_some() as usize;
             }
-            println!("  decode + RGBA at a third of the size: {:.1} ms a frame ({pics} pictures)", t3.elapsed().as_secs_f64() / aus.len() as f64 * 1000.0);
-            println!("  steady: {:.1} Mbps (target {:.1}), {} of 288 frames sent", late as f64 * 8.0 / 2.0 / 1e6, bitrate_for(w, h, 144.0) as f64 / 1e6, sent);
+            println!(
+                "  decode + RGBA at a third of the size: {:.1} ms a frame ({pics} pictures)",
+                t3.elapsed().as_secs_f64() / aus.len() as f64 * 1000.0
+            );
+            println!(
+                "  steady: {:.1} Mbps (target {:.1}), {} of 288 frames sent",
+                late as f64 * 8.0 / 2.0 / 1e6,
+                bitrate_for(w, h, 144.0) as f64 / 1e6,
+                sent
+            );
             let t2 = std::time::Instant::now();
             let mut yuv = YUVBuffer::new(w, h);
             for n in 0..120 {

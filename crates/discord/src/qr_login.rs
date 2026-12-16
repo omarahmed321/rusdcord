@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use futures::channel::mpsc::Sender;
 use futures_util::{SinkExt, StreamExt};
-use iced::futures::channel::mpsc::Sender;
-use iced::widget::image;
+use iced_core::image;
 use rsa::pkcs8::EncodePublicKey;
 use rsa::{Oaep, RsaPrivateKey};
 use serde_json::{Value, json};
@@ -78,10 +78,11 @@ async fn session(variant: Proof, out: &mut Sender<Event>) -> Result<(), Fail> {
     req.headers_mut().insert("Origin", "https://discord.com".parse().unwrap());
     req.headers_mut().insert("User-Agent", net::user_agent().parse().unwrap());
     let connector = tokio_tungstenite::Connector::Rustls(net::tls_config_http1());
-    let mut ws = match timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))).await {
-        Ok(Ok((ws, _))) => ws,
-        _ => return Err(Fail::Other("Can't reach Discord for a QR code.".into())),
-    };
+    let mut ws =
+        match timeout(Duration::from_secs(20), tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))).await {
+            Ok(Ok((ws, _))) => ws,
+            _ => return Err(Fail::Other("Can't reach Discord for a QR code.".into())),
+        };
 
     let mut beat = Duration::from_secs(41);
     let mut next_beat = Instant::now() + beat;
@@ -130,8 +131,12 @@ async fn session(variant: Proof, out: &mut Sender<Event>) -> Result<(), Fail> {
             "nonce_proof" => {
                 let nonce = decrypt(v["encrypted_nonce"].as_str().unwrap_or("")).map_err(Fail::Handshake)?;
                 let reply = match variant {
-                    Proof::Nonce => json!({"op": "nonce_proof", "nonce": URL_SAFE_NO_PAD.encode(&nonce)}),
-                    Proof::Sha256 => json!({"op": "nonce_proof", "proof": URL_SAFE_NO_PAD.encode(Sha256::digest(&nonce))}),
+                    Proof::Nonce => {
+                        json!({"op": "nonce_proof", "nonce": URL_SAFE_NO_PAD.encode(&nonce)})
+                    }
+                    Proof::Sha256 => {
+                        json!({"op": "nonce_proof", "proof": URL_SAFE_NO_PAD.encode(Sha256::digest(&nonce))})
+                    }
                 };
                 ws.send(WsMsg::text(reply.to_string())).await.map_err(|e| Fail::Other(e.to_string()))?;
             }
