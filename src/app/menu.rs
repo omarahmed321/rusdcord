@@ -334,6 +334,13 @@ fn items(store: &Store, target: Target) -> Vec<Item> {
     {
         out.push(Item { label: "Close DM", msg: MenuMsg::CloseDm, danger: true });
     }
+    // Discord ends every menu with the id, for bots and support tickets.
+    let label = match kind {
+        "Server" => "Copy Server ID",
+        "Channel" => "Copy Channel ID",
+        _ => "Copy Conversation ID",
+    };
+    out.push(Item { label, msg: MenuMsg::CopyId, danger: false });
     out
 }
 

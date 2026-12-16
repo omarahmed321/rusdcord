@@ -598,7 +598,7 @@ fn whole_app_against_fake_discord() {
 
     // Right-click a channel: mute it, and the setting goes to Discord.
     h.right_click("general-english");
-    assert!(h.shows("Mute Channel") && h.shows("Copy Link") && !h.shows("Close DM"));
+    assert!(h.shows("Mute Channel") && h.shows("Copy Link") && h.shows("Copy Channel ID") && !h.shows("Close DM"));
     h.shot("menu");
     h.click("Mute Channel");
     h.until("channel muted", |h| {
